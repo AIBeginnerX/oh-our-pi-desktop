@@ -1,5 +1,5 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef, TurnId } from "@t3tools/contracts";
+import type { ReviewDiffPreviewSource, ScopedThreadRef, TurnId } from "@t3tools/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
@@ -8,18 +8,37 @@ import { resolveStorage } from "./lib/storage";
 
 export type DiffPanelSelection =
   | { kind: "branch"; baseRef: string | null }
-  | { kind: "unstaged" }
+  | { kind: "unstaged"; explicit?: true }
   | { kind: "turn"; turnId: TurnId; filePath: string | null; revealRequestId: number };
 
 const DEFAULT_SELECTION: DiffPanelSelection = { kind: "unstaged" };
+const EXPLICIT_WORKING_TREE_SELECTION: DiffPanelSelection = { kind: "unstaged", explicit: true };
 const EMPTY_VIEWED_MARKS: ReadonlyArray<string> = [];
+
+function hasPreviewChanges(source: ReviewDiffPreviewSource): boolean {
+  return source.truncated || (source.files?.length ?? 0) > 0 || source.diff.length > 0;
+}
+
+export function resolveDiffPanelGitScope(
+  selection: DiffPanelSelection,
+  sources: readonly ReviewDiffPreviewSource[] | undefined,
+): "branch" | "unstaged" {
+  if (selection.kind !== "unstaged") return "branch";
+  if (selection.explicit || !sources) return "unstaged";
+  if (sources.some((source) => source.kind === "working-tree" && hasPreviewChanges(source))) {
+    return "unstaged";
+  }
+  return sources.some((source) => source.kind === "branch-range" && hasPreviewChanges(source))
+    ? "branch"
+    : "unstaged";
+}
 
 interface DiffPanelStoreState {
   byThreadKey: Record<string, DiffPanelSelection>;
   branchBaseRefByThreadKey: Record<string, string | null>;
   /** Marks of the files the reader ticked "Viewed", per thread. See `viewedDiffMark`. */
   viewedMarksByThreadKey: Record<string, ReadonlyArray<string>>;
-  selectGitScope: (ref: ScopedThreadRef, scope: "branch" | "unstaged") => void;
+  selectGitScope: (ref: ScopedThreadRef, scope: "branch" | "unstaged", source?: "menu") => void;
   selectBranchBaseRef: (ref: ScopedThreadRef, baseRef: string | null) => void;
   selectTurn: (ref: ScopedThreadRef, turnId: TurnId, filePath?: string) => void;
   setDiffFileViewed: (ref: ScopedThreadRef, mark: string, viewed: boolean) => void;
@@ -38,7 +57,7 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
       viewedMarksByThreadKey: {},
-      selectGitScope: (ref, scope) =>
+      selectGitScope: (ref, scope, source) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
           const previous = state.byThreadKey[threadKey];
@@ -52,7 +71,9 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
               [threadKey]:
                 scope === "branch"
                   ? { kind: "branch", baseRef: previousBaseRef }
-                  : { kind: "unstaged" },
+                  : source === "menu"
+                    ? EXPLICIT_WORKING_TREE_SELECTION
+                    : DEFAULT_SELECTION,
             },
             branchBaseRefByThreadKey:
               previous?.kind === "branch"

@@ -65,6 +65,17 @@ Set **Binary path** to the ACP executable on the environment and update it yours
 Leave the field blank to use the managed runtime, or a compatible executable on
 `PATH` if no managed runtime is installed.
 
+### Use the official Antigravity CLI
+
+To run the Antigravity CLI instead of the managed runtime, set **Binary path** to
+`agy`, or to its full path on the environment. It needs CLI version 1.5 or newer,
+and you update it yourself.
+
+The CLI keeps a separate sign-in, so sign in again after switching. Open the
+Google link, then paste the code the last page shows, or that page's full address,
+into the setup field and choose **Continue**. In **Full access** the CLI still asks
+before actions it considers irreversible.
+
 ## Models and threads
 
 The model list comes from your Antigravity account and can differ from other

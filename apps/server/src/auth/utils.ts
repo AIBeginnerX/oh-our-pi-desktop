@@ -10,6 +10,15 @@ import * as Result from "effect/Result";
 
 const SESSION_COOKIE_NAME = "t3_session";
 
+const PROXY_FORWARDING_HEADERS: ReadonlySet<string> = new Set([
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip",
+  "cf-connecting-ip",
+]);
+
 /**
  * Cookies are scoped by host but *not* by port, so any two servers that can be
  * live on one hostname at once need separate names — otherwise the second
@@ -115,7 +124,7 @@ function normalizeIpAddress(value: string | null | undefined): string | undefine
   if (!normalized) {
     return undefined;
   }
-  return normalized.startsWith("::ffff:") ? normalized.slice("::ffff:".length) : normalized;
+  return /^::ffff:/i.test(normalized) ? normalized.slice("::ffff:".length) : normalized;
 }
 
 function inferDeviceType(userAgent: string | undefined): AuthClientMetadataDeviceType {
@@ -163,7 +172,7 @@ function inferOs(userAgent: string | undefined): string | undefined {
   return undefined;
 }
 
-function readRemoteAddressFromSource(source: unknown): string | undefined {
+export function readRemoteAddressFromSource(source: unknown): string | undefined {
   if (!source || typeof source !== "object") {
     return undefined;
   }
@@ -176,6 +185,41 @@ function readRemoteAddressFromSource(source: unknown): string | undefined {
   };
 
   return normalizeIpAddress(candidate.socket?.remoteAddress ?? candidate.remoteAddress);
+}
+
+export function isLoopbackRemoteAddress(ipAddress: string | undefined): boolean {
+  const normalized = normalizeIpAddress(ipAddress)
+    ?.replace(/^\[(.*)\]$/, "$1")
+    .toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (!match) {
+    return false;
+  }
+  return Number(match[1]) <= 255 && Number(match[2]) <= 255 && Number(match[3]) <= 255;
+}
+
+export function hasProxyForwardingHeaders(
+  headers: Readonly<Record<string, string | undefined>>,
+): boolean {
+  for (const [key, value] of Object.entries(headers)) {
+    if (value !== undefined && PROXY_FORWARDING_HEADERS.has(key.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isDirectLocalHttpRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  return (
+    isLoopbackRemoteAddress(readRemoteAddressFromSource(request.source)) &&
+    !hasProxyForwardingHeaders(request.headers)
+  );
 }
 
 export function deriveAuthClientMetadata(input: {

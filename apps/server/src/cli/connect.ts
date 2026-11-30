@@ -103,7 +103,7 @@ const authorizeCli = Effect.fn("cloud.cli.authorize")(function* (options: {
     if (authorization._tag === "Authorized") {
       return authorization.token.identity ?? null;
     }
-    yield* Console.log("\nHeadless mode enabled. A new authorization link is ready below.");
+    yield* Console.log("\nSigning in with a device code. A new authorization link is ready below.");
   }
   // A stored credential whose refresh fails (revoked, expired grant) must
   // fall through to a fresh device authorization, not dead-end the command.

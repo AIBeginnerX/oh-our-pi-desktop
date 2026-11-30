@@ -10,6 +10,7 @@ import type { LocalDispatchSnapshot } from "./components/ChatView.logic";
 import type {
   ComposerFileAttachment,
   ComposerImageAttachment,
+  ComposerPastedText,
   ComposerProjectMemoryReference,
 } from "./composerDraftStore";
 import type { TerminalContextDraft } from "./lib/terminalContext";
@@ -48,6 +49,8 @@ export interface QueuedComposerMessage {
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
   terminalContexts: TerminalContextDraft[];
+  /** Optional so in-memory queues from before the field existed read as carrying none. */
+  pastedTexts?: ComposerPastedText[];
   previewAnnotations: PreviewAnnotationPayload[];
   reviewComments: ReviewCommentContext[];
   /**

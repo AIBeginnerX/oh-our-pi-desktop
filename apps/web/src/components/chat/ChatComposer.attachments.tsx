@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import {
   nextPastedTextFileName,
+  normalizePastedLineEnds,
   pastedTextDisposition,
   wouldTextPasteExceedLimit,
 } from "@t3tools/client-runtime/text-paste";
@@ -21,6 +22,7 @@ import { useCallback } from "react";
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
   composerFileMatchesReattachMarker,
   composerFileNeedsReattach,
 } from "../../composerDraftStore";
@@ -44,7 +46,12 @@ import {
   formatInlineContextReference,
   inlineContextReferenceReplacement,
 } from "~/lib/composerContextReferences";
-import { fileContextReference, imageContextReference } from "~/lib/composerContextRecords";
+import {
+  expandPastedTextReferences,
+  fileContextReference,
+  imageContextReference,
+  pastedTextContextReference,
+} from "~/lib/composerContextRecords";
 import { requestConfirmDialog } from "~/confirmDialog";
 import type { ComposerContextClipboardFragment } from "@t3tools/contracts";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
@@ -73,6 +80,7 @@ export function useComposerAttachmentHandlers(args: {
   addComposerFilesToDraft: (files: ComposerFileAttachment[]) => string[];
   addComposerImage: (image: ComposerImageAttachment) => string[];
   addComposerImagesToDraft: (images: ComposerImageAttachment[]) => string[];
+  addComposerPastedText: (pastedText: ComposerPastedText) => void;
   applyPromptReplacement: (
     rangeStart: number,
     rangeEnd: number,
@@ -88,6 +96,7 @@ export function useComposerAttachmentHandlers(args: {
   composerEditorRef: RefObject<ComposerPromptEditorHandle | null>;
   composerFilesRef: RefObject<ComposerFileAttachment[]>;
   composerImagesRef: RefObject<ComposerImageAttachment[]>;
+  composerPastedTexts: ComposerPastedText[];
   environmentId: EnvironmentId;
   expandMobileComposer: () => void;
   fileStagingLimit: number | null;
@@ -123,11 +132,13 @@ export function useComposerAttachmentHandlers(args: {
     addComposerFilesToDraft,
     addComposerImage,
     addComposerImagesToDraft,
+    addComposerPastedText,
     applyPromptReplacement,
     attachmentTargetKey,
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     environmentId,
     expandMobileComposer,
     fileStagingLimit,
@@ -460,19 +471,36 @@ export function useComposerAttachmentHandlers(args: {
     const hasAttachmentSlot = countReservedAttachments() < PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
     const selection = selectionOverride ?? composerEditorRef.current?.readSelectionRange();
     const wouldExceedInputLimit = wouldTextPasteExceedLimit({
-      valueLength: promptRef.current.length,
+      // The server counts the text a chip stands for, not its link.
+      valueLength: expandPastedTextReferences(promptRef.current, composerPastedTexts).length,
       selection: selection ?? { start: 0, end: 0 },
       textLength: plainText.length,
       maxLength: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
     });
-    const shouldFold =
-      pastedTextDisposition({
-        text: plainText,
-        bypassAutoAttachment,
-        wouldExceedInputLimit,
-        canAttach: true,
-      }) === "attachment";
-    if (!shouldFold) {
+    // A chip needs a place the composer can hold and send it; question answers
+    // and blocked states keep the text inline.
+    const canFoldIntoChip =
+      !questionAttachmentTarget &&
+      pendingUserInputs.length === 0 &&
+      !isComposerApprovalState &&
+      !isConnecting &&
+      !projectSelectionRequired;
+    const disposition = pastedTextDisposition({
+      text: plainText,
+      bypassAutoAttachment,
+      wouldExceedInputLimit,
+      canAttach: true,
+      canFoldIntoChip,
+    });
+    if (disposition === "chip") {
+      const pastedText = { id: randomUUID(), text: normalizePastedLineEnds(plainText) };
+      if (!insertAttachmentReferences([pastedTextContextReference(pastedText)], selection)) {
+        return false;
+      }
+      addComposerPastedText(pastedText);
+      return true;
+    }
+    if (disposition !== "attachment") {
       return false;
     }
 

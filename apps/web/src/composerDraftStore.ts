@@ -32,6 +32,7 @@ import {
 } from "./lib/composerContextReferences";
 import {
   fileContextReference,
+  pastedTextContextReference,
   previewAnnotationContextId,
   previewAnnotationContextReference,
   projectMemoryContextId,
@@ -134,6 +135,7 @@ export type {
   DraftThreadEnvMode,
   ComposerImageAttachment,
   ComposerFileAttachment,
+  ComposerPastedText,
   ComposerProjectMemoryReference,
   ComposerContextAddOptions,
   ComposerContextInsertionHandler,
@@ -1400,6 +1402,74 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
+        addPastedText: (threadRef, pastedText) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (
+            threadKey.length === 0 ||
+            pastedText.id.length === 0 ||
+            pastedText.text.length === 0
+          ) {
+            return;
+          }
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            if (existing.pastedTexts.some((entry) => entry.id === pastedText.id)) {
+              return state;
+            }
+            return {
+              draftsByThreadKey: {
+                ...state.draftsByThreadKey,
+                [threadKey]: {
+                  ...existing,
+                  pastedTexts: [
+                    ...existing.pastedTexts,
+                    { id: pastedText.id, text: pastedText.text },
+                  ],
+                },
+              },
+            };
+          });
+        },
+        setPastedTexts: (threadRef, pastedTexts) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) {
+            return;
+          }
+          // Restores merge sources (draft + queue), so keep the first entry for each id.
+          const seenIds = new Set<string>();
+          const normalized = pastedTexts.flatMap(({ id, text }) => {
+            if (id.length === 0 || text.length === 0 || seenIds.has(id)) return [];
+            seenIds.add(id);
+            return [{ id, text }];
+          });
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const nextDraft: ComposerThreadDraftState = {
+              ...existing,
+              prompt: ensureInlineContextReferences(
+                existing.pastedTexts
+                  .filter((entry) => !seenIds.has(entry.id))
+                  .reduce(
+                    (prompt, entry) =>
+                      removeInlineContextReference(
+                        prompt,
+                        pastedTextContextReference(entry).contextId,
+                      ).prompt,
+                    existing.prompt,
+                  ),
+                normalized.map(pastedTextContextReference),
+              ),
+              pastedTexts: normalized,
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
         addPreviewAnnotation: (threadRef, annotation, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           if (!threadKey) return;
@@ -1822,6 +1892,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               nonPersistedImageIds: [],
               persistedAttachments: [],
               terminalContexts: [],
+              pastedTexts: [],
               previewAnnotations: [],
               reviewComments: [],
               projectMemoryReferences: [],
@@ -1854,6 +1925,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...current,
               prompt: ensureInlineContextReferences("", [
                 ...current.terminalContexts.map(terminalContextReference),
+                ...current.pastedTexts.map(pastedTextContextReference),
                 ...current.reviewComments.map(reviewCommentContextReference),
                 ...current.previewAnnotations.map(previewAnnotationContextReference),
                 ...current.projectMemoryReferences.map((reference) =>

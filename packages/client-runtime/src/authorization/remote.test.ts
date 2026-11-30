@@ -379,6 +379,38 @@ describe("remote environment authorization", () => {
     }),
   );
 
+  it.effect(
+    "sends bearer authorization when fetching an authenticated environment descriptor",
+    () =>
+      Effect.gen(function* () {
+        const fetch = recordedFetch(
+          Response.json(
+            {
+              environmentId: "environment-remote",
+              label: "Alice's Mac",
+              platform: { os: "darwin", arch: "arm64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            },
+            { status: 200 },
+          ),
+        );
+
+        const environment = yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl: "https://remote.example.com/",
+          bearerToken: "bearer-token",
+        }).pipe(provideRemoteHttp(fetch.fetchFn));
+        expect(environment.label).toBe("Alice's Mac");
+        expectFetchCall(fetch.calls, 1, {
+          url: "https://remote.example.com/.well-known/t3/environment",
+          method: "GET",
+          headers: {
+            authorization: "Bearer bearer-token",
+          },
+        });
+      }),
+  );
+
   it.effect("fails hung fetch requests on the configured timeout", () =>
     Effect.gen(function* () {
       const fetch = hangingFetch();

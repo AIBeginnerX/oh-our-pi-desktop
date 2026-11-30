@@ -70,6 +70,30 @@ const executableName = hostPlatform === "win32" ? "agy_acp_server.exe" : "agy_ac
 const harnessName =
   hostPlatform === "win32" ? "localharness_external.exe" : "localharness_external";
 
+const cliName = hostPlatform === "win32" ? "agy.exe" : "agy";
+
+/** Answers `<cli> --version` with fixed output and records each question. */
+const cliVersionSpawner = (calls: string[], output: string) =>
+  ChildProcessSpawner.make((command) => {
+    if (command._tag !== "StandardCommand") return Effect.die("Expected one version check.");
+    calls.push([command.command, ...command.args].join(" "));
+    return Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: Stream.make(new TextEncoder().encode(output)),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    );
+  });
+
 function releaseAsset(
   archive: Uint8Array = completeArchive,
   platform: NodeJS.Platform = hostPlatform,
@@ -238,7 +262,7 @@ const expectPreviousRelease = Effect.fn("test.expectPreviousAntigravityRelease")
     path.join(installation.managedDirectory, "versions", previousReleaseId),
   );
   expect(yield* fs.readFileString(resolved.executablePath)).toBe(serverContents);
-  expect(yield* fs.readFileString(resolved.harnessPath)).toBe(harnessContents);
+  expect(yield* fs.readFileString(resolved.harnessPath ?? "")).toBe(harnessContents);
   expect((yield* installation.state).installedVersion).toBe(previousVersion);
 });
 
@@ -282,7 +306,9 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       expect(validation?.version).toBe("fixture-new");
       if (!validation) return yield* Effect.die("Expected runtime validation.");
       expect(yield* fs.readFileString(validation.executable.executablePath)).toBe(serverContents);
-      expect(yield* fs.readFileString(validation.executable.harnessPath)).toBe(harnessContents);
+      expect(yield* fs.readFileString(validation.executable.harnessPath ?? "")).toBe(
+        harnessContents,
+      );
 
       yield* Deferred.succeed(finishValidation, undefined);
       expect(yield* terminalState(installation)).toMatchObject({
@@ -294,9 +320,9 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       yield* Deferred.await(stagingReleased);
       const selected = yield* installation.resolve();
       expect(selected).toMatchObject({ source: "managed", version: "fixture-new" });
-      expect(path.dirname(selected.harnessPath)).toBe(path.dirname(selected.executablePath));
+      expect(path.dirname(selected.harnessPath ?? "")).toBe(path.dirname(selected.executablePath));
       expect(yield* fs.readFileString(selected.executablePath)).toBe(serverContents);
-      expect(yield* fs.readFileString(selected.harnessPath)).toBe(harnessContents);
+      expect(yield* fs.readFileString(selected.harnessPath ?? "")).toBe(harnessContents);
       expect(yield* fs.readDirectory(path.join(installation.managedDirectory, "versions"))).toEqual(
         [releaseAsset().sha256],
       );
@@ -890,7 +916,7 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       Effect.gen(function* () {
         const { installation, baseDir, fs, path } = yield* makeHarness({ previous: true });
         const previous = yield* installation.resolve();
-        yield* fs.remove(previous.harnessPath);
+        yield* fs.remove(previous.harnessPath ?? "");
         const externalDirectory = path.join(baseDir, "external");
         yield* fs.makeDirectory(externalDirectory);
         yield* fs.writeFileString(path.join(externalDirectory, executableName), "external server", {
@@ -1008,6 +1034,116 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
           path.join(installation.managedDirectory, "active.json"),
         ]);
       }),
+  );
+
+  it.effect(
+    "takes the official CLI from Binary path without a harness, and never from PATH alone",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-cli-" });
+        const cliPath = path.join(directory, cliName);
+        yield* fs.writeFileString(cliPath, "official cli", { mode: 0o755 });
+        const versionChecks: string[] = [];
+        const { installation } = yield* makeHarness({ path: directory }).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            cliVersionSpawner(versionChecks, "agy 1.5.18\n"),
+          ),
+        );
+
+        // The CLI on PATH does not change what an untouched Binary path selects.
+        expect(yield* installation.resolve().pipe(Effect.flip)).toMatchObject({
+          operation: "resolve",
+          detail: expect.stringContaining("Antigravity is not installed"),
+        });
+        expect(versionChecks).toEqual([]);
+
+        for (const binaryPath of [cliPath, cliName]) {
+          expect(yield* installation.resolve(binaryPath)).toEqual({
+            executablePath: cliPath,
+            harnessPath: null,
+            source: "override",
+            version: "1.5.18",
+            managedVersionDirectory: null,
+          });
+        }
+        // The version is asked once per file, not on every health check.
+        expect(versionChecks).toEqual([`${cliPath} --version`]);
+      }),
+  );
+
+  it.effect("refuses an official CLI older than 1.5", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-cli-" });
+      const cliPath = path.join(directory, cliName);
+      yield* fs.writeFileString(cliPath, "official cli", { mode: 0o755 });
+      const { installation } = yield* makeHarness().pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          cliVersionSpawner([], "1.4.9\n"),
+        ),
+      );
+      expect(yield* installation.resolve(cliPath).pipe(Effect.flip)).toMatchObject({
+        operation: "resolve",
+        detail: "Antigravity CLI 1.4.9 is too old. Update it to 1.5 or newer.",
+      });
+    }),
+  );
+
+  it.effect("accepts a CLI that reports no version, and asks it only once", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-cli-" });
+      const cliPath = path.join(directory, cliName);
+      yield* fs.writeFileString(cliPath, "official cli", { mode: 0o755 });
+      const versionChecks: string[] = [];
+      const { installation } = yield* makeHarness().pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          cliVersionSpawner(versionChecks, "development build\n"),
+        ),
+      );
+      expect((yield* installation.resolve(cliPath)).version).toBeNull();
+      expect((yield* installation.resolve(cliPath)).version).toBeNull();
+      expect(versionChecks).toEqual([`${cliPath} --version`]);
+    }),
+  );
+
+  it.effect("still requires the harness beside a custom standalone server", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-server-" });
+      const serverPath = path.join(directory, executableName);
+      yield* fs.writeFileString(serverPath, "external server", { mode: 0o755 });
+      const versionChecks: string[] = [];
+      const { installation } = yield* makeHarness().pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          cliVersionSpawner(versionChecks, "1.5.18\n"),
+        ),
+      );
+      expect(yield* installation.resolve(serverPath).pipe(Effect.flip)).toMatchObject({
+        operation: "resolve",
+        detail: expect.stringContaining("localharness_external sibling"),
+      });
+
+      const harnessPath = path.join(directory, harnessName);
+      yield* fs.writeFileString(harnessPath, "external harness", { mode: 0o755 });
+      expect(yield* installation.resolve(serverPath)).toEqual({
+        executablePath: yield* fs.realPath(serverPath),
+        harnessPath: yield* fs.realPath(harnessPath),
+        source: "override",
+        version: null,
+        managedVersionDirectory: null,
+      });
+      expect(versionChecks).toEqual([]);
+    }),
   );
 
   it.effect("reports unsupported hosts without downloading or changing state", () =>

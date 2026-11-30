@@ -82,6 +82,8 @@ export interface WorkLogEntry {
   toolData?: unknown;
   /** A failed command whose exit 1 only answers "no" (see `isQuietCommandExit`). */
   quietExit?: boolean;
+  commandExitCode?: number;
+  toolResultIsError?: boolean;
   itemType?: ToolLifecycleItemType;
   requestKind?: PendingApproval["requestKind"];
   /** From runtime item / task payload `status` when present (e.g. tool.updated). */
@@ -482,6 +484,21 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   if (toolLifecycleStatus) {
     entry.toolLifecycleStatus = toolLifecycleStatus;
   }
+  if (itemType === "command_execution") {
+    const data = asRecord(payload?.data);
+    const exitCode = asNumber(asRecord(data?.item)?.exitCode);
+    // Older Claude Bash rows kept the adapter's terminal status and only a preview of the result.
+    if (
+      payload?.status === "completed" &&
+      data?.toolName === "Bash" &&
+      typeof asRecord(data.rawOutput)?.content === "string"
+    ) {
+      entry.toolResultIsError = false;
+    }
+    if (exitCode !== null) entry.commandExitCode = exitCode;
+  }
+  if (typeof payload?.toolResultIsError === "boolean")
+    entry.toolResultIsError = payload.toolResultIsError;
   if (isQuietCommandExit({ itemType, status: toolLifecycleStatus, data: payload?.data })) {
     entry.quietExit = true;
   }

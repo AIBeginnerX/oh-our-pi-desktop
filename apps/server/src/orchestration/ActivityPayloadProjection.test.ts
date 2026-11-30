@@ -1,3 +1,4 @@
+import { isQuietCommandExit } from "@t3tools/shared/quietExit";
 import { describe, expect, it } from "vite-plus/test";
 import type { OrchestrationThreadActivity } from "@t3tools/contracts";
 import { projectActivityPayload } from "./ActivityPayloadProjection.ts";
@@ -44,6 +45,270 @@ describe("projectActivityPayload", () => {
     expect(data.somethingClientNeverReads).toBeUndefined();
   });
 
+  it.each([
+    [1, "", true],
+    [2, "", false],
+    [1, "first line\npermission denied", false],
+    [null, "", false],
+  ] as const)(
+    "retains the query verdict across projections (%s, %s)",
+    (exitCode, output, quietExit) => {
+      const source = activity({
+        itemType: "command_execution",
+        status: "failed",
+        data: { item: { command: "rg missing src", exitCode, aggregatedOutput: output } },
+      });
+      const projected = projectActivityPayload(source);
+      expect(projected.payload).toMatchObject({ data: { quietExit } });
+      expect(projectActivityPayload(projected).payload).toEqual(projected.payload);
+    },
+  );
+
+  it.each([
+    ['grep "$HOME" /dev/null', true],
+    ['grep "${HOME}" /dev/null', true],
+    ['false && grep "$HOME" /dev/null', false],
+    ['grep "$(false)" /dev/null', false],
+  ] as const)("replays the search verdict for %s", (command, expected) => {
+    const source = activity({
+      itemType: "command_execution",
+      status: "failed",
+      data: { item: { command, exitCode: 1, aggregatedOutput: "" } },
+    });
+    const replay = projectActivityPayload(projectActivityPayload(source));
+    expect(replay.payload).toMatchObject({ data: { quietExit: expected } });
+    expect(isQuietCommandExit(replay.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+      expected,
+    );
+  });
+
+  it.each([
+    { item: { command: "grep -Fc [abc /dev/null", exitCode: 1, aggregatedOutput: "0" } },
+    { command: "grep -Fc [abc /dev/null", rawOutput: { content: "Exit code 1\n0", stderr: "" } },
+    {
+      input: { command: "grep -Fc [abc /dev/null" },
+      result: { content: "Exit code 1\n0" },
+    },
+  ])("retains a reported zero count through reload and reprojection", (data) => {
+    const source = activity({ itemType: "command_execution", status: "failed", data });
+    expect(isQuietCommandExit(source.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+      true,
+    );
+    const projected = projectActivityPayload(source);
+    expect(projected.payload).toMatchObject({ data: { quietExit: true } });
+    const reloaded = projectActivityPayload(JSON.parse(JSON.stringify(projected)));
+    expect(reloaded.payload).toMatchObject({ data: { quietExit: true } });
+    expect(isQuietCommandExit(reloaded.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+      true,
+    );
+  });
+
+  it.each([undefined, true])(
+    "keeps quoted-prefix malformed brackets conservative when output was lost (%s)",
+    (quietExit) => {
+      for (const command of ['grep -F "prefix"[ /dev/null', "grep -F 'prefix'[ /dev/null"]) {
+        for (const data of [
+          { quietExit, item: { command, exitCode: 1 } },
+          { quietExit, command, rawOutput: { content: "Exit code 1" } },
+        ]) {
+          const source = activity({ itemType: "command_execution", status: "failed", data });
+          expect(
+            isQuietCommandExit(source.payload as Parameters<typeof isQuietCommandExit>[0]),
+          ).toBe(false);
+          const projected = projectActivityPayload(source);
+          expect(projected.payload).toMatchObject({ data: { quietExit: false } });
+          const reloaded = projectActivityPayload(JSON.parse(JSON.stringify(projected)));
+          expect(reloaded.payload).toMatchObject({ data: { quietExit: false } });
+          expect(
+            isQuietCommandExit(reloaded.payload as Parameters<typeof isQuietCommandExit>[0]),
+          ).toBe(false);
+        }
+      }
+    },
+  );
+
+  it("retains an explicitly silent Claude bracket search through projection", () => {
+    const source = activity({
+      itemType: "command_execution",
+      status: "failed",
+      data: { input: { command: "grep -F [abc /dev/null" }, result: { content: "Exit code 1" } },
+    });
+    expect(projectActivityPayload(projectActivityPayload(source)).payload).toMatchObject({
+      data: { quietExit: true },
+    });
+  });
+
+  it("keeps a stored failure when only the Claude exit-code header survived", () => {
+    const source = activity({
+      itemType: "command_execution",
+      status: "failed",
+      data: { quietExit: false, command: "grep absent src", rawOutput: { content: "Exit code 1" } },
+    });
+    expect(projectActivityPayload(source).payload).toMatchObject({ data: { quietExit: false } });
+  });
+
+  it.each([undefined, false, true])(
+    "uses raw search output before cached verdicts (%s)",
+    (quietExit) => {
+      for (const command of ["grep -F [ /dev/null", "/bin/bash -lc 'grep -F [ /dev/null'"]) {
+        for (const output of [
+          "",
+          "zsh:1: bad pattern: [abc",
+          "search starting\nzsh:1: bad pattern: [abc",
+        ]) {
+          const expected = output === "";
+          for (const data of [
+            { quietExit, item: { command, exitCode: 1, aggregatedOutput: output } },
+            { quietExit, input: { command }, result: { content: `Exit code 1\n${output}` } },
+          ]) {
+            const source = activity({ itemType: "command_execution", status: "failed", data });
+            expect(
+              isQuietCommandExit(source.payload as Parameters<typeof isQuietCommandExit>[0]),
+            ).toBe(expected);
+            const projected = projectActivityPayload(source);
+            const reloaded = projectActivityPayload(JSON.parse(JSON.stringify(projected)));
+            expect(reloaded.payload).toMatchObject({ data: { quietExit: expected } });
+            expect(
+              isQuietCommandExit(reloaded.payload as Parameters<typeof isQuietCommandExit>[0]),
+            ).toBe(expected);
+          }
+        }
+      }
+    },
+  );
+
+  it.each([
+    { command: "grep -F [abc /dev/null", content: "Exit code 1\n" },
+    { command: "grep needle /dev/null", content: "Exit code 1" },
+    { command: "grep -F [abc /dev/null", content: "Exit code 1\n", aggregatedOutput: "" },
+  ])(
+    "retains separate stderr failures through server replay (%j)",
+    ({ command, content, aggregatedOutput }) => {
+      const source = activity({
+        itemType: "command_execution",
+        status: "failed",
+        data: {
+          quietExit: true,
+          command,
+          ...(aggregatedOutput === undefined
+            ? {}
+            : { item: { command, exitCode: 1, aggregatedOutput } }),
+          rawOutput: { content, stderr: "zsh:1: bad pattern: [abc" },
+        },
+      });
+      expect(isQuietCommandExit(source.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+        false,
+      );
+      const projected = projectActivityPayload(source);
+      expect(projected.payload).toMatchObject({ status: "failed", data: { quietExit: false } });
+      const reloaded = projectActivityPayload(JSON.parse(JSON.stringify(projected)));
+      expect(reloaded.payload).toMatchObject({ status: "failed", data: { quietExit: false } });
+      expect(isQuietCommandExit(reloaded.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each([undefined, false, true])(
+    "keeps ambiguous legacy output conservative (%s)",
+    (quietExit) => {
+      for (const command of ["grep -F [abc /dev/null", "/bin/zsh -lc 'grep -F [abc /dev/null'"]) {
+        const source = activity({
+          itemType: "command_execution",
+          status: "failed",
+          data: { quietExit, item: { command, exitCode: 1 } },
+        });
+        const reloaded = projectActivityPayload(
+          JSON.parse(JSON.stringify(projectActivityPayload(source))),
+        );
+        expect(reloaded.payload).toMatchObject({ data: { quietExit: false } });
+      }
+      const mistaken = activity({
+        itemType: "command_execution",
+        status: "failed",
+        data: { quietExit: false, item: { command: "grep -F [ /dev/null", exitCode: 1 } },
+      });
+      expect(projectActivityPayload(mistaken).payload).toMatchObject({
+        data: { quietExit: false },
+      });
+    },
+  );
+
+  it.each([undefined, true])("preserves shell pattern failures on reload (%s)", (quietExit) => {
+    for (const [command, output, expected] of [
+      ["rg [ src", "zsh:1: bad pattern: [", false],
+      ["rg [ src", "", true],
+      ["rg prefix[ src", "", true],
+      ["rg absent file[12]", "", true],
+      ['rg -F "[" src', "zsh:1: bad pattern: [", false],
+      ['rg -F "[" src', "", true],
+      ["rg -F '[' src", "", true],
+      ['rg -F pre"["fix src', "", true],
+      ["[ -e missing ]", "", true],
+      ["[[ -e missing ]]", "", true],
+    ] as const) {
+      const source = activity({
+        itemType: "command_execution",
+        status: "failed",
+        data: { quietExit, item: { command, exitCode: 1, aggregatedOutput: output } },
+      });
+      expect(isQuietCommandExit(source.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+        expected,
+      );
+      const projected = projectActivityPayload(source);
+      const reloaded = projectActivityPayload(JSON.parse(JSON.stringify(projected)));
+      expect(reloaded.payload).toMatchObject({ data: { quietExit: expected } });
+      expect(isQuietCommandExit(reloaded.payload as Parameters<typeof isQuietCommandExit>[0])).toBe(
+        expected,
+      );
+    }
+  });
+
+  it.each([undefined, true])(
+    "preserves a failure before a skipped search on replay (%s)",
+    (quietExit) => {
+      const data = {
+        item: { command: 'sh -c "exit 1" && grep present /dev/null', exitCode: 1 },
+        quietExit,
+      };
+      const source = activity({ itemType: "command_execution", status: "failed", data });
+      const projected = projectActivityPayload(projectActivityPayload(source));
+      expect(projected.payload).toMatchObject({ data: { quietExit: false } });
+      expect(
+        isQuietCommandExit(projected.payload as Parameters<typeof isQuietCommandExit>[0]),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    ["mcp_tool_call", { result: { is_error: true } }],
+    ["mcp_tool_call", { item: { status: "completed", result: { isError: true } } }],
+    ["command_execution", { item: { command: "exit 2", exitCode: 2 } }],
+  ] as const)("keeps structured %s failures on replay", (itemType, data) => {
+    const projected = projectActivityPayload(activity({ itemType, data, status: "completed" }));
+    expect(projectActivityPayload(projected).payload).toMatchObject({ status: "failed" });
+  });
+
+  it.each([false, true, undefined])(
+    "keeps Claude's tool result verdict after replay (%s)",
+    (is_error) => {
+      const source = activity({
+        itemType: "command_execution",
+        status: "completed",
+        data: {
+          toolName: "Bash",
+          input: { command: "cat diagnostics" },
+          result: { type: "tool_result", is_error, content: "File not found" },
+        },
+      });
+      const projected = projectActivityPayload(projectActivityPayload(source));
+      expect(projected.payload).toMatchObject({
+        toolResultIsError: is_error === true,
+        status: is_error ? "failed" : "completed",
+      });
+    },
+  );
+
   it("keeps a bounded Codex command output summary", () => {
     const projected = projectActivityPayload(
       activity({
@@ -51,6 +316,7 @@ describe("projectActivityPayload", () => {
         data: {
           item: {
             command: "/bin/zsh -lc 'printf hello'",
+            exitCode: 0,
             aggregatedOutput: `hello from codex\n${"x".repeat(5000)}`,
           },
         },
@@ -59,6 +325,7 @@ describe("projectActivityPayload", () => {
     const data = (projected.payload as Record<string, unknown>).data as Record<string, unknown>;
     expect(data.item).toEqual({
       command: "/bin/zsh -lc 'printf hello'",
+      exitCode: 0,
       aggregatedOutput: "hello from codex",
     });
     expect(JSON.stringify(projected.payload).length).toBeLessThan(500);

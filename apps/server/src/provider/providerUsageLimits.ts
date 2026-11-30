@@ -3,6 +3,8 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 
 const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   session: 0,
@@ -44,6 +46,40 @@ export function makeUnavailableUsageLimits(input: {
       reason: input.reason,
       ...(input.message ? { message: input.message } : {}),
     },
+  };
+}
+
+const USAGE_LOOKUP_TTL_MS = 5 * 60_000;
+
+export const hasUsageData = (limits: ServerProviderUsageLimits) => limits.unavailable === undefined;
+
+/**
+ * Keeps one usage lookup from reaching its vendor more than once in five minutes, whatever asks
+ * for it: the status timer, a manual refresh, or a refresh that also reloads models. Make one per
+ * provider instance. `key` names what the answer depends on, so a changed setting is asked again.
+ * Only an answer with data is kept; a failure or an unavailable answer is tried again next time.
+ */
+export function makeUsageLookupCache<A>(hasData: (result: A) => boolean) {
+  let cached: { readonly key: string; readonly result: A; readonly until: number } | undefined;
+  let generation = 0;
+  return {
+    get: <E, R>(key: string, lookup: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (cached?.key === key && cached.until > now) return cached.result;
+        const startedGeneration = generation;
+        const result = yield* lookup;
+        // An answer that was on its way when the cache was cleared belongs to the old state.
+        if (generation === startedGeneration) {
+          cached = hasData(result) ? { key, result, until: now + USAGE_LOOKUP_TTL_MS } : undefined;
+        }
+        return result;
+      }),
+    /** Forget the answer, for when the account or what it has left just changed. */
+    clear: Effect.sync(() => {
+      cached = undefined;
+      generation++;
+    }),
   };
 }
 

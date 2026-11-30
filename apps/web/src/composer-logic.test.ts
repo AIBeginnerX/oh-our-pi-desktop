@@ -22,6 +22,7 @@ import {
   replaceTextRange,
 } from "./composer-logic";
 import { carryDisplacedCustomAnswerIntoPrompt } from "./pendingUserInput";
+import { expandPastedTextReferences } from "./lib/composerContextRecords";
 import { formatTerminalContextReference } from "./lib/terminalContext";
 
 describe("/btw", () => {
@@ -39,12 +40,26 @@ describe("/btw", () => {
       "look at /btw",
     ]) {
       prompt.current = text;
-      if (!handleComposerSideQuestion(prompt)) sends.push(text);
+      if (!handleComposerSideQuestion(prompt, (question) => question)) sends.push(text);
       expect(prompt.current).toBe(text);
     }
     unregister();
     expect(answers).toEqual(["What changed?", "Why?"]);
     expect(sends).toEqual(["/btwice", "look at /btw"]);
+  });
+
+  it("hands the handler the question with pasted-text chips expanded", () => {
+    const pasted = { id: "p1", text: "log line\n".repeat(11) };
+    const prompt = {
+      current: `/btw why [x](t3-context://v1/pasted-text/pasted-text_p1) ?`,
+    };
+    const answers: string[] = [];
+    const unregister = registerComposerSideQuestion(prompt, (question) => answers.push(question));
+    handleComposerSideQuestion(prompt, (question) =>
+      expandPastedTextReferences(question, [pasted]),
+    );
+    unregister();
+    expect(answers).toEqual([`why ${pasted.text} ?`]);
   });
 });
 

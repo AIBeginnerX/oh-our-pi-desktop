@@ -81,6 +81,7 @@ describe("makeProviderProcessEnvironment", () => {
         PATH: "/bin",
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
         GROK_TELEMETRY_ENABLED: "false",
         ZCODE_MODEL_TELEMETRY_ENABLED: "false",
       });
@@ -90,16 +91,89 @@ describe("makeProviderProcessEnvironment", () => {
   );
 
   it.each([
-    ["claudeCode", { GROK_TELEMETRY_ENABLED: "false", ZCODE_MODEL_TELEMETRY_ENABLED: "false" }],
-    ["grok", { ZCODE_MODEL_TELEMETRY_ENABLED: "false" }],
+    [
+      "claudeCode",
+      {
+        DISABLE_ERROR_REPORTING: "1",
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        GROK_TELEMETRY_ENABLED: "false",
+        ZCODE_MODEL_TELEMETRY_ENABLED: "false",
+      },
+    ],
+    [
+      "grok",
+      {
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        ZCODE_MODEL_TELEMETRY_ENABLED: "false",
+      },
+    ],
     [
       "zcode",
-      { DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", GROK_TELEMETRY_ENABLED: "false" },
+      {
+        DISABLE_TELEMETRY: "1",
+        DISABLE_ERROR_REPORTING: "1",
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        GROK_TELEMETRY_ENABLED: "false",
+      },
     ],
   ] as const)("leaves only %s's own defaults out when its switch is on", (cli, expected) => {
     expect(
       makeProviderProcessEnvironment(undefined, { PATH: "/bin" }, { telemetryOn: cli }),
     ).toEqual({ PATH: "/bin", ...expected });
+  });
+
+  it("leaves out DISABLE_ERROR_REPORTING when errorReportingOn is true", () => {
+    const environment = makeProviderProcessEnvironment(
+      undefined,
+      { PATH: "/bin" },
+      { errorReportingOn: true },
+    );
+
+    expect(environment).toEqual({
+      PATH: "/bin",
+      DISABLE_TELEMETRY: "1",
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      GROK_TELEMETRY_ENABLED: "false",
+      ZCODE_MODEL_TELEMETRY_ENABLED: "false",
+    });
+    expect(environment.DISABLE_ERROR_REPORTING).toBeUndefined();
+  });
+
+  it("keeps error reports off for a CLI whose switch is off, whatever Grok was told", () => {
+    const base = { GROK_ERROR_REPORTING: "false" };
+    expect(makeProviderProcessEnvironment(undefined, base).DISABLE_ERROR_REPORTING).toBeUndefined();
+    expect(
+      makeProviderProcessEnvironment(undefined, base, { errorReportingOn: false })
+        .DISABLE_ERROR_REPORTING,
+    ).toBe("1");
+  });
+
+  it("keeps an explicit DISABLE_ERROR_REPORTING from the instance even with errorReportingOn", () => {
+    const environment = makeProviderProcessEnvironment(
+      [{ name: "DISABLE_ERROR_REPORTING", value: "1", sensitive: false }],
+      { PATH: "/bin" },
+      { errorReportingOn: true },
+    );
+
+    expect(environment.DISABLE_ERROR_REPORTING).toBe("1");
+  });
+
+  it("defaults CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY to 1 and keeps an explicit value", () => {
+    expect(
+      makeProviderProcessEnvironment(undefined, { PATH: "/bin" })
+        .CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
+    ).toBe("1");
+    expect(
+      makeProviderProcessEnvironment(
+        [{ name: "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", value: "0", sensitive: false }],
+        { PATH: "/bin" },
+      ).CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
+    ).toBe("0");
+    expect(
+      makeProviderProcessEnvironment(undefined, {
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "0",
+      }).CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
+    ).toBe("0");
   });
 
   it("keeps a value the user set even when that CLI's switch is on", () => {
@@ -109,7 +183,12 @@ describe("makeProviderProcessEnvironment", () => {
         { DISABLE_TELEMETRY: "1" },
         { telemetryOn: "claudeCode" },
       ),
-    ).toEqual({ DISABLE_TELEMETRY: "1", ZCODE_MODEL_TELEMETRY_ENABLED: "false" });
+    ).toEqual({
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      ZCODE_MODEL_TELEMETRY_ENABLED: "false",
+    });
   });
 
   it.each(["0", "", "false", "1"])("preserves explicit disable values (%j)", (value) => {
@@ -121,6 +200,7 @@ describe("makeProviderProcessEnvironment", () => {
     ).toEqual({
       DISABLE_TELEMETRY: value,
       DISABLE_ERROR_REPORTING: value,
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
       ZCODE_MODEL_TELEMETRY_ENABLED: "false",
     });
   });
@@ -144,7 +224,11 @@ describe("makeProviderProcessEnvironment", () => {
           fromInstance ? overrides : undefined,
           fromInstance ? {} : choices,
         ),
-      ).toEqual({ ...choices, ZCODE_MODEL_TELEMETRY_ENABLED: "false" });
+      ).toEqual({
+        ...choices,
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        ZCODE_MODEL_TELEMETRY_ENABLED: "false",
+      });
     },
   );
 
@@ -189,6 +273,7 @@ describe("makeProviderProcessEnvironment", () => {
     ).toEqual({
       DISABLE_TELEMETRY: "",
       DISABLE_ERROR_REPORTING: "0",
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
       GROK_TELEMETRY_ENABLED: "true",
       ZCODE_MODEL_TELEMETRY_ENABLED: "false",
     });

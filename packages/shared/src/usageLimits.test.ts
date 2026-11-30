@@ -17,6 +17,7 @@ import {
   withUsageLimitsCommands,
   collectLimitAccounts,
   collectExternalUsageLinks,
+  collectLimitGuidance,
   collectLimitNotices,
   collectLimitPools,
   displayLimitWindows,
@@ -792,6 +793,97 @@ describe("collectLimitNotices", () => {
       serverConfig: { providers: [], usageLimitSources: [] },
     });
     expect(collectLimitNotices(one)[0]).toBe("Laptop · Claude Max: Could not read limits.");
+  });
+
+  it("collects unsupported guidance apart from notices, unless an external link carries it", () => {
+    const turnOn = "Turn on Show usage limits in Antigravity's provider settings to see limits.";
+    const guided = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Antigravity",
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "unsupported", message: turnOn },
+      },
+    });
+    const linked = provider({
+      instanceId: ProviderInstanceId.make("linked"),
+      displayName: "Linked",
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "unsupported", message: "Track usage in ChatGPT." },
+        externalUsage: { label: "ChatGPT usage", url: "https://chatgpt.com/#settings/Usage" },
+      },
+    });
+    const bare = provider({
+      instanceId: ProviderInstanceId.make("bare"),
+      usageLimits: { checkedAt, windows: [], unavailable: { reason: "unsupported" } },
+    });
+    const failed = provider({
+      instanceId: ProviderInstanceId.make("failed"),
+      displayName: "Failed",
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Could not reach the service." },
+      },
+    });
+    const withFailed = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          ...laptop,
+          serverConfig: { providers: [guided, linked, bare, failed], usageLimitSources: [] },
+        },
+      ],
+    ]);
+    expect(collectLimitGuidance(withFailed)).toEqual([
+      {
+        environmentId: EnvironmentId.make("env-a"),
+        instanceId: ProviderInstanceId.make("antigravity"),
+        driver: guided.driver,
+        text: `Antigravity: ${turnOn}`,
+      },
+    ]);
+    expect(collectLimitNotices(withFailed)).toEqual(["Failed: Could not reach the service."]);
+  });
+
+  it("keeps guidance addressable per environment and per instance", () => {
+    const off = (instanceId: string) =>
+      provider({
+        instanceId: ProviderInstanceId.make(instanceId),
+        displayName: "Cursor",
+        usageLimits: {
+          checkedAt,
+          windows: [],
+          unavailable: { reason: "unsupported", message: "Sign in." },
+        },
+      });
+    const two = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        { ...laptop, serverConfig: { providers: [off("one"), off("two")], usageLimitSources: [] } },
+      ],
+      [
+        EnvironmentId.make("env-b"),
+        {
+          entry: { target: { label: "Desktop" } },
+          serverConfig: { providers: [off("one")], usageLimitSources: [] },
+        },
+      ],
+    ]);
+    expect(
+      collectLimitGuidance(two).map(({ environmentId, instanceId, text }) => [
+        environmentId,
+        instanceId,
+        text,
+      ]),
+    ).toEqual([
+      ["env-a", "one", "Laptop · Cursor: Sign in."],
+      ["env-a", "two", "Laptop · Cursor: Sign in."],
+      ["env-b", "one", "Desktop · Cursor: Sign in."],
+    ]);
   });
 });
 

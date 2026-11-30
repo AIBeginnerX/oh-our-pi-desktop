@@ -41,6 +41,9 @@ export interface DeviceTabTarget {
   name: string;
 }
 
+export const deviceSurfaceId = (target: Pick<DeviceTabTarget, "hostId" | "deviceId">) =>
+  `device:${encodeURIComponent(target.hostId)}:${encodeURIComponent(target.deviceId)}` as const;
+
 export type RightPanelSurface =
   | { id: `browser:${string}`; kind: "preview"; resourceId: string }
   | { id: "browser:new"; kind: "preview"; resourceId: null }
@@ -138,6 +141,11 @@ interface RightPanelStoreState {
     kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request">,
   ) => void;
   openChat: (ref: ScopedThreadRef, target: ScopedThreadRef | null) => void;
+  setDevicePreviewDismissed: (
+    ref: ScopedThreadRef,
+    target: DeviceTabTarget,
+    dismissed: boolean,
+  ) => void;
   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
@@ -284,6 +292,7 @@ const upsertSurface = (
   surface: RightPanelSurface,
   activate = true,
 ): ThreadRightPanelState => ({
+  ...current,
   isOpen: true,
   surfaces: current.surfaces.some((entry) => entry.id === surface.id)
     ? current.surfaces
@@ -578,11 +587,24 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           }),
         );
       },
+      setDevicePreviewDismissed: (ref, target, dismissed) =>
+        set((state) =>
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const id = deviceSurfaceId(target);
+            const ids = current.dismissedDeviceSurfaceIds ?? [];
+            if (ids.includes(id) === dismissed) return current;
+            return {
+              ...current,
+              dismissedDeviceSurfaceIds: dismissed
+                ? [...ids, id]
+                : ids.filter((entry) => entry !== id),
+            };
+          }),
+        ),
       openDevice: (ref, target, automatic = false) =>
         set((state) =>
           (automatic ? automaticUpdate : userAction)(state, scopedThreadKey(ref), (current) => {
-            const id =
-              `device:${encodeURIComponent(target.hostId)}:${encodeURIComponent(target.deviceId)}` as const;
+            const id = deviceSurfaceId(target);
             if (automatic && current.dismissedDeviceSurfaceIds?.includes(id)) return current;
             const surface: RightPanelSurface = { id, kind: "device", target };
             const existing = current.surfaces.find((entry) => entry.id === id);

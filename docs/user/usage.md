@@ -89,7 +89,9 @@ Filter with the environment dropdown to see what a single machine has.
 
 Opening Limits checks the selected connected environments automatically. Each client waits at
 least five minutes between automatic checks of an environment, including after a failed check.
-If a window still looks stale, refresh Limits to re-check every provider and hub.
+If a window still looks stale, refresh Limits to re-check every provider and hub. Cursor,
+Antigravity, and Claude reset credits are asked for at most once every five minutes, so a refresh
+inside that time shows the last answer.
 
 When an account's weekly window has 1% or less left, the **Usage** icon in the sidebar turns red
 and OOP warns you once for that weekly period, through the in-app toast and system notification
@@ -109,7 +111,10 @@ its monthly allowance, including separate Auto and API usage, using the CLI logi
 usage. Keychain login is used for limits only with Cursor's default API endpoint. If you configure
 a custom Cursor endpoint, use an explicit token or file-based CLI login for limits.
 
-Antigravity reports its Gemini and shared Claude & GPT allowances for Google sign-ins. ZCode
+Antigravity limits are off by default. Google offers outside apps no way to read them, so OOP has
+to read the profile's Google sign-in and ask Google's servers directly, which Google may treat as
+grounds to restrict an account. To see the Gemini and shared Claude & GPT allowances anyway, turn
+on **Show usage limits** in the Antigravity provider settings. ZCode
 reports the 5-hour, weekly, and monthly MCP limits of the Z.ai or BigModel coding plan it is signed
 in with. MiniMax Code reports the rolling and weekly Token Plan limits of its account, per model
 (general text, then media such as video). It reads the `mcode login` session, which stays fresh

@@ -78,6 +78,8 @@ export async function sendMultipleModels({
   composerFilesSnapshot,
   setComposerDraftTerminalContexts,
   composerTerminalContextsSnapshot,
+  setComposerDraftPastedTexts,
+  composerPastedTextsSnapshot,
   setComposerDraftPreviewAnnotations,
   composerPreviewAnnotationsSnapshot,
   setComposerDraftReviewComments,
@@ -156,7 +158,9 @@ export async function sendMultipleModels({
   addComposerDraftFiles: SendSources["threadState"]["addComposerDraftFiles"];
   composerFilesSnapshot: import("../composerDraftStore.types").ComposerFileAttachment[];
   setComposerDraftTerminalContexts: SendSources["threadState"]["setComposerDraftTerminalContexts"];
+  setComposerDraftPastedTexts: SendSources["threadState"]["setComposerDraftPastedTexts"];
   composerTerminalContextsSnapshot: import("../lib/terminalContext").TerminalContextDraft[];
+  composerPastedTextsSnapshot: import("../composerDraftStore.types").ComposerPastedText[];
   setComposerDraftPreviewAnnotations: SendSources["threadState"]["setComposerDraftPreviewAnnotations"];
   composerPreviewAnnotationsSnapshot: PreviewAnnotationPayload[];
   setComposerDraftReviewComments: SendSources["threadState"]["setComposerDraftReviewComments"];
@@ -398,6 +402,7 @@ export async function sendMultipleModels({
         );
         addComposerDraftFiles(composerDraftTarget, composerFilesSnapshot);
         setComposerDraftTerminalContexts(composerDraftTarget, composerTerminalContextsSnapshot);
+        setComposerDraftPastedTexts(composerDraftTarget, composerPastedTextsSnapshot);
         setComposerDraftPreviewAnnotations(composerDraftTarget, composerPreviewAnnotationsSnapshot);
         setComposerDraftReviewComments(composerDraftTarget, composerReviewCommentsSnapshot);
         if (memoryRestoreMatchesProject) {

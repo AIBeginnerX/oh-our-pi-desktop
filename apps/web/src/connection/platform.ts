@@ -47,6 +47,7 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/unstable/http";
 
 import { APP_VERSION } from "../branding";
+import { isPrimaryServerAuthenticated } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import { primaryEnvironmentHttpLayer } from "../environments/primary/httpLayer";
 import {
@@ -694,7 +695,9 @@ const platformConnectionSourceLayer = Layer.effect(
         });
       } else if (primaryTopologyRead.target !== null) {
         const primaryTarget = primaryTopologyRead.target;
-        const signature = `primary|${primaryTarget.target.httpBaseUrl}|${primaryTarget.target.wsBaseUrl}`;
+        // A server hides its computer name from a browser that has not signed in, so the
+        // registration read before sign-in is read again after it.
+        const signature = `primary|${primaryTarget.target.httpBaseUrl}|${primaryTarget.target.wsBaseUrl}|${isPrimaryServerAuthenticated() ? "signed-in" : "signed-out"}`;
         const cached = previous.get(PRIMARY_LOCAL_ENVIRONMENT_ID);
         if (
           cached !== undefined &&
@@ -714,6 +717,12 @@ const platformConnectionSourceLayer = Layer.effect(
             next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cacheEntry);
             registrations.push(built.value);
           } else {
+            // Keep the connection that is already up; its old signature makes the next
+            // rebuild try again.
+            if (cached !== undefined) {
+              next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cached);
+              registrations.push(cached.registration);
+            }
             yield* Ref.set(rebuildFailedRef, true);
           }
         }

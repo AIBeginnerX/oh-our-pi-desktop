@@ -30,6 +30,14 @@ its user-global skill directories under that profile, so the profile links those
 back to the user's real `~/.gemini`; MCP servers, hooks, and rules there stay out of the profile.
 See [profile isolation](../../apps/server/src/provider/antigravityAuthSupport.ts).
 
+Antigravity ships two executables that speak the same protocol: the standalone ACP server with its
+harness sibling, and the official `agy` CLI, which runs as `agy acp`. Only a Binary path naming the
+CLI selects it; discovery never does, so an `agy` on `PATH` cannot change a working setup. The CLI
+ignores the switch for file-based credentials and keeps every profile's Google sign-in in one OS
+keyring entry unless it believes it runs over SSH, which is why its personal sign-in launches with
+`SSH_CONNECTION` set. That also makes it print a sign-in link instead of opening a browser, and
+the tools the agent runs inherit the variable, so they can take the session for a remote one.
+
 The [Antigravity installer](../../apps/server/src/provider/AntigravityInstallation.ts) outlives
 client connections and provider-instance rebuilds. Releases are immutable, with an atomic pointer
 selecting the version for new processes. Running processes hold leases on their version. Updates
@@ -46,7 +54,9 @@ explicit setup or model refresh; background checks use initialization only.
 T3 auth session. The client carries the return URL back to the environment because the provider's
 loopback listener may be on another machine. Forward only the callback for the owned pending flow;
 a successful callback HTTP request is not proof that provider authentication finished. The native
-process owns token exchange and storage.
+process owns token exchange and storage. The CLI has no loopback listener: its `--login` process
+must finish before the ACP process starts, and the client carries back a code pasted from Google's
+page over the same completion request.
 
 Managed ChatGPT sign-in for a remote environment can finish on a local primary. The
 [primary handoff](../../apps/server/src/provider/CodexChatGptHandoff.ts) uses an ephemeral

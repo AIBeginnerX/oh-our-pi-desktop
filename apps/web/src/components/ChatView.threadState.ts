@@ -279,6 +279,7 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
   const setComposerDraftTerminalContexts = useComposerDraftStore(
     (store) => store.setTerminalContexts,
   );
+  const setComposerDraftPastedTexts = useComposerDraftStore((store) => store.setPastedTexts);
   const setComposerDraftPreviewAnnotations = useComposerDraftStore(
     (store) => store.setPreviewAnnotations,
   );
@@ -727,6 +728,7 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
   const previewMiniPlayerVisible = shouldRenderPreviewMiniPlayer(
     activePreviewMiniPlayer?.source ?? null,
     renderedRightPanelSurface,
+    rightPanelState.dismissedDeviceSurfaceIds,
   );
   const canMaximizeRightPanel = rightPanelOpen && !shouldUseRightPanelSheet;
   const rightPanelMaximized =
@@ -907,6 +909,7 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
     addComposerDraftFiles,
     composerTerminalContextsRef,
     setComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerDraftPreviewAnnotations,
     setComposerDraftReviewComments,
     setComposerDraftProjectMemoryReferences,

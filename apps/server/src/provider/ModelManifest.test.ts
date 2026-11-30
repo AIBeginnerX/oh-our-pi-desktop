@@ -91,6 +91,11 @@ describe("classifyModels", () => {
           "gemini-4-hydrogen-medium",
           "gemini-4-hydrogen-high",
           "gemini-4-hydrogen-xhigh",
+          "gemini-pro-orchestrator",
+          "gemini-pro-orchestrator-neon",
+          "gpt-oss-120b-medium",
+          "claude-opus-5-5-high",
+          "claude-sonnet-5-5-low",
         ],
         old: ["gemini-3.5-flash-high"],
       },
@@ -118,11 +123,12 @@ describe("classifyModels", () => {
       };
       for (const [slugs, expected] of [
         [fresh, false],
+        [legacy, true],
         [old, true],
       ] as const) {
         for (const slug of slugs) {
           const [result] = classifyModels(
-            [model({ slug, isLegacy: true })],
+            [model({ slug, ...(expected ? {} : { isLegacy: true }) })],
             manifest,
             ProviderDriverKind.make(driver),
           );

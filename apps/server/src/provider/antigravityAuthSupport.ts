@@ -176,10 +176,15 @@ function authSupportError(detail: string) {
   return new AcpErrors.AcpTransportError({ detail, cause: undefined });
 }
 
+// The agy CLI answers `authenticate` with this internal error when it has no sign-in and no display.
+const NATIVE_CLI_NO_BROWSER_PREFIX = "No browser is available here";
+
 /** Recognizes native auth failures and interactive login blocked by T3. */
 export function isAntigravitySignInRequiredError(error: unknown): boolean {
   return (
-    (isAcpRequestError(error) && error.code === -32000) ||
+    (isAcpRequestError(error) &&
+      (error.code === -32000 ||
+        (error.code === -32603 && error.errorMessage.startsWith(NATIVE_CLI_NO_BROWSER_PREFIX)))) ||
     (isAcpTransportError(error) && error.detail === ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE)
   );
 }
@@ -430,11 +435,14 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   return profile;
 });
 
-/** Applies the same subscription-only launch settings to every ACP process. */
+/**
+ * Applies the same subscription-only launch settings to every ACP process. A null `harnessPath`
+ * is the official `agy` CLI, launched as `agy acp`; anything else is the standalone ACP server.
+ */
 export function buildAntigravityAcpSpawnInput(input: {
   readonly installation: {
     readonly executablePath: string;
-    readonly harnessPath: string;
+    readonly harnessPath: string | null;
   };
   readonly profile: AntigravityProfile;
   readonly cwd: string;
@@ -443,6 +451,44 @@ export function buildAntigravityAcpSpawnInput(input: {
   /** Per-process temp directory. Defaults to the profile's shared temp directory. */
   readonly runtimeTempDirectory?: string;
 }): AcpSpawnInput {
+  if (input.installation.harnessPath === null) {
+    const baseEnv = input.baseEnv ?? process.env;
+    const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
+    const environment = antigravityEnvironment(
+      input.profile,
+      baseEnv,
+      auth,
+      input.runtimeTempDirectory,
+    );
+    return {
+      command: input.installation.executablePath,
+      args: [
+        "acp",
+        "--gemini-dir",
+        input.profile.geminiHome,
+        "--app-data-dir",
+        // The CLI joins this beneath gemini-dir, including when the value is absolute.
+        "antigravity-acp",
+      ],
+      cwd: input.cwd,
+      env: {
+        // Windows treats environment keys as case-insensitive. Remove aliases too.
+        ...Object.fromEntries(
+          Object.entries(environment).filter(
+            ([key]) => key.toUpperCase() !== "AGY_CLI_DISABLE_AUTO_UPDATE",
+          ),
+        ),
+        // The CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
+        // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
+        ...(auth.authMethod === "oauth-personal"
+          ? { SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
+          : {}),
+        // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      },
+      extendEnv: false,
+    };
+  }
   return {
     command: input.installation.executablePath,
     args: input.profile.platform === "linux" ? ["--uid="] : [],
@@ -460,10 +506,17 @@ export function buildAntigravityAcpSpawnInput(input: {
   };
 }
 
-/** Reads only the public authorization request, never an OAuth token file. */
+/** Where `agy acp --login` sends Google; the page shows a code the user pastes back. */
+const ANTIGRAVITY_CODE_REDIRECT_URI = "https://antigravity.google/oauth-callback";
+
+/**
+ * Reads only the public authorization request, never an OAuth token file. `code` is the link
+ * `agy acp --login` prints; `loopback` is the standalone server's.
+ */
 export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAuthorizationUrl")(
   function* (
     authorizationUrl: string,
+    kind: "loopback" | "code" = "loopback",
   ): Effect.fn.Return<AntigravityAuthorizationUrl, AcpErrors.AcpError> {
     const invalidUrl = () =>
       authSupportError("Antigravity returned an invalid Google sign-in URL.");
@@ -475,7 +528,7 @@ export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAutho
     const redirectUri = url.searchParams.get("redirect_uri");
     if (
       url.origin !== "https://accounts.google.com" ||
-      url.pathname !== "/o/oauth2/v2/auth" ||
+      url.pathname !== (kind === "loopback" ? "/o/oauth2/v2/auth" : "/o/oauth2/auth") ||
       url.username !== "" ||
       url.password !== "" ||
       url.hash !== "" ||
@@ -488,15 +541,45 @@ export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAutho
       state.length > 512 ||
       /\s/.test(state) ||
       redirectUri === null ||
-      !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/$/.test(redirectUri)
+      (kind === "loopback"
+        ? !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/$/.test(redirectUri)
+        : redirectUri !== ANTIGRAVITY_CODE_REDIRECT_URI)
     ) {
       return yield* invalidUrl();
     }
+    if (kind === "code") return { authorizationUrl, redirectUri, state };
     const redirect = yield* decodeUrl(redirectUri).pipe(Effect.mapError(invalidUrl));
     if (Number(redirect.port) < 1_024) return yield* invalidUrl();
     return { authorizationUrl, redirectUri, state };
   },
 );
+
+/**
+ * What `agy acp --login` reads after its link: the code the Antigravity page shows, or that page's
+ * URL, which must answer this sign-in. Undefined for anything else, including any line break.
+ */
+export function antigravityLoginResponse(
+  pending: AntigravityAuthorizationUrl,
+  response: string,
+): string | undefined {
+  const value = response.trim();
+  if (/^[\w./~-]{1,2048}$/.test(value)) return value;
+  if (value.length > maxAuthorizationUrlLength || /\s/.test(value)) return undefined;
+  const url = URL.parse(value);
+  if (
+    url === null ||
+    `${url.origin}${url.pathname}` !== pending.redirectUri ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.searchParams.getAll("state").length !== 1 ||
+    url.searchParams.get("state") !== pending.state ||
+    url.searchParams.getAll("code").length !== 1 ||
+    !url.searchParams.get("code")
+  ) {
+    return undefined;
+  }
+  return value;
+}
 
 export function makeAntigravityStdoutTransform(
   input: {
@@ -585,7 +668,8 @@ export function makeAntigravityStderrHandler(
         : undefined;
     if (url === undefined) return Effect.void;
     return url.pipe(
-      Effect.flatMap(parseAntigravityAuthorizationUrl),
+      // Not point-free, so the link kind stays the standalone server's.
+      Effect.flatMap((value) => parseAntigravityAuthorizationUrl(value)),
       Effect.matchEffect({
         onFailure: () => Effect.void,
         onSuccess: (request) =>

@@ -303,11 +303,18 @@ export function registerComposerSideQuestion(
   };
 }
 
-/** Claims the local command even when the question is empty or the composer is unavailable. */
-export function handleComposerSideQuestion(prompt: SideQuestionPromptRef): boolean {
+/**
+ * Claims the local command even when the question is empty or the composer is unavailable.
+ * `expandQuestion` turns chips in the question into the text they stand for, so the question
+ * carries what an inline paste would have.
+ */
+export function handleComposerSideQuestion(
+  prompt: SideQuestionPromptRef,
+  expandQuestion: (question: string) => string,
+): boolean {
   const match = /^\/btw(?:\s+([\s\S]*))?$/i.exec(prompt.current.trim());
   if (!match) return false;
-  const question = match[1]?.trim();
+  const question = expandQuestion(match[1] ?? "").trim();
   if (question) sideQuestionHandlers.get(prompt)?.(question);
   return true;
 }

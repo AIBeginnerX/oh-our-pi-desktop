@@ -235,7 +235,8 @@ function isLegacyModel(
     };
   };
   const candidate = parse(family);
-  if (!candidate) return true;
+  // Antigravity reports only models the account can use now, so unversioned ids stay current.
+  if (!candidate) return driverKind !== "antigravity";
   const isNewer = (version: number[]) => {
     for (let i = 0; i < Math.max(version.length, candidate.version.length); i++) {
       const difference = (version[i] ?? 0) - (candidate.version[i] ?? 0);

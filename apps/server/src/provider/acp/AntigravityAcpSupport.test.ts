@@ -14,6 +14,7 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
+  antigravityCliSessionMode,
   antigravityPermissionMode,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
@@ -31,9 +32,12 @@ const modelConfig = {
 } satisfies EffectAcpSchema.SessionConfigOption;
 
 function makeModelRuntime(
-  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [modelConfig],
+  initialConfigOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [modelConfig],
   failure?: EffectAcpErrors.AcpError,
+  /** Agent 1.5 lists only the selected model's thinking levels, and none for a model without them. */
+  levelsFor?: (model: string) => ReadonlyArray<string>,
 ) {
+  let configOptions = initialConfigOptions;
   const selections: string[] = [];
   const selectValues = (configId: string) => {
     const option = configOptions.find((entry) => entry.id === configId);
@@ -57,6 +61,23 @@ function makeModelRuntime(
   const setModel = Effect.fn("AntigravityAcpSupportTest.setModel")(function* (model: string) {
     yield* validate("model", model);
     selections.push(model);
+    if (!levelsFor) return;
+    const levels = levelsFor(model);
+    configOptions = [
+      ...configOptions.filter((option) => option.id !== "thinking_level"),
+      ...(levels.length > 0
+        ? [
+            {
+              id: "thinking_level",
+              name: "Thinking Level",
+              category: "thought_level",
+              type: "select",
+              currentValue: levels[0] ?? "",
+              options: levels.map((value) => ({ value, name: value })),
+            } satisfies EffectAcpSchema.SessionConfigOption,
+          ]
+        : []),
+    ];
   });
   const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
     configId: string,
@@ -67,7 +88,11 @@ function makeModelRuntime(
     return { configOptions };
   });
   return {
-    runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
+    runtime: {
+      getConfigOptions: Effect.sync(() => configOptions),
+      setModel,
+      setConfigOption,
+    },
     selections,
   };
 }
@@ -95,6 +120,173 @@ describe("applyAntigravityAcpModelSelection", () => {
         ],
       },
     ] satisfies ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+
+  const v152ConfigOptions = [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "gemini-4-neon",
+      options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+        { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+        { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+        { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+        { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+        { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+        { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+      ],
+    },
+    {
+      id: "thinking_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "XHigh" },
+      ],
+    },
+  ] satisfies ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+
+  const v152Models = {
+    currentModelId: "gemini-4-neon-high",
+    availableModels: [
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+      { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+      { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+      { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+      { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+      { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+      { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+      { modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
+      { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" },
+      { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (Low)" },
+      { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+      { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+      { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+      { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+      { modelId: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+      { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+      { modelId: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
+      { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+      { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+      { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+      { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+      { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+      { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+    ],
+  } satisfies EffectAcpSchema.SessionModelState;
+
+  it.effect.each([
+    ["claude-opus-5-5-high", ["claude-opus-5-5", "thinking_level=high"]],
+    ["gemini-4-neon-high", ["gemini-4-neon", "thinking_level=high"]],
+    ["gpt-oss-120b-medium", ["gpt-oss-120b-medium"]],
+    ["gemini-pro-orchestrator", ["gemini-pro-orchestrator"]],
+    ["gemini-pro-orchestrator-neon", ["gemini-pro-orchestrator-neon"]],
+  ] as const)(
+    "applies %s as the agent's model and thinking level settings",
+    ([requested, expected]) =>
+      Effect.gen(function* () {
+        const { runtime, selections } = makeModelRuntime(v152ConfigOptions);
+        const model = yield* applyAntigravityAcpModelSelection({
+          runtime,
+          models: v152Models,
+          model: requested,
+          mapError: (cause) => cause,
+        });
+
+        expect(model).toBe(requested);
+        expect(selections).toEqual(expected);
+      }),
+  );
+
+  it.effect("sets a thinking level the agent lists only after the model changes", () =>
+    Effect.gen(function* () {
+      // A model without thinking levels is selected, so the agent lists no level option yet.
+      const { runtime, selections } = makeModelRuntime(
+        v152ConfigOptions.flatMap((option) =>
+          option.id === "model" ? [{ ...option, currentValue: "gpt-oss-120b-medium" }] : [],
+        ),
+        undefined,
+        (model) => (model === "claude-opus-5-5" ? ["low", "medium", "high"] : []),
+      );
+      const apply = (model: string) =>
+        applyAntigravityAcpModelSelection({
+          runtime,
+          models: v152Models,
+          model,
+          mapError: (cause) => cause,
+        });
+
+      expect(yield* apply("claude-opus-5-5-high")).toBe("claude-opus-5-5-high");
+      expect(yield* apply("gpt-oss-120b-medium")).toBe("gpt-oss-120b-medium");
+      expect(selections).toEqual(["claude-opus-5-5", "thinking_level=high", "gpt-oss-120b-medium"]);
+    }),
+  );
+
+  it.effect.each([
+    "gemini-4-carbon-xhigh",
+    "gpt-oss-120b-medium-low",
+    "claude-opus-5-5-xhigh",
+    "gemini-pro-orchestrator-high",
+    "gemini-removed",
+  ])("rejects %s when absent from the exact model list", (requested) =>
+    Effect.gen(function* () {
+      const { runtime, selections } = makeModelRuntime(v152ConfigOptions);
+      const error = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        models: v152Models,
+        model: requested,
+        mapError: (cause) => cause,
+      }).pipe(Effect.flip);
+
+      expect(error).toMatchObject({
+        _tag: "AcpRequestError",
+        code: -32602,
+        errorMessage: `Antigravity model '${requested}' is unavailable for this Google account. Select an available model.`,
+      });
+      expect(selections).toEqual([]);
+    }),
+  );
+
+  it.effect("resolves the default alias against the exact model list", () =>
+    Effect.gen(function* () {
+      const { runtime, selections } = makeModelRuntime(v152ConfigOptions);
+      const selected = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        models: v152Models,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+        defaultModel: "claude-opus-5-5-high",
+        mapError: (cause) => cause,
+      });
+      expect(selected).toBe("claude-opus-5-5-high");
+      expect(selections).toEqual(["claude-opus-5-5", "thinking_level=high"]);
+
+      const { runtime: other, selections: otherSelections } = makeModelRuntime(v152ConfigOptions);
+      const fallback = yield* applyAntigravityAcpModelSelection({
+        runtime: other,
+        models: v152Models,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+        defaultModel: "gemini-4-carbon-xhigh",
+        mapError: (cause) => cause,
+      });
+      expect(fallback).toBe("gemini-4-neon-high");
+      expect(otherSelections).toEqual([]);
+    }),
+  );
 
   it.effect("selects a combined model and thinking level on agent 1.4", () =>
     Effect.gen(function* () {
@@ -281,6 +473,29 @@ describe("antigravityPermissionMode", () => {
       expect(antigravityPermissionMode(runtimeMode)).toBe(nativeMode);
     },
   );
+});
+
+describe("antigravityCliSessionMode", () => {
+  const cliModes = {
+    currentModeId: "default",
+    availableModes: ["default", "accept-edits", "auto", "plan"].map((id) => ({ id, name: id })),
+  };
+
+  it.each([
+    { requested: "yolo", sent: "auto" },
+    { requested: "auto_edit", sent: "accept-edits" },
+    { requested: "default", sent: "default" },
+    { requested: "plan", sent: "plan" },
+    { requested: "unknown", sent: "default" },
+  ])("sends $sent for $requested", ({ requested, sent }) => {
+    expect(antigravityCliSessionMode(requested, cliModes)).toBe(sent);
+  });
+
+  it("falls back to default when the CLI advertises no closer mode", () => {
+    const onlyDefault = { ...cliModes, availableModes: [{ id: "default", name: "Default" }] };
+    expect(antigravityCliSessionMode("yolo", onlyDefault)).toBe("default");
+    expect(antigravityCliSessionMode("auto_edit", undefined)).toBe("default");
+  });
 });
 
 const imageAttachment = {

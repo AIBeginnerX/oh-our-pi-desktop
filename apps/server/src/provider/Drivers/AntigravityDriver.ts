@@ -5,16 +5,20 @@ import {
   NodeRuntimeUnavailableError,
   nodeRuntimeUnavailableMessage,
 } from "@t3tools/shared/nodeRuntime";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/unstable/http";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import type { AcpError } from "effect-acp/errors";
 
@@ -26,7 +30,7 @@ import {
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
-import { AntigravityInstallation } from "../AntigravityInstallation.ts";
+import { AntigravityInstallation, type AntigravityExecutable } from "../AntigravityInstallation.ts";
 import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
@@ -38,10 +42,15 @@ import {
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import {
+  antigravityCliSessionMode,
   makeAntigravityAcpRuntime,
   type AntigravityAcpRuntimeInput,
 } from "../acp/AntigravityAcpSupport.ts";
-import type { AcpSessionRuntime, AcpSessionRuntimeStartResult } from "../acp/AcpSessionRuntime.ts";
+import type {
+  AcpSessionRuntime,
+  AcpSessionRuntimeStartResult,
+  AcpSpawnInput,
+} from "../acp/AcpSessionRuntime.ts";
 import type { ServerProviderDraft } from "../providerSnapshot.ts";
 import {
   removeAntigravityRuntimeTempDirs,
@@ -107,7 +116,8 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       };
       const authConfigIssue = antigravityAuthConfigIssue(auth);
       const processEnvironment = makeProviderProcessEnvironment(environment);
-      const userHome = resolveAntigravityUserHome(yield* HostProcessPlatform, processEnvironment);
+      const platform = yield* HostProcessPlatform;
+      const userHome = resolveAntigravityUserHome(platform, processEnvironment);
       const directories = yield* resolveAntigravityInstanceDirectories(
         serverConfig.stateDir,
         instanceId,
@@ -157,10 +167,12 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           ),
         );
 
-      const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
-        input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner">,
+      /** Everything one Antigravity process needs to launch, for a session or for `--login`. */
+      const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
+        cwd: string,
+        baseEnv: NodeJS.ProcessEnv,
       ): Effect.fn.Return<
-        AcpSessionRuntime["Service"],
+        { readonly executable: AntigravityExecutable; readonly spawn: AcpSpawnInput },
         AcpError | ProviderSetupError,
         Scope.Scope
       > {
@@ -231,21 +243,49 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
                 ),
               ),
         );
+        return {
+          executable,
+          spawn: buildAntigravityAcpSpawnInput({
+            installation: executable,
+            profile,
+            cwd,
+            baseEnv,
+            auth,
+            runtimeTempDirectory,
+          }),
+        };
+      });
+
+      const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
+        input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner">,
+      ): Effect.fn.Return<
+        AcpSessionRuntime["Service"],
+        AcpError | ProviderSetupError,
+        Scope.Scope
+      > {
+        const { executable, spawn } = yield* prepareSpawn(
+          input.cwd,
+          withAgentDeviceEnvironment(processEnvironment, input),
+        );
         const runtime = yield* makeAntigravityAcpRuntime({
           ...input,
           authMethod: auth.authMethod,
           childProcessSpawner: spawner,
-          spawn: buildAntigravityAcpSpawnInput({
-            installation: executable,
-            profile,
-            cwd: input.cwd,
-            baseEnv: withAgentDeviceEnvironment(processEnvironment, input),
-            auth,
-            runtimeTempDirectory,
-          }),
+          spawn,
         }).pipe(Effect.provideService(Crypto.Crypto, crypto));
         return {
           ...runtime,
+          // The CLI refuses the standalone server's mode names.
+          ...(executable.harnessPath === null
+            ? {
+                setMode: (modeId: string) =>
+                  runtime.getModeState.pipe(
+                    Effect.flatMap((modeState) =>
+                      runtime.setMode(antigravityCliSessionMode(modeId, modeState)),
+                    ),
+                  ),
+              }
+            : {}),
           start: () =>
             runtime
               .start()
@@ -287,7 +327,8 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
         );
         const runtime = yield* makeRuntime({
           cwd,
-          clientInfo: { name: "t3-code-provider-setup", version: "0.0.0" },
+          // The agent offers non-Gemini models only to a client named exactly "t3-code".
+          clientInfo: { name: "t3-code", version: "0.0.0" },
           mcpServers: [],
           ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
         });
@@ -315,7 +356,10 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
               return Deferred.succeed(event.acknowledge, undefined).pipe(Effect.asVoid);
             }
             if (event._tag === "ConfigOptionsUpdated") {
-              return provider.onConfigOptionsUpdated(event.configOptions);
+              return provider.onConfigOptionsUpdated(
+                event.configOptions,
+                started.sessionSetupResult.models,
+              );
             }
             return event._tag === "AvailableCommandsUpdated"
               ? provider.onAvailableCommands(event.availableCommands)
@@ -324,12 +368,90 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           yield* runtime.drainEvents;
         }).pipe(Effect.scoped);
 
+      // The agy CLI ignores T3's browser helper during ACP `authenticate`, so Google sign-in runs
+      // its remote-friendly `--login`, which stores the sign-in where the ACP process reads it.
+      // Undefined for the standalone server, which only a custom Binary path can replace.
+      const codeLogin = Effect.fn("AntigravityDriver.codeLogin")(function* (input: {
+        readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpError>;
+      }) {
+        if (auth.authMethod !== "oauth-personal" || !settings.binaryPath.trim()) return undefined;
+        const selected = yield* installation
+          .resolve(settings.binaryPath, processEnvironment)
+          .pipe(Effect.option);
+        // A failed lookup falls through to the runtime, which reports it.
+        if (Option.isNone(selected) || selected.value.harnessPath !== null) return undefined;
+        const failed = (detail: string, cause?: unknown) =>
+          new ProviderSetupError({ instanceId, operation: "start", detail, cause });
+        const cwd = yield* fileSystem
+          .makeTempDirectoryScoped({ prefix: "t3-antigravity-login-" })
+          .pipe(Effect.mapError(() => failed("Could not create an Antigravity setup workspace.")));
+        const { spawn } = yield* prepareSpawn(cwd, processEnvironment);
+        // Without a display it prints the link only, instead of opening a browser on this machine.
+        const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...env } = spawn.env ?? {};
+        const command = yield* resolveSpawnCommand(spawn.command, [...spawn.args, "--login"], {
+          env,
+          extendEnv: false,
+        }).pipe(Effect.provideService(HostProcessPlatform, platform));
+        const child = yield* spawner
+          .spawn(
+            ChildProcess.make(command.command, command.args, {
+              cwd,
+              env,
+              extendEnv: false,
+              shell: command.shell,
+            }),
+          )
+          .pipe(Effect.mapError((cause) => failed("Could not start Antigravity sign-in.", cause)));
+        const code = yield* Deferred.make<string>();
+        yield* Stream.fromEffect(Deferred.await(code)).pipe(
+          Stream.map((response) => `${response}\n`),
+          Stream.encodeText,
+          Stream.run(child.stdin),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const output = yield* child.stdout.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.map((line) => line.trim()),
+          Stream.runForEach((line) =>
+            line.startsWith("https://accounts.google.com/")
+              ? input.onAuthorizationUrl(line)
+              : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkScoped);
+        return {
+          submit: (response: string) => Deferred.succeed(code, response).pipe(Effect.asVoid),
+          completed: Effect.gen(function* () {
+            // Stdout closes when the process exits, or this fails first on an unusable link.
+            yield* Fiber.join(output).pipe(
+              Effect.mapError((cause) =>
+                failed("Antigravity returned an invalid Google sign-in link.", cause),
+              ),
+            );
+            const exitCode = yield* child.exitCode.pipe(
+              Effect.mapError((cause) =>
+                failed("Antigravity sign-in stopped unexpectedly.", cause),
+              ),
+            );
+            if (Number(exitCode) !== 0) {
+              return yield* failed(
+                "Antigravity could not finish Google sign-in. Start sign-in again.",
+              );
+            }
+          }),
+        };
+      });
+
       const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
         instanceId,
         makeRuntime: makeDisposableRuntime,
         onAuthenticated: publishCatalog,
         onSignedOut: Effect.suspend(() => provider.onSignedOut),
         usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
+        codeLogin,
       });
 
       // Kick the TTL-gated manifest refresh alongside the health check, as
@@ -381,6 +503,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       const usage = yield* makeAntigravityUsageProbe({
         profileDirectory,
         authMethod: settings.authMethod,
+        enabled: settings.usageLimitsLookup,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -431,7 +554,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
         makeRuntime: (cwd) =>
           makeRuntime({
             cwd,
-            clientInfo: { name: "t3-code-text", version: "0.0.0" },
+            clientInfo: { name: "t3-code", version: "0.0.0" },
             mcpServers: [],
           }),
       });

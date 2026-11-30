@@ -81,8 +81,15 @@ import {
   DraftId,
 } from "./composerDraftStore";
 import { removeLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
-import { insertInlineContextReference } from "./lib/composerContextReferences";
-import { projectMemoryContextId, terminalContextReference } from "./lib/composerContextRecords";
+import {
+  formatInlineContextReference,
+  insertInlineContextReference,
+} from "./lib/composerContextReferences";
+import {
+  pastedTextContextReference,
+  projectMemoryContextId,
+  terminalContextReference,
+} from "./lib/composerContextRecords";
 import {
   INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
   formatTerminalContextReference,
@@ -911,6 +918,35 @@ describe("composerDraftStore terminal contexts", () => {
     else store.clearTerminalContexts(threadRef);
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("Explain");
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.terminalContexts).toEqual([]);
+  });
+
+  it("keeps a pasted text through persistence and drops its link when replaced or cleared", () => {
+    const store = useComposerDraftStore.getState();
+    const pastedText = { id: "paste-1", text: "line\n".repeat(30) };
+    const reference = pastedTextContextReference(pastedText);
+    store.setPrompt(threadRef, `Look at ${formatInlineContextReference(reference)} please`);
+    store.addPastedText(threadRef, pastedText);
+    // A second add of the same id must not duplicate the record.
+    store.addPastedText(threadRef, pastedText);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.pastedTexts).toEqual([pastedText]);
+
+    const persistApi = useComposerDraftStore.persist as unknown as {
+      getOptions: () => {
+        merge: (
+          persistedState: unknown,
+          currentState: ReturnType<typeof useComposerDraftStore.getState>,
+        ) => ReturnType<typeof useComposerDraftStore.getState>;
+      };
+    };
+    const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+    const hydrated = persistApi.getOptions().merge(persisted, useComposerDraftStore.getState());
+    expect(
+      hydrated.draftsByThreadKey[threadKeyFor(threadId, TEST_ENVIRONMENT_ID)]?.pastedTexts,
+    ).toEqual([pastedText]);
+
+    store.setPastedTexts(threadRef, []);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("Look at please");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.pastedTexts).toEqual([]);
   });
 
   it("clears terminal contexts when clearing composer content", () => {

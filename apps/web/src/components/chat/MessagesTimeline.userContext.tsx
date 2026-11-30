@@ -2,6 +2,9 @@ import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { COMPOSER_CONTEXT_KINDS, type ServerProviderSkill } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { pastedTextAmount } from "@t3tools/client-runtime/text-paste";
+import { useT } from "../../i18n";
+import { useUiLanguage } from "../../state/menuLanguage";
 import { memo, use, useState, type ReactNode } from "react";
 import { FileDiff } from "@pierre/diffs/react";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
@@ -291,7 +294,9 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
   UserMessageContextRenderContext,
   ReactNode
 >({
-  requiredKinds: COMPOSER_CONTEXT_KINDS,
+  // A pasted-text chip only exists in the composer: a send expands it to its text, so a
+  // message never carries one and it falls back to the unavailable chip.
+  requiredKinds: COMPOSER_CONTEXT_KINDS.filter((kind) => kind !== "pasted-text"),
   handlers: [
     {
       kind: "mention",
@@ -545,6 +550,10 @@ export const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBo
   footer?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const t = useT();
+  const language = useUiLanguage();
+  const { unit, count } = pastedTextAmount(props.text);
+  const amount = count.toLocaleString(language);
   const hasVisibleBody = props.text.trim().length > 0;
   const canCollapse = hasVisibleBody && shouldCollapseUserMessage(props.text);
   const isCollapsed = canCollapse && !expanded;
@@ -593,7 +602,11 @@ export const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBo
               onClick={() => setExpanded((value) => !value)}
               className="-ml-1"
             >
-              {expanded ? "Show less" : "Show full message"}
+              {expanded
+                ? t("Show less")
+                : unit === "lines"
+                  ? t("Show full message ({count} lines)", { count: amount })
+                  : t("Show full message ({count} chars)", { count: amount })}
             </Button>
           ) : null}
           {props.footer ? (

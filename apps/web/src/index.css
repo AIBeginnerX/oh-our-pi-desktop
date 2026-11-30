@@ -2259,9 +2259,9 @@ code {
   animation: wf-task-draw 200ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* The live flow task's underline sweeps in once, then stays still. */
+/* The light occupies a third of the row, so two of its widths reach the far edge. */
 @utility wf-task-underline {
-  animation: wf-task-sweep 700ms cubic-bezier(0.645, 0.045, 0.355, 1);
+  animation: wf-task-sweep 1.6s ease-in-out infinite alternate;
 }
 
 @keyframes wf-task-draw {
@@ -2272,7 +2272,10 @@ code {
 
 @keyframes wf-task-sweep {
   from {
-    translate: -100% 0;
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(200%);
   }
 }
 

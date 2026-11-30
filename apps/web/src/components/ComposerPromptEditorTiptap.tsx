@@ -19,6 +19,7 @@ import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
 } from "@t3tools/shared/composerContextClipboard";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   createContext,
   use,
@@ -617,6 +618,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
   const onVisibleSelectionChangeRef = useRef(onVisibleSelectionChange);
   const onCommandKeyDownRef = useRef(onCommandKeyDown);
   const buildFragmentRef = useRef(buildContextClipboardFragment);
+  const contextRecordsRef = useRef(contextRecords);
   const importFragmentRef = useRef(importContextFragment);
   const skillsRef = useRef(skills);
   const latestValueRef = useRef(value);
@@ -636,6 +638,9 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
   useEffect(() => {
     buildFragmentRef.current = buildContextClipboardFragment;
   }, [buildContextClipboardFragment]);
+  useEffect(() => {
+    contextRecordsRef.current = contextRecords;
+  }, [contextRecords]);
   useEffect(() => {
     importFragmentRef.current = importContextFragment;
   }, [importContextFragment]);
@@ -1283,7 +1288,14 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       const contextIds = Array.from(new Set(collectInlineContextIds(text)));
       const fragment = contextIds.length > 0 ? build?.(contextIds) : null;
       event.preventDefault();
-      clipboardData.setData("text/plain", text);
+      // Plain text carries each pasted text in full; the fragment below restores the chip.
+      clipboardData.setData(
+        "text/plain",
+        replaceComposerContextReferences(text, (occurrence) => {
+          const entry = contextRecordsRef.current.get(occurrence.contextId);
+          return entry?.kind === "pasted-text" ? entry.record.text : occurrence.source;
+        }),
+      );
       if (fragment) {
         clipboardData.setData(COMPOSER_CONTEXT_CLIPBOARD_MIME, fragment);
         clipboardData.setData("text/html", encodeComposerContextClipboardHtml(text, fragment));

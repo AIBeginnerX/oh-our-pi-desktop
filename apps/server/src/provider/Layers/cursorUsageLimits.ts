@@ -100,7 +100,8 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
         return makeUnavailableUsageLimits({
           checkedAt,
           reason: "unsupported",
-          message: "Cursor account usage requires the default Cursor endpoint when using Keychain.",
+          message:
+            "Cursor account usage requires the default Cursor endpoint when using Keychain. Set CURSOR_AUTH_TOKEN to use a custom endpoint.",
         });
       }
       token = (yield* Effect.tryPromise(keychainToken))?.trim();
@@ -127,10 +128,7 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
     const response = yield* client.execute(
       HttpClientRequest.post(`${endpoint}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`).pipe(
         HttpClientRequest.bearerToken(token),
-        HttpClientRequest.setHeaders({
-          "connect-protocol-version": "1",
-          "x-cursor-client-type": "cli",
-        }),
+        HttpClientRequest.setHeaders({ "connect-protocol-version": "1" }),
         HttpClientRequest.bodyJsonUnsafe({}),
       ),
     );

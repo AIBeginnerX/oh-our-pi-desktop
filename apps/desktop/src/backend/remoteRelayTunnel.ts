@@ -39,15 +39,22 @@ export function relayConnectUrl(relayUrl: string): string {
   return url.toString();
 }
 
-function toNodeHeaders(headers: OopRelayRequestHead["headers"]): NodeHttp.OutgoingHttpHeaders {
+function toNodeHeaders(
+  headers: OopRelayRequestHead["headers"],
+  relayHost: string,
+): NodeHttp.OutgoingHttpHeaders {
   const result: Record<string, string> = {};
   for (const [name, value] of headers) {
     if (!isOopRelayForwardableHeader(name)) continue;
     const key = name.toLowerCase();
+    // Drop client-supplied forwarding host headers and stamp the relay host so the
+    // loopback backend always recognizes relayed HTTP traffic as remote.
+    if (key === "x-forwarded-host" || key === "forwarded") continue;
     const existing = result[key];
     result[key] =
       existing === undefined ? value : `${existing}${key === "cookie" ? "; " : ", "}${value}`;
   }
+  result["x-forwarded-host"] = relayHost;
   return result;
 }
 
@@ -83,6 +90,7 @@ export function startRemoteRelayTunnel(input: {
 }): { readonly stop: () => void } {
   const createSocket: RelaySocketFactory =
     input.createSocket ?? ((url, protocols) => new WebSocket(url, [...protocols]));
+  const relayHost = new URL(input.relayUrl).host;
   const requests = new Map<number, NodeHttp.ClientRequest>();
   const backendSockets = new Map<number, BackendSocket>();
   let relay: WebSocket | undefined;
@@ -108,7 +116,7 @@ export function startRemoteRelayTunnel(input: {
       port: input.backendPort(),
       method: head.method,
       path: head.path,
-      headers: toNodeHeaders(head.headers),
+      headers: toNodeHeaders(head.headers, relayHost),
     });
     requests.set(id, request);
     request.on("response", (response) => {
@@ -146,7 +154,7 @@ export function startRemoteRelayTunnel(input: {
       const lower = name.toLowerCase();
       if (lower !== "x-forwarded-host" && lower !== "forwarded") headers[name] = value;
     }
-    headers["x-forwarded-host"] = new URL(input.relayUrl).host;
+    headers["x-forwarded-host"] = relayHost;
     const socket = new BackendWebSocket(`ws://127.0.0.1:${input.backendPort()}${open.path}`, {
       protocols: [...open.protocols],
       headers,

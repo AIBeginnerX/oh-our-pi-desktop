@@ -298,6 +298,12 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
   return [...accounts.values()];
 }
 
+/** Names the environment in front of a subject only when more than one is connected. */
+function limitSubjectLabel(presentations: LimitPresentations) {
+  return (environmentLabel: string, subject: string) =>
+    presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
+}
+
 /**
  * What the pooled views cannot draw as a bar: a hub that failed to read, a
  * provider whose probe failed. Accounts that can never report (API keys)
@@ -305,8 +311,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
  * is named only when more than one is connected.
  */
 export function collectLimitNotices(presentations: LimitPresentations): readonly string[] {
-  const label = (environmentLabel: string, subject: string) =>
-    presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
+  const label = limitSubjectLabel(presentations);
   const notices: string[] = [];
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
@@ -327,6 +332,44 @@ export function collectLimitNotices(presentations: LimitPresentations): readonly
     }
   }
   return notices;
+}
+
+/**
+ * How to make limits appear for providers that answered "unsupported" with
+ * guidance: a setting to turn on, a sign-in. Not a failure, so it is kept apart
+ * from the notices. A provider with an external usage link is left out; its
+ * link card already shows the message.
+ */
+export function collectLimitGuidance(presentations: LimitPresentations): readonly {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ServerProvider["driver"];
+  readonly text: string;
+}[] {
+  const label = limitSubjectLabel(presentations);
+  const guidance: {
+    environmentId: EnvironmentId;
+    instanceId: ProviderInstanceId;
+    driver: ServerProvider["driver"];
+    text: string;
+  }[] = [];
+  for (const [environmentId, presentation] of presentations) {
+    const environmentLabel = presentation.entry.target.label;
+    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+      const limits = provider.usageLimits;
+      if (limits?.unavailable?.reason !== "unsupported" || limits.externalUsage) continue;
+      const message = limits.unavailable.message?.trim();
+      if (!message) continue;
+      const name = provider.displayName?.trim() || String(provider.driver);
+      guidance.push({
+        environmentId,
+        instanceId: provider.instanceId,
+        driver: provider.driver,
+        text: `${label(environmentLabel, name)}: ${message}`,
+      });
+    }
+  }
+  return guidance;
 }
 
 export interface LimitPoolMember {

@@ -1,14 +1,31 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ThreadId, TurnId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, TurnId, type ReviewDiffPreviewSource } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  resolveDiffPanelGitScope,
   selectThreadDiffPanelSelection,
   selectThreadViewedDiffMarks,
   useDiffPanelStore,
 } from "./diffPanelStore";
 
 const THREAD_REF = scopeThreadRef(EnvironmentId.make("environment-1"), ThreadId.make("thread-1"));
+
+function previewSource(
+  kind: ReviewDiffPreviewSource["kind"],
+  diff: string,
+): ReviewDiffPreviewSource {
+  return {
+    id: kind,
+    kind,
+    title: kind,
+    baseRef: kind === "working-tree" ? "HEAD" : "main",
+    headRef: kind === "working-tree" ? null : "feature",
+    diff,
+    diffHash: kind,
+    truncated: false,
+  };
+}
 
 describe("diffPanelStore", () => {
   beforeEach(() =>
@@ -37,6 +54,55 @@ describe("diffPanelStore", () => {
     expect(
       selectThreadDiffPanelSelection(useDiffPanelStore.getState().byThreadKey, THREAD_REF),
     ).toEqual({ kind: "branch", baseRef: null });
+  });
+
+  it("opens on branch changes when the working tree is clean", () => {
+    const store = useDiffPanelStore.getState();
+    store.selectTurn(THREAD_REF, TurnId.make("turn-1"));
+    store.selectGitScope(THREAD_REF, "unstaged");
+    const selection = selectThreadDiffPanelSelection(
+      useDiffPanelStore.getState().byThreadKey,
+      THREAD_REF,
+    );
+
+    expect(
+      resolveDiffPanelGitScope(selection, [
+        previewSource("working-tree", ""),
+        previewSource("branch-range", "diff --git a/src/app.ts b/src/app.ts"),
+      ]),
+    ).toBe("branch");
+  });
+
+  it("keeps an explicitly selected working tree even when the branch has changes", () => {
+    const store = useDiffPanelStore.getState();
+    store.selectGitScope(THREAD_REF, "unstaged", "menu");
+    const sources = [
+      previewSource("working-tree", ""),
+      previewSource("branch-range", "diff --git a/src/app.ts b/src/app.ts"),
+    ];
+    const selectedScope = () =>
+      resolveDiffPanelGitScope(
+        selectThreadDiffPanelSelection(useDiffPanelStore.getState().byThreadKey, THREAD_REF),
+        sources,
+      );
+
+    expect(selectedScope()).toBe("unstaged");
+    store.selectGitScope(THREAD_REF, "unstaged");
+    expect(selectedScope()).toBe("branch");
+  });
+
+  it("prefers local changes when both diff sources have changes", () => {
+    const selection = selectThreadDiffPanelSelection(
+      useDiffPanelStore.getState().byThreadKey,
+      THREAD_REF,
+    );
+    const branch = previewSource("branch-range", "diff --git a/src/app.ts b/src/app.ts");
+    const workingTree = previewSource("working-tree", "diff --git a/README.md b/README.md");
+
+    expect(resolveDiffPanelGitScope(selection, [workingTree, branch])).toBe("unstaged");
+    expect(
+      resolveDiffPanelGitScope(selection, [{ ...workingTree, diff: "", truncated: true }, branch]),
+    ).toBe("unstaged");
   });
 
   it("clears incompatible selection fields when changing scopes", () => {

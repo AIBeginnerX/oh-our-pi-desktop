@@ -60,6 +60,8 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     readonly startError?: AcpError;
     readonly rejectAdmission?: boolean;
     readonly sessionId?: string;
+    readonly configOptions?: ReadonlyArray<AcpSchema.SessionConfigOption>;
+    readonly sessionModels?: AcpSchema.SessionModelState;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -146,7 +148,10 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
             return {
               sessionId: nativeSessionId,
               initializeResult: { protocolVersion: 1 },
-              sessionSetupResult: { sessionId: nativeSessionId },
+              sessionSetupResult: {
+                sessionId: nativeSessionId,
+                ...(options.sessionModels ? { models: options.sessionModels } : {}),
+              },
               modelConfigId: "model",
             };
           }),
@@ -155,23 +160,28 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
             state.selectedModes.push(mode);
             return {};
           }),
-        getConfigOptions: Effect.succeed([
-          {
-            id: "model",
-            name: "Model",
-            category: "model",
-            type: "select",
-            currentValue: modelSelection.model,
-            options: [{ value: modelSelection.model, name: "Gemini test" }],
-          },
-        ]),
+        getConfigOptions: Effect.succeed(
+          options.configOptions ?? [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: modelSelection.model,
+              options: [{ value: modelSelection.model, name: "Gemini test" }],
+            },
+          ],
+        ),
         getEvents: () => Stream.fromQueue(events),
         setModel: (model) =>
           Effect.sync(() => {
             state.selectedModels.push(model);
           }),
-        // The test model advertises no thinking level, so nothing sets one.
-        setConfigOption: () => Effect.die("unexpected setConfigOption"),
+        setConfigOption: (configId, value) =>
+          Effect.sync(() => {
+            state.selectedModels.push(`${configId}=${value}`);
+            return { configOptions: [] };
+          }),
         prompt: (request) =>
           Effect.gen(function* () {
             state.prompts.push(request);
@@ -475,6 +485,77 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.flip);
       expect(error.detail).toContain("wrote files");
+      yield* fixture.assertCleaned;
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("selects exact concrete models and rejects cross-product inventions", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        outputs: ['{"title":"Opus title"}', '{"title":"OSS title"}'],
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+              { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+            ],
+          },
+          {
+            id: "thinking_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            type: "select",
+            currentValue: "high",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "XHigh" },
+            ],
+          },
+        ],
+        sessionModels: {
+          currentModelId: "gemini-4-neon-high",
+          availableModels: [
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+            { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+            { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+          ],
+        },
+      });
+      expect(
+        yield* fixture.textGeneration.generateThreadTitle({
+          ...fixture.titleInput,
+          modelSelection: { ...modelSelection, model: "claude-opus-5-5-high" },
+        }),
+      ).toEqual({ title: "Opus title" });
+      expect(
+        yield* fixture.textGeneration.generateThreadTitle({
+          ...fixture.titleInput,
+          modelSelection: { ...modelSelection, model: "gpt-oss-120b-medium" },
+        }),
+      ).toEqual({ title: "OSS title" });
+      expect(fixture.state.selectedModels).toEqual([
+        "claude-opus-5-5",
+        "thinking_level=high",
+        "gpt-oss-120b-medium",
+      ]);
+
+      const error = yield* fixture.textGeneration
+        .generateThreadTitle({
+          ...fixture.titleInput,
+          modelSelection: { ...modelSelection, model: "gemini-4-carbon-xhigh" },
+        })
+        .pipe(Effect.flip);
+      expect(error.detail).toContain("select the Antigravity model");
+      expect(fixture.state.prompts).toHaveLength(2);
       yield* fixture.assertCleaned;
     }).pipe(Effect.scoped),
   );

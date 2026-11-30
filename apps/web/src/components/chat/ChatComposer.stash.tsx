@@ -33,6 +33,7 @@ import { formatInlineContextReference } from "~/lib/composerContextReferences";
 import {
   previewAnnotationContextRecord,
   reviewCommentContextRecord,
+  pastedTextContextRecord,
   terminalContextRecord,
 } from "~/lib/composerContextRecords";
 import type { ComposerContextRecord } from "@t3tools/contracts";
@@ -41,7 +42,12 @@ import { randomUUID } from "~/lib/utils";
 import { pendingDraftWork } from "./pendingDraftWork";
 import { toastManager } from "../ui/toast";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
-import { ComposerThreadTarget, DraftId, ComposerThreadDraftState } from "../../composerDraftStore";
+import {
+  ComposerThreadTarget,
+  DraftId,
+  ComposerThreadDraftState,
+  type ComposerPastedText,
+} from "../../composerDraftStore";
 import { RefObject, Dispatch, SetStateAction } from "react";
 import { ThreadId, PreviewAnnotationPayload } from "@t3tools/contracts";
 
@@ -66,6 +72,7 @@ export function useComposerStash(args: {
   composerEditorRef: RefObject<ComposerPromptEditorHandle | null>;
   composerFilesRef: RefObject<ComposerFileAttachment[]>;
   composerImagesRef: RefObject<ComposerImageAttachment[]>;
+  composerPastedTexts: ComposerPastedText[];
   composerPreviewAnnotations: PreviewAnnotationPayload[];
   composerReviewComments: ReviewCommentContext[];
   composerTerminalContextsRef: RefObject<TerminalContextDraft[]>;
@@ -83,6 +90,10 @@ export function useComposerStash(args: {
   ) => void;
   removeComposerDraftReviewComment: (threadRef: ComposerThreadTarget, commentId: string) => void;
   setComposerCursor: Dispatch<SetStateAction<number>>;
+  setComposerDraftPastedTexts: (
+    threadRef: ComposerThreadTarget,
+    pastedTexts: ReadonlyArray<ComposerPastedText>,
+  ) => void;
   setComposerDraftPrompt: (threadRef: ComposerThreadTarget, prompt: string) => void;
   setComposerTrigger: (candidate: ComposerTrigger | null) => void;
   setIsStashMenuOpen: Dispatch<SetStateAction<boolean>>;
@@ -102,6 +113,7 @@ export function useComposerStash(args: {
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerTerminalContextsRef,
@@ -113,6 +125,7 @@ export function useComposerStash(args: {
     removeComposerDraftPreviewAnnotation,
     removeComposerDraftReviewComment,
     setComposerCursor,
+    setComposerDraftPastedTexts,
     setComposerDraftPrompt,
     setComposerTrigger,
     setIsStashMenuOpen,
@@ -500,6 +513,7 @@ export function useComposerStash(args: {
     // records so the restore can resolve every chip.
     const stashedRecords: ComposerContextRecord[] = [
       ...composerTerminalContextsRef.current.map(terminalContextRecord),
+      ...composerPastedTexts.map(pastedTextContextRecord),
       ...composerReviewComments.map(reviewCommentContextRecord),
       ...composerPreviewAnnotations.map((annotation) =>
         previewAnnotationContextRecord(annotation, {
@@ -610,6 +624,7 @@ export function useComposerStash(args: {
       promptRef.current = "";
       clearComposerDraftPromptAndImages(stashTarget);
       clearComposerDraftTerminalContexts(stashTarget);
+      setComposerDraftPastedTexts(stashTarget, []);
       for (const comment of composerReviewComments) {
         removeComposerDraftReviewComment(stashTarget, comment.id);
       }
@@ -711,11 +726,13 @@ export function useComposerStash(args: {
   }, [
     clearComposerDraftPromptAndImages,
     clearComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerDraftPrompt,
     setComposerTrigger,
     composerDraftTarget,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     composerTerminalContextsRef,
     composerReviewComments,
     composerPreviewAnnotations,

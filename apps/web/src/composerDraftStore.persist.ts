@@ -21,6 +21,7 @@ import {
 } from "./lib/composerContextReferences";
 import {
   fileContextReference,
+  pastedTextContextReference,
   previewAnnotationContextReference,
   projectMemoryContextReference,
   reviewCommentContextReference,
@@ -44,6 +45,7 @@ import {
   isPreviewAnnotationPayload,
   PersistedComposerImageAttachment,
   isPersistedComposerDraftFileAttachment,
+  isPersistedComposerPastedText,
   normalizeProjectMemoryReferences,
   PersistedComposerThreadDraftState,
   LegacyPersistedComposerThreadDraftState,
@@ -318,6 +320,12 @@ export function normalizePersistedDraftsByThreadId(
           return normalized ? [normalized] : [];
         })
       : [];
+    const pastedTexts = Array.isArray(draftCandidate.pastedTexts)
+      ? draftCandidate.pastedTexts.filter(
+          (entry) =>
+            isPersistedComposerPastedText(entry) && entry.id.length > 0 && entry.text.length > 0,
+        )
+      : [];
     const reviewComments = Array.isArray(draftCandidate.reviewComments)
       ? draftCandidate.reviewComments.filter(isReviewCommentContext)
       : [];
@@ -443,6 +451,7 @@ export function normalizePersistedDraftsByThreadId(
       attachments.length === 0 &&
       files.length === 0 &&
       terminalContexts.length === 0 &&
+      pastedTexts.length === 0 &&
       previewAnnotations.length === 0 &&
       reviewComments.length === 0 &&
       projectMemoryReferences.length === 0 &&
@@ -470,6 +479,7 @@ export function normalizePersistedDraftsByThreadId(
       attachments,
       ...(files.length > 0 ? { files } : {}),
       ...(terminalContexts.length > 0 ? { terminalContexts } : {}),
+      ...(pastedTexts.length > 0 ? { pastedTexts } : {}),
       ...(previewAnnotations.length > 0 ? { previewAnnotations } : {}),
       ...(reviewComments.length > 0 ? { reviewComments } : {}),
       ...(projectMemoryReferences.length > 0 ? { projectMemoryReferences } : {}),
@@ -497,6 +507,7 @@ export function persistedComposerDraftHasUserContent(
     draft.attachments.length > 0 ||
     (draft.files?.length ?? 0) > 0 ||
     (draft.terminalContexts?.length ?? 0) > 0 ||
+    (draft.pastedTexts?.length ?? 0) > 0 ||
     (draft.previewAnnotations?.length ?? 0) > 0 ||
     (draft.reviewComments?.length ?? 0) > 0 ||
     (draft.projectMemoryReferences?.length ?? 0) > 0
@@ -582,6 +593,7 @@ export function partializeComposerDraftStoreState(
       draft.persistedAttachments.length === 0 &&
       draft.files.length === 0 &&
       draft.terminalContexts.length === 0 &&
+      draft.pastedTexts.length === 0 &&
       draft.previewAnnotations.length === 0 &&
       draft.reviewComments.length === 0 &&
       draft.projectMemoryReferences.length === 0 &&
@@ -627,6 +639,9 @@ export function partializeComposerDraftStoreState(
               text: context.text,
             })),
           }
+        : {}),
+      ...(draft.pastedTexts.length > 0
+        ? { pastedTexts: draft.pastedTexts.map(({ id, text }) => ({ id, text })) }
         : {}),
       ...(draft.previewAnnotations.length > 0
         ? {
@@ -915,6 +930,7 @@ export function toHydratedThreadDraft(
     // Memory selections re-ensure their links the same way, so a link edited out of
     // the text cannot silently strand a record.
     prompt: ensureInlineContextReferences(persistedDraft.prompt, [
+      ...(persistedDraft.pastedTexts ?? []).map(pastedTextContextReference),
       ...(persistedDraft.reviewComments ?? []).map(reviewCommentContextReference),
       ...(persistedDraft.previewAnnotations ?? []).map(previewAnnotationContextReference),
       ...files.map(fileContextReference),
@@ -931,6 +947,7 @@ export function toHydratedThreadDraft(
         ...context,
         text: context.text ?? "",
       })) ?? [],
+    pastedTexts: persistedDraft.pastedTexts?.map(({ id, text }) => ({ id, text })) ?? [],
     previewAnnotations:
       persistedDraft.previewAnnotations?.map((annotation) => ({ ...annotation })) ?? [],
     reviewComments: persistedDraft.reviewComments?.map((comment) => ({ ...comment })) ?? [],

@@ -10,8 +10,10 @@ import { listContinuationForEnter, listIndentForTab } from "../../composer-list-
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
   composerTargetKey,
 } from "../../composerDraftStore";
+import { expandPastedTextReferences } from "~/lib/composerContextRecords";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { type TerminalContextDraft } from "../../lib/terminalContext";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditor";
@@ -71,6 +73,7 @@ export function useComposerSubmitHandlers(args: {
   composerEditorRef: RefObject<ComposerPromptEditorHandle | null>;
   composerFilesRef: RefObject<ComposerFileAttachment[]>;
   composerImagesRef: RefObject<ComposerImageAttachment[]>;
+  composerPastedTexts: ComposerPastedText[];
   composerMenuItemsRef: RefObject<ComposerCommandItem[]>;
   composerMenuOpenRef: RefObject<boolean>;
   composerPreviewAnnotations: PreviewAnnotationPayload[];
@@ -144,6 +147,7 @@ export function useComposerSubmitHandlers(args: {
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     composerMenuItemsRef,
     composerMenuOpenRef,
     composerPreviewAnnotations,
@@ -252,7 +256,7 @@ export function useComposerSubmitHandlers(args: {
         return;
       }
       const submission = submitComposerDraft({
-        prompt: promptRef.current,
+        prompt: expandPastedTextReferences(promptRef.current, composerPastedTexts),
         submissionTarget: activePendingProgress ? "pending-user-input" : "provider-turn",
         event,
         onSend: (sendEvent) => {
@@ -274,6 +278,7 @@ export function useComposerSubmitHandlers(args: {
       activePendingProgress,
       attachmentTargetKey,
       blurMobileComposerAfterSend,
+      composerPastedTexts,
       isSendDisabled,
       noProviderAvailable,
       onSend,

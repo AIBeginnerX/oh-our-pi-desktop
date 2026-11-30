@@ -170,6 +170,31 @@ describe("rightPanelStore", () => {
     },
   );
 
+  it("keeps a dismissed iPhone hidden through navigation and reload until manually reopened", () => {
+    const store = useRightPanelStore.getState();
+    const target = {
+      hostId: "local",
+      deviceId: "iphone",
+      platform: "ios",
+      name: "iPhone",
+    } as const;
+    store.setDevicePreviewDismissed(refA, target, true);
+    store.open(refA, "files");
+    store.open(refA, "agents");
+    const persisted = JSON.parse(
+      JSON.stringify({ byThreadKey: useRightPanelStore.getState().byThreadKey }),
+    );
+    useRightPanelStore.setState(migratePersistedRightPanelState(persisted));
+    store.openDevice(refA, target, true);
+    const current = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+    expect(current().activeSurfaceId).toBe("agents");
+    expect(current().dismissedDeviceSurfaceIds).toContain("device:local:iphone");
+    store.openDevice(refA, target);
+    expect(current().activeSurfaceId).toBe("device:local:iphone");
+    expect(current().dismissedDeviceSurfaceIds).not.toContain("device:local:iphone");
+  });
+
   const completedDiff = { id: "diff", kind: "diff" } as const;
   const linkedPullRequest = pullRequestSurface({
     projectId: "project-a",

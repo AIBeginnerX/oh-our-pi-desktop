@@ -22,6 +22,7 @@ import {
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
 } from "../antigravityAuthSupport.ts";
+import type { AcpSessionModeState } from "./AcpRuntimeModel.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
@@ -100,6 +101,20 @@ export function antigravityPermissionMode(runtimeMode: RuntimeMode): string {
   }
 }
 
+/**
+ * The agy CLI names its modes differently from the standalone server and refuses any it did not
+ * offer: full access becomes its `auto`, auto-accept-edits its `accept-edits`.
+ */
+export function antigravityCliSessionMode(
+  modeId: string,
+  modeState: AcpSessionModeState | undefined,
+): string {
+  const offered = (id: string) => modeState?.availableModes.some((mode) => mode.id === id) === true;
+  if (offered(modeId)) return modeId;
+  const closest = modeId === "yolo" ? "auto" : modeId === "auto_edit" ? "accept-edits" : "default";
+  return offered(closest) ? closest : "default";
+}
+
 export function antigravityModelConfig(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
 ) {
@@ -119,10 +134,20 @@ function selectEntries(option: EffectAcpSchema.SessionConfigOption | undefined) 
   return option.options.flatMap((entry) => ("value" in entry ? [entry] : entry.options));
 }
 
+function exactAntigravityModelIds(
+  models: EffectAcpSchema.SessionModelState | null | undefined,
+): ReadonlyArray<string> | undefined {
+  const ids = models?.availableModels
+    .map((entry) => entry.modelId)
+    .filter((id) => id.trim().length > 0);
+  return ids && ids.length > 0 ? ids : undefined;
+}
+
 /**
- * Agent 1.4 splits a model into a base model and a separate thinking level. T3 keeps the combined
- * IDs (`gemini-3.8-flash-high`) so saved selections and the model manifest stay stable;
- * `applyAntigravityAcpModelSelection` sets them as the two separate settings.
+ * Fallback model list derived from `configOptions` when a session setup result omits
+ * `models.availableModels` (older agent 1.4 runtimes or custom executables). Combines each base
+ * model with each thinking level into the stable IDs (`gemini-3.8-flash-high`) that saved
+ * selections and the model manifest use.
  */
 export function antigravityModelOptions(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
@@ -136,6 +161,18 @@ export function antigravityModelOptions(
       name: `${model.name} (${level.name})`,
     })),
   );
+}
+
+/** Checks availability against `models.availableModels` when present, else `configOptions`. */
+export function isAntigravityModelAvailable(
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  model: string,
+  models?: EffectAcpSchema.SessionModelState | null | undefined,
+): boolean {
+  const exactIds = exactAntigravityModelIds(models);
+  return exactIds !== undefined
+    ? exactIds.includes(model)
+    : antigravityModelOptions(configOptions).some((option) => option.value === model);
 }
 
 /** The agent's current model, in the same combined form as `antigravityModelOptions`. */
@@ -158,32 +195,36 @@ export function antigravityCurrentModel(
  */
 export function resolveAntigravityModel(input: {
   readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+  readonly models?: EffectAcpSchema.SessionModelState | null | undefined;
   readonly model: string | null | undefined;
   readonly defaultModel?: string | undefined;
 }): string | undefined {
-  const current = antigravityCurrentModel(input.configOptions);
+  const current = antigravityCurrentModel(input.configOptions) ?? input.models?.currentModelId;
   if (input.model && input.model !== ANTIGRAVITY_DEFAULT_MODEL) return input.model;
-  const options = antigravityModelOptions(input.configOptions);
-  return input.defaultModel && options.some((option) => option.value === input.defaultModel)
+  return input.defaultModel &&
+    isAntigravityModelAvailable(input.configOptions, input.defaultModel, input.models)
     ? input.defaultModel
     : current;
 }
 
-/** Splits a combined model and thinking level back into the agent's two settings. */
+/**
+ * Splits a concrete model ID into the agent's two settings: the model option value and, for a
+ * family with thinking levels (`claude-opus-5-5-high`), the level. A model the agent lists as is
+ * (`gpt-oss-120b-medium`) has no level.
+ */
 function splitAntigravityModel(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
-  combined: string,
+  concrete: string,
 ) {
-  const levelConfig = antigravityThinkingLevelConfig(configOptions);
-  if (levelConfig?.type !== "select") return undefined;
-  const models = selectEntries(antigravityModelConfig(configOptions));
-  for (const level of selectEntries(levelConfig)) {
-    const model = models.find((entry) => `${entry.value}-${level.value}` === combined);
-    if (model) {
-      return { model: model.value, levelConfigId: levelConfig.id, level: level.value };
-    }
-  }
-  return undefined;
+  const models = selectEntries(antigravityModelConfig(configOptions)).map((entry) => entry.value);
+  if (models.includes(concrete)) return { model: concrete };
+  const family = models
+    .filter((model) => concrete.startsWith(`${model}-`))
+    .reduce<string | undefined>(
+      (longest, model) => (longest && longest.length >= model.length ? longest : model),
+      undefined,
+    );
+  return family ? { model: family, level: concrete.slice(family.length + 1) } : undefined;
 }
 
 /** Never replace a saved selection with the default returned by a cold resume. */
@@ -193,15 +234,17 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
       AcpSessionRuntime.AcpSessionRuntime["Service"],
       "getConfigOptions" | "setModel" | "setConfigOption"
     >;
+    readonly models?: EffectAcpSchema.SessionModelState | null | undefined;
     readonly model: string | null | undefined;
     /** Model to select for the provider default alias. See `resolveAntigravityModel`. */
     readonly defaultModel?: string | undefined;
     readonly mapError: (cause: EffectAcpErrors.AcpError) => E;
   }): Effect.fn.Return<string | undefined, E> {
     const configOptions = yield* input.runtime.getConfigOptions;
-    const current = antigravityCurrentModel(configOptions);
+    const current = antigravityCurrentModel(configOptions) ?? input.models?.currentModelId;
     const resolved = resolveAntigravityModel({
       configOptions,
+      models: input.models,
       model: input.model,
       defaultModel: input.defaultModel,
     });
@@ -210,8 +253,12 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     // leaves the agent's choice alone.
     const explicit = Boolean(input.model) && input.model !== ANTIGRAVITY_DEFAULT_MODEL;
     if (resolved === undefined || (!explicit && resolved === current)) return current;
-    const options = antigravityModelOptions(configOptions);
-    if (!options.some((option) => option.value === resolved)) {
+    const exactIds = exactAntigravityModelIds(input.models);
+    const available =
+      exactIds !== undefined
+        ? exactIds.includes(resolved)
+        : antigravityModelOptions(configOptions).some((option) => option.value === resolved);
+    if (!available) {
       return yield* Effect.fail(
         input.mapError(
           EffectAcpErrors.AcpRequestError.invalidParams(
@@ -221,13 +268,13 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
       );
     }
     const split = splitAntigravityModel(configOptions, resolved);
-    if (!split) {
-      yield* input.runtime.setModel(resolved).pipe(Effect.mapError(input.mapError));
-      return resolved;
-    }
-    yield* input.runtime.setModel(split.model).pipe(Effect.mapError(input.mapError));
+    yield* input.runtime.setModel(split?.model ?? resolved).pipe(Effect.mapError(input.mapError));
+    if (split?.level === undefined) return resolved;
+    // The agent lists only the selected model's levels, so read them after the model is set.
+    // If it lists none, the request still goes out and the agent rejects the level.
+    const levelConfig = antigravityThinkingLevelConfig(yield* input.runtime.getConfigOptions);
     yield* input.runtime
-      .setConfigOption(split.levelConfigId, split.level)
+      .setConfigOption(levelConfig?.id ?? "thinking_level", split.level)
       .pipe(Effect.mapError(input.mapError));
     return resolved;
   },

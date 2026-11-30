@@ -20,11 +20,7 @@ import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import type { AcpSessionRuntimeStartResult } from "../acp/AcpSessionRuntime.ts";
-import {
-  antigravityCurrentModel,
-  antigravityModelConfig,
-  antigravityModelOptions,
-} from "../acp/AntigravityAcpSupport.ts";
+import { antigravityCurrentModel, antigravityModelOptions } from "../acp/AntigravityAcpSupport.ts";
 import { makeManagedServerProvider } from "../makeManagedServerProvider.ts";
 import { resolveUsageLimitsAfterProbe } from "../providerUsageLimits.ts";
 import {
@@ -49,21 +45,25 @@ type SessionSetupResult = Pick<
   "configOptions" | "models"
 >;
 
-/** Keep the native model IDs, including model-specific thinking levels. */
+/**
+ * Builds the picker catalog from the exact `models.availableModels` list when
+ * present, falling back to `configOptions` for older runtimes without `models`.
+ */
 export function buildAntigravityModelsFromSession(
   setup: SessionSetupResult,
 ): ReadonlyArray<ServerProviderModel> {
+  const exactModels = setup.models?.availableModels;
+  const hasExactModels = exactModels !== undefined && exactModels.length > 0;
   const configOptions = setup.configOptions ?? [];
-  const config = antigravityModelConfig(configOptions);
+  // Config options name the current model on every update; `models` only at session start.
+  const configCurrent = antigravityCurrentModel(configOptions);
   const currentValue =
-    config === undefined ? setup.models?.currentModelId : antigravityCurrentModel(configOptions);
-  const entries =
-    config !== undefined
-      ? antigravityModelOptions(configOptions)
-      : (setup.models?.availableModels.map((model) => ({
-          value: model.modelId,
-          name: model.name,
-        })) ?? []);
+    hasExactModels && !exactModels.some((model) => model.modelId === configCurrent)
+      ? setup.models?.currentModelId
+      : configCurrent;
+  const entries = hasExactModels
+    ? exactModels.map((model) => ({ value: model.modelId, name: model.name }))
+    : antigravityModelOptions(configOptions);
   const seen = new Set<string>();
   return entries.flatMap((entry): ServerProviderModel[] => {
     if (!entry.value.trim() || seen.has(entry.value)) return [];
@@ -322,10 +322,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     });
   });
 
+  // `config_option_update` omits `models`, so the caller passes the session's exact list along.
   const onConfigOptionsUpdated = Effect.fn("AntigravityProvider.onConfigOptionsUpdated")(function* (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    sessionModels?: SessionSetupResult["models"],
   ) {
-    const models = buildAntigravityModelsFromSession({ configOptions });
+    const models = buildAntigravityModelsFromSession({
+      configOptions,
+      ...(sessionModels ? { models: sessionModels } : {}),
+    });
     yield* SubscriptionRef.update(metadata, (state) => {
       if (state.draft.auth.status !== "authenticated") return state;
       return { ...state, draft: { ...state.draft, models } };

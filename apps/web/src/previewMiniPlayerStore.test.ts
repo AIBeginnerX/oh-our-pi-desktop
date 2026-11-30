@@ -4,11 +4,15 @@ import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
   browserMiniPlayerSource,
+  presentNewDeviceSession,
   type PreviewMiniPlayerSource,
   selectThreadPreviewMiniPlayer,
   selectThreadPreviewMiniPlayerTabId,
   usePreviewMiniPlayerStore,
 } from "./previewMiniPlayerStore";
+
+import { observeDeviceSessions, shouldRenderPreviewMiniPlayer } from "./components/ChatView.logic";
+import { selectThreadRightPanelState, useRightPanelStore } from "./rightPanelStore";
 
 const refA = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-A"));
 const refB = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-B"));
@@ -27,6 +31,53 @@ beforeEach(() => {
 });
 
 describe("previewMiniPlayerStore", () => {
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])(
+    "shows an explicitly reopened device after dismissal (floating=%s, observed close=%s)",
+    (floating, observedClose) => {
+      const panels = useRightPanelStore.getState();
+      panels.openDevice(refA, pixel);
+      panels.setDevicePreviewDismissed(refA, pixel, true);
+      panels.close(refA);
+      const panel = () =>
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+      let seen: Set<string> | undefined;
+      const snapshot = (times: string[]) => {
+        const observed = observeDeviceSessions(
+          seen,
+          times.map((openedAt) => ({ ...pixel, openedAt, discovered: true })),
+        );
+        seen = observed.seen;
+        if (observed.opened.has("device:nucbox:emulator-5580"))
+          presentNewDeviceSession(refA, pixel, floating);
+      };
+      snapshot(["2026-11-27T13:32:50Z"]);
+      snapshot(["2026-11-27T13:32:50Z"]);
+      expect(shouldRenderPreviewMiniPlayer(pixel, null, panel().dismissedDeviceSurfaceIds)).toBe(
+        false,
+      );
+      if (observedClose) snapshot([]);
+      snapshot(["2026-11-28T11:05:00Z"]);
+      if (floating) {
+        const source = selectThreadPreviewMiniPlayer(
+          usePreviewMiniPlayerStore.getState().byThreadKey,
+          refA,
+        )?.source;
+        expect(source).toEqual(pixel);
+        expect(
+          shouldRenderPreviewMiniPlayer(source ?? null, null, panel().dismissedDeviceSurfaceIds),
+        ).toBe(true);
+      } else {
+        expect(panel().isOpen).toBe(true);
+        expect(panel().activeSurfaceId).toBe("device:nucbox:emulator-5580");
+      }
+    },
+  );
+
   it("keeps floating previews scoped to their thread", () => {
     usePreviewMiniPlayerStore.getState().open(refA, tabA);
     usePreviewMiniPlayerStore.getState().open(refB, tabB);

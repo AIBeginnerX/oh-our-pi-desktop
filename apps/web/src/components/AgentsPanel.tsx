@@ -8,8 +8,7 @@
  *   changing data must never change their height.
  * - Workflow expansion is presentation state. A live run stays expanded when
  *   it settles; older collapsed runs can still be opened at run granularity.
- * - Static status dots, DOM-write elapsed timers, plain token counters. Flow steps animate once
- *   (check draw, underline sweep), never in a loop.
+ * - Role and work rows share status marks. Only live rows move their activity light.
  */
 import { useAtomValue } from "@effect/atom-react";
 import type {
@@ -596,14 +595,13 @@ function WorkflowSection({
   );
 }
 
-const FLOW_STATE: Record<AgentFlowState, { dotClass: string; boxClass: string; label: string }> = {
-  working: { dotClass: "bg-info", boxClass: "text-info", label: "Working" },
-  thinking: { dotClass: "bg-info", boxClass: "text-info", label: "Thinking" },
-  waiting: { dotClass: "bg-warning", boxClass: "text-warning", label: "Waiting" },
-  done: { dotClass: "bg-success", boxClass: "text-success", label: "Done" },
-  failed: { dotClass: "bg-destructive", boxClass: "text-destructive", label: "Failed" },
+const FLOW_STATE: Record<AgentFlowState, { boxClass: string; label: string }> = {
+  working: { boxClass: "text-info", label: "Working" },
+  thinking: { boxClass: "text-info", label: "Thinking" },
+  waiting: { boxClass: "text-warning", label: "Waiting" },
+  done: { boxClass: "text-success", label: "Done" },
+  failed: { boxClass: "text-destructive", label: "Failed" },
   stopped: {
-    dotClass: "bg-muted-foreground/60",
     boxClass: "text-muted-foreground/60",
     label: "Stopped",
   },
@@ -614,7 +612,20 @@ function isLive(state: AgentFlowState): boolean {
   return state === "working" || state === "thinking";
 }
 
-/** One agent in the roster: who it is, what it was asked, and what it has done, in English. */
+function LiveWorkLight({ color }: { color: string }) {
+  return (
+    <span
+      aria-hidden
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-1 overflow-hidden"
+    >
+      <span
+        className="block h-0.5 w-1/3 rounded-full bg-linear-to-r from-transparent via-current to-transparent shadow-xs shadow-current motion-safe:wf-task-underline"
+        style={{ color: color === FALLBACK_AGENT_COLOR ? "var(--info)" : color }}
+      />
+    </span>
+  );
+}
+
 /**
  * The roster's summary line. The lead says what it is doing and has done in plain words; the
  * others keep the summary the flow built.
@@ -649,13 +660,23 @@ function AgentRosterRow({
       onClick={onSelect}
       aria-pressed={selected}
       className={cn(
-        "flex w-full flex-col gap-0.5 rounded-md border border-l-4 border-border/60 bg-card/60 px-2 py-1.5 text-left outline-none transition-colors hover:bg-card focus-visible:ring-2 focus-visible:ring-ring",
+        "relative flex w-full flex-col gap-0.5 overflow-hidden rounded-md border border-l-4 border-border/60 bg-card/60 px-2 py-1.5 text-left outline-none transition-colors hover:bg-card focus-visible:ring-2 focus-visible:ring-ring",
         selected && "bg-card ring-1 ring-primary/40",
       )}
       style={{ borderLeftColor: color }}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", visuals.dotClass)} />
+        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+          <FlowTaskBox state={agent.state} />
+          {isLive(agent.state) ? (
+            <span
+              aria-hidden
+              className="pointer-events-none absolute inset-[3px] overflow-hidden rounded-xs text-info"
+            >
+              <span className="block h-full w-1/3 rounded-full bg-current shadow-xs shadow-current motion-safe:wf-task-underline" />
+            </span>
+          ) : null}
+        </span>
         <span className="shrink-0 text-xs font-medium">{agent.name}</span>
         {model ? (
           <span className="min-w-0 truncate text-2xs text-muted-foreground">{model}</span>
@@ -796,19 +817,7 @@ function AgentFlowLane({
               <span className="shrink-0 text-2xs text-muted-foreground">
                 {FLOW_STATE[box.state].label}
               </span>
-              {live ? (
-                <span
-                  aria-hidden
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-px overflow-hidden"
-                >
-                  <span
-                    className="block h-full opacity-60 motion-safe:wf-task-underline"
-                    style={{
-                      backgroundImage: `linear-gradient(90deg, transparent, ${color}, transparent)`,
-                    }}
-                  />
-                </span>
-              ) : null}
+              {live ? <LiveWorkLight color={color} /> : null}
             </li>
           );
         })}

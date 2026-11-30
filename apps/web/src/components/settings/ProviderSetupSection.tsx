@@ -180,6 +180,8 @@ function ProviderSetupActions({
             ? auth.message
             : phaseLabels.idle;
   const authorizationUrl = auth?.phase === "waiting" ? auth.authorizationUrl : null;
+  // The provider asks for a code its sign-in page shows, instead of a localhost redirect.
+  const expectsCode = auth?.interaction?.type === "credentials";
   const queryError = authQuery.error ?? installQuery.error;
   const actionsDisabled = pendingLabel !== null || queryError !== null;
   const installationStatusMessage =
@@ -250,7 +252,7 @@ function ProviderSetupActions({
   async function submitCallback() {
     const flowId = auth?.flowId;
     if (!flowId || !callbackUrl.trim() || auth.phase !== "waiting") return;
-    const accepted = await runCommand("Checking redirect", () =>
+    const accepted = await runCommand(expectsCode ? "Checking code" : "Checking redirect", () =>
       completeAuth({ environmentId, input: { instanceId, flowId, callbackUrl } }),
     );
     if (accepted) {
@@ -481,15 +483,17 @@ function ProviderSetupActions({
                   }}
                 >
                   <label htmlFor={`provider-callback-${instanceId}`}>
-                    If the final localhost page does not load, paste its full URL here.
+                    {expectsCode
+                      ? "Paste the code from the last sign-in page, or that page's full URL, here."
+                      : "If the final localhost page does not load, paste its full URL here."}
                   </label>
                   <Input
                     id={`provider-callback-${instanceId}`}
                     size="sm"
-                    type="url"
+                    type={expectsCode ? "text" : "url"}
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder="http://127.0.0.1:..."
+                    placeholder={expectsCode ? undefined : "http://127.0.0.1:..."}
                     value={callbackUrl}
                     maxLength={16_384}
                     disabled={actionsDisabled}

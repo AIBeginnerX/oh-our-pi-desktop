@@ -1,4 +1,4 @@
-const ANTIGRAVITY_RELEASE_VERSION = "1.4.0";
+const ANTIGRAVITY_RELEASE_VERSION = "1.5.2";
 
 export interface AntigravityReleaseAsset {
   readonly version: string;
@@ -15,62 +15,62 @@ export interface AntigravityReleaseAsset {
   };
 }
 
-// URLs come from the official registry. Hashes and sizes were checked on 2026-10-14.
-// https://github.com/agentclientprotocol/registry/blob/594f25bfb5ef48082c11f3c43ad0c11f60488e9d/antigravity-acp/agent.json
+// URLs come from the official registry. Hashes and sizes were checked on 2026-11-25.
+// https://github.com/agentclientprotocol/registry/blob/e29b5bf3bfd8756db5d901690b43dc31e926ccd5/antigravity-acp/agent.json
 const releaseAssets = new Map<string, AntigravityReleaseAsset>([
   [
     "darwin-arm64",
     {
       version: ANTIGRAVITY_RELEASE_VERSION,
-      url: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.0-darwin-arm64.zip",
-      sha256: "21a32eeab85b394a515510c84539bda4b2504bf2917e0a201f5c4130b13581a5",
-      archiveBytes: 112_734_313,
-      executable: { name: "agy_acp_server.par", bytes: 280_980_064 },
-      harness: { name: "localharness_external", bytes: 120_246_928 },
+      url: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-arm64.zip",
+      sha256: "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
+      archiveBytes: 100_309_778,
+      executable: { name: "agy_acp_server.par", bytes: 179_921_328 },
+      harness: { name: "localharness_external", bytes: 129_208_672 },
     },
   ],
   [
     "linux-x64",
     {
       version: ANTIGRAVITY_RELEASE_VERSION,
-      url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.0-linux-x86_64.zip",
-      sha256: "fbb2d54dd94fb897845308d3b6b46187c627f1c60078ded81adeeaf8b90c5d7a",
-      archiveBytes: 336_175_910,
-      executable: { name: "agy_acp_server.par", bytes: 930_814_465 },
-      harness: { name: "localharness_external", bytes: 131_187_512 },
+      url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip",
+      sha256: "99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852",
+      archiveBytes: 273_964_075,
+      executable: { name: "agy_acp_server.par", bytes: 714_384_320 },
+      harness: { name: "localharness_external", bytes: 139_194_456 },
     },
   ],
   [
     "linux-arm64",
     {
       version: ANTIGRAVITY_RELEASE_VERSION,
-      url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.0-linux-arm64.zip",
-      sha256: "3dc43a21f5402b23a4dba7b320a6745e9dbf4b6ead912ce9fc76011ea3a08a7e",
-      archiveBytes: 321_912_925,
-      executable: { name: "agy_acp_server.par", bytes: 933_404_508 },
-      harness: { name: "localharness_external", bytes: 124_895_000 },
+      url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip",
+      sha256: "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb",
+      archiveBytes: 264_270_419,
+      executable: { name: "agy_acp_server.par", bytes: 721_649_155 },
+      harness: { name: "localharness_external", bytes: 132_598_576 },
     },
   ],
   [
     "win32-x64",
     {
       version: ANTIGRAVITY_RELEASE_VERSION,
-      url: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.0-windows-x86_64.zip",
-      sha256: "d737aad2d6388e071bc907db415c129a256915d275f436e68f10dcdf6af896da",
-      archiveBytes: 125_646_049,
-      executable: { name: "agy_acp_server.exe", bytes: 82_245_832 },
-      harness: { name: "localharness_external.exe", bytes: 146_036_888 },
+      url: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.2-windows-x86_64.zip",
+      sha256: "5cbadd4f4df698572473d8890fc26ec2dc1724501f06e3a963941daec2bd21d6",
+      archiveBytes: 105_407_645,
+      executable: { name: "agy_acp_server.exe", bytes: 58_368_800 },
+      harness: { name: "localharness_external.exe", bytes: 155_357_336 },
     },
   ],
   [
     "win32-arm64",
     {
       version: ANTIGRAVITY_RELEASE_VERSION,
-      url: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.0-windows-arm64.zip",
-      sha256: "37fac14835f06caf05b4b93fed59a0e16e7c716e3ec95f03d4779a61abe3c2e6",
-      archiveBytes: 126_083_066,
-      executable: { name: "agy_acp_server.exe", bytes: 86_867_784 },
-      harness: { name: "localharness_external.exe", bytes: 136_970_904 },
+      url: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.2-windows-arm64.zip",
+      sha256: "8a4b2ea8df2ffefae33309348752e9119d21a6d36090c0eb48631c2e8f5781ab",
+      archiveBytes: 108_049_351,
+      executable: { name: "agy_acp_server.exe", bytes: 65_130_848 },
+      harness: { name: "localharness_external.exe", bytes: 146_707_096 },
     },
   ],
 ]);

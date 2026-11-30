@@ -33,6 +33,7 @@ import {
   type OrchestrationThreadActivity,
   type OrchestrationThreadShell,
   TerminalNotRunningError,
+  type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
@@ -3039,17 +3040,163 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
-  it.effect("serves the public environment descriptor without requiring auth", () =>
+  it.effect("serves the full environment descriptor to direct loopback callers without auth", () =>
     Effect.gen(function* () {
-      yield* buildAppUnderTest();
+      const descriptor = {
+        ...testEnvironmentDescriptor,
+        label: "Alice's Mac Studio",
+        platform: {
+          os: "darwin" as const,
+          arch: "arm64" as const,
+          machine: "mac-studio" as const,
+        },
+        orchestrationProtocolVersion: 1,
+      };
+      yield* buildAppUnderTest({
+        layers: {
+          serverEnvironment: {
+            getDescriptor: Effect.succeed(descriptor),
+          },
+        },
+      });
 
       const url = yield* getHttpServerUrl("/.well-known/t3/environment");
       const response = yield* fetchEffect(url);
-      const body = yield* responseJsonEffect<typeof testEnvironmentDescriptor>(response);
+      const body = yield* responseJsonEffect<typeof descriptor>(response);
 
       assert.equal(response.status, 200);
-      assert.deepEqual(body, testEnvironmentDescriptor);
+      assert.deepEqual(body, descriptor);
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "redacts label and platform on the environment descriptor for unauthenticated proxied callers",
+    () =>
+      Effect.gen(function* () {
+        const descriptor = {
+          ...testEnvironmentDescriptor,
+          label: "Alice's Mac Studio",
+          platform: {
+            os: "darwin" as const,
+            arch: "arm64" as const,
+            machine: "mac-studio" as const,
+          },
+          orchestrationProtocolVersion: 1,
+        };
+        yield* buildAppUnderTest({
+          layers: {
+            serverEnvironment: {
+              getDescriptor: Effect.succeed(descriptor),
+            },
+          },
+        });
+
+        const url = yield* getHttpServerUrl("/.well-known/t3/environment");
+        const response = yield* fetchEffect(url, {
+          headers: {
+            "x-forwarded-for": "203.0.113.42",
+          },
+        });
+        const body = yield* responseJsonEffect<ExecutionEnvironmentDescriptor>(response);
+
+        assert.equal(response.status, 200);
+        assert.deepEqual(body, {
+          environmentId: descriptor.environmentId,
+          label: "OOP",
+          platform: {
+            os: "unknown",
+            arch: "other",
+          },
+          serverVersion: descriptor.serverVersion,
+          orchestrationProtocolVersion: descriptor.orchestrationProtocolVersion,
+          capabilities: descriptor.capabilities,
+        });
+        assert.isFalse("machine" in body.platform);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "serves the full environment descriptor to authenticated remote callers using a session cookie or bearer token",
+    () =>
+      Effect.gen(function* () {
+        const descriptor = {
+          ...testEnvironmentDescriptor,
+          label: "Alice's Mac Studio",
+          platform: {
+            os: "darwin" as const,
+            arch: "arm64" as const,
+            machine: "mac-studio" as const,
+          },
+          orchestrationProtocolVersion: 1,
+        };
+        yield* buildAppUnderTest({
+          layers: {
+            serverEnvironment: {
+              getDescriptor: Effect.succeed(descriptor),
+            },
+          },
+        });
+
+        const url = yield* getHttpServerUrl("/.well-known/t3/environment");
+        const cookie = yield* getAuthenticatedSessionCookieHeader();
+        const cookieResponse = yield* fetchEffect(url, {
+          headers: {
+            cookie,
+            "x-forwarded-for": "203.0.113.42",
+          },
+        });
+        assert.equal(cookieResponse.status, 200);
+        assert.deepEqual(yield* responseJsonEffect<typeof descriptor>(cookieResponse), descriptor);
+
+        const { body: tokenBody } = yield* exchangeAccessToken();
+        const bearerResponse = yield* fetchEffect(url, {
+          headers: {
+            authorization: `Bearer ${tokenBody.access_token ?? ""}`,
+            "x-forwarded-for": "203.0.113.42",
+          },
+        });
+        assert.equal(bearerResponse.status, 200);
+        assert.deepEqual(yield* responseJsonEffect<typeof descriptor>(bearerResponse), descriptor);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "returns 200 with the redacted descriptor when a remote caller presents a bad bearer token",
+    () =>
+      Effect.gen(function* () {
+        const descriptor = {
+          ...testEnvironmentDescriptor,
+          label: "Alice's Mac Studio",
+          platform: {
+            os: "darwin" as const,
+            arch: "arm64" as const,
+            machine: "mac-studio" as const,
+          },
+        };
+        yield* buildAppUnderTest({
+          layers: {
+            serverEnvironment: {
+              getDescriptor: Effect.succeed(descriptor),
+            },
+          },
+        });
+
+        const url = yield* getHttpServerUrl("/.well-known/t3/environment");
+        const response = yield* fetchEffect(url, {
+          headers: {
+            authorization: "Bearer definitely-invalid-token",
+            "x-forwarded-for": "203.0.113.42",
+          },
+        });
+        const body = yield* responseJsonEffect<ExecutionEnvironmentDescriptor>(response);
+
+        assert.equal(response.status, 200);
+        assert.equal(body.label, "OOP");
+        assert.deepEqual(body.platform, { os: "unknown", arch: "other" });
+        assert.equal(body.environmentId, descriptor.environmentId);
+        assert.equal(body.serverVersion, descriptor.serverVersion);
+        assert.deepEqual(body.capabilities, descriptor.capabilities);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
   it.effect("serves snapshots for MCP handoff thread IDs above the router default", () =>

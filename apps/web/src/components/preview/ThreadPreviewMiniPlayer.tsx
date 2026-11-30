@@ -360,6 +360,9 @@ function MiniPlayerShell({
   const pillInset = Math.max(8, Math.round(radius * 0.55));
 
   const close = () => {
+    if (miniPlayer.source.kind === "device") {
+      useRightPanelStore.getState().setDevicePreviewDismissed(threadRef, miniPlayer.source, true);
+    }
     usePreviewMiniPlayerStore.getState().close(threadRef);
   };
 

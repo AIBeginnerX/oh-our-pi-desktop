@@ -1,6 +1,54 @@
 {
   "versions": [
     {
+      "version": "0.0.167",
+      "date": "2026-11-30",
+      "highlights": [
+        {
+          "en": "A long paste into the composer folds into one chip, such as Pasted 143 lines, instead of filling the box. A paste of more than 10 lines or 2,000 characters folds this way, and a single long line shows its character count. Click the chip to preview the text. The agent receives exactly what you pasted. Pastes of 32 KiB or more are handled as before. In the timeline, a collapsed message now says how much it hides, for example Show full message (12 lines).",
+          "ko": "긴 내용을 입력창에 붙여넣으면 입력창을 가득 채우는 대신 붙여넣음 143줄 같은 칩 하나로 접힙니다. 10줄이 넘거나 2,000자가 넘는 붙여넣기가 이렇게 접히고, 한 줄이 긴 경우에는 글자 수가 표시됩니다. 칩을 누르면 내용을 미리 볼 수 있으며, 에이전트에는 붙여넣은 내용이 그대로 전달됩니다. 32KiB 이상의 붙여넣기는 이전과 같이 처리됩니다. 타임라인에서 접힌 메시지에는 전체 메시지 보기 (12줄)처럼 숨겨진 분량이 표시됩니다."
+        },
+        {
+          "en": "Opening Diff now shows changes when there are some. If the working tree has none but the branch does, Diff opens on Branch changes instead of an empty view. Choosing Working tree from the menu still shows the working tree. Very large diffs are prepared in the background, so the app stays responsive while they load.",
+          "ko": "Diff를 열면 변경 사항이 있는 쪽이 바로 보입니다. 작업 트리에는 변경이 없고 브랜치에만 변경이 있으면 빈 화면 대신 브랜치 변경 사항으로 열립니다. 메뉴에서 작업 트리를 직접 고르면 그대로 작업 트리를 보여 줍니다. 매우 큰 Diff는 백그라운드에서 준비하므로 불러오는 동안에도 앱이 멈추지 않습니다."
+        },
+        {
+          "en": "The Show usage limits setting for Antigravity in provider settings is now a working switch. In 0.0.166 it was drawn as an empty text box and could not be turned on. It is still off by default. When on, OOP reads that profile's Google sign-in and asks Google's servers directly, which Google does not offer to outside apps and may restrict accounts for. The limits view now also explains why a provider shows no limits when they are off or need a sign-in, with a button that opens that provider's settings. The terminal app shows the same note in dim text.",
+          "ko": "공급자 설정에서 Antigravity의 Show usage limits 설정이 이제 제대로 켜고 끌 수 있는 스위치로 표시됩니다. 0.0.166에서는 빈 입력칸으로 표시되어 켤 수 없었습니다. 기본값은 여전히 꺼짐이며, 켜면 OOP가 해당 프로필의 Google 로그인 정보를 읽어 Google 서버에 직접 조회합니다. Google은 외부 앱에 이 기능을 제공하지 않으며 계정이 제한될 수 있습니다. 또한 사용량 한도 화면에서 한도가 꺼져 있거나 로그인이 필요한 공급자는 이유를 안내하고, 해당 공급자의 설정을 여는 버튼을 보여 줍니다. 터미널 앱에서는 같은 안내가 흐린 글씨로 표시됩니다."
+        },
+        {
+          "en": "Antigravity can run through the official agy command-line program. This is opt-in: set the provider's Binary path to agy, or to its full path, and OOP runs it with agy acp. It needs version 1.5 or newer, which you update yourself, and older versions are reported as too old. The CLI keeps its own sign-in, so sign in again after switching: open the Google link, then paste the code from the last page, or that page's full address, into the setup field. Leaving Binary path as it is keeps the current behavior.",
+          "ko": "Antigravity를 공식 agy 명령줄 프로그램으로 실행할 수 있습니다. 직접 켜야 하는 기능으로, 공급자의 Binary path를 agy 또는 전체 경로로 지정하면 OOP가 agy acp로 실행합니다. 버전 1.5 이상이 필요하며 업데이트는 직접 해야 하고, 더 낮은 버전은 너무 오래되었다고 표시됩니다. CLI는 별도의 로그인을 사용하므로 전환한 뒤 다시 로그인해야 합니다. Google 링크를 열고, 마지막 페이지에 나온 코드나 그 페이지의 전체 주소를 설정 입력칸에 붙여넣습니다. Binary path를 그대로 두면 기존 동작이 유지됩니다."
+        },
+        {
+          "en": "In the Agents panel, each agent role's checkbox now shows live activity: a moving light inside the box while that role is working or thinking.",
+          "ko": "Agents 패널에서 각 에이전트 역할의 체크박스 안에 실시간 활동이 표시됩니다. 해당 역할이 작업 중이거나 생각 중일 때 상자 안에서 불빛이 움직입니다."
+        }
+      ]
+    },
+    {
+      "version": "0.0.166",
+      "date": "2026-11-28",
+      "highlights": [
+        {
+          "en": "The work log distinguishes searches with no matches from command failures. A successful command can print an error message without being marked Failed. This also applies when you reopen older Claude Bash threads.",
+          "ko": "검색 결과가 없을 때와 명령이 실패했을 때를 작업 기록에서 구분합니다. 성공한 명령이 오류 문구를 출력해도 Failed로 표시되지 않으며, 이전 Claude Bash 스레드를 다시 열 때도 적용됩니다."
+        },
+        {
+          "en": "A dismissed Android or iPhone preview stays closed when the device list refreshes or the thread is restored. Opening the same device again starts a new preview.",
+          "ko": "닫아 둔 Android와 iPhone 미리보기는 기기 목록이 갱신되거나 스레드가 복원돼도 다시 뜨지 않습니다. 같은 기기를 명시적으로 다시 열면 미리보기가 표시됩니다."
+        },
+        {
+          "en": "Antigravity now lists supported Claude and GPT models alongside Gemini. You can turn on Show usage limits in provider settings. Usage lookups for Antigravity, Cursor and Claude reset credits reuse recent results.",
+          "ko": "Antigravity에서 Gemini와 함께 지원되는 Claude와 GPT 모델을 선택할 수 있습니다. 사용량 한도는 공급자 설정에서 조회를 켜면 표시됩니다. Antigravity·Cursor의 사용량과 Claude 리셋 크레딧은 최근 조회 결과를 재사용합니다."
+        },
+        {
+          "en": "Claude Code error reporting has its own switch and is off by default. Remote clients that have not signed in see less information about the host computer during pairing.",
+          "ko": "Claude Code 오류 보고를 별도로 켜고 끌 수 있으며 기본값은 꺼짐입니다. 페어링 시 로그인 전 원격 클라이언트에 노출되는 호스트 컴퓨터 정보도 줄였습니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.165",
       "date": "2026-11-25",
       "highlights": [

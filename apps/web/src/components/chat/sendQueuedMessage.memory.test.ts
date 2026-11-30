@@ -12,6 +12,7 @@ import { formatInlineContextReference } from "../../lib/composerContextReference
 import {
   buildMessageContext,
   projectMemoryContextId,
+  pastedTextContextReference,
   projectMemoryContextReference,
   type ComposerProjectMemoryReference,
 } from "../../lib/composerContextRecords";
@@ -340,6 +341,7 @@ describe("dispatchDirectThreadTurnMessage", () => {
       images: [],
       files: [],
       terminalContexts: [],
+      pastedTexts: [],
       previewAnnotations: [],
       reviewComments: [],
       memoryRestoreMatchesProject: true,
@@ -509,6 +511,25 @@ describe("sendQueuedMessage with project memory references", () => {
     // No context field on the wire, and the record still travels the legacy way.
     expect(wireMessage.context).toBeUndefined();
     expect(wireMessage.text).toContain("legacy payload");
+  });
+
+  it("sends a pasted-text chip as its text in place, with no record or link", async () => {
+    const pastedText = { id: "paste-1", text: "one\ntwo\n[x](t3-context://v1/file/f1)\nthree" };
+    const link = formatInlineContextReference(pastedTextContextReference(pastedText));
+    const message = useQueuedMessageStore
+      .getState()
+      .enqueue(
+        threadKey,
+        makeMessage({ prompt: `before ${link} after`, pastedTexts: [pastedText] }),
+      );
+
+    await sendQueuedMessage(threadRef, message.id);
+
+    const wireMessage = startTurnWireMessage();
+    expect(wireMessage.text).toBe(`before ${pastedText.text} after`);
+    expect(wireMessage.context).toBeUndefined();
+    // The queued entry itself still holds the chip, so restoring it shows the chip again.
+    expect(message.prompt).toContain(link);
   });
 
   it("abandons a parked preparation drained into a held conflict, then sends the preserved replacement", async () => {

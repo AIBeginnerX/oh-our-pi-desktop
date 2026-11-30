@@ -2,6 +2,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   deriveAuthClientMetadata,
+  isDirectLocalHttpRequest,
+  isLoopbackRemoteAddress,
   isRemoteReachableHost,
   resolveSessionCookieName,
 } from "./utils.ts";
@@ -54,6 +56,60 @@ describe("deriveAuthClientMetadata", () => {
       os: "iOS",
     });
     expect(metadata.userAgent).toContain("Electron/36.3.2");
+  });
+});
+
+describe("isDirectLocalHttpRequest", () => {
+  it("recognizes IPv4, IPv6, and IPv4-mapped loopback addresses", () => {
+    expect(isLoopbackRemoteAddress("127.0.0.1")).toBe(true);
+    expect(isLoopbackRemoteAddress("127.42.0.9")).toBe(true);
+    expect(isLoopbackRemoteAddress("::1")).toBe(true);
+    expect(isLoopbackRemoteAddress("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackRemoteAddress("::FFFF:127.0.1.2")).toBe(true);
+    expect(isLoopbackRemoteAddress("192.168.1.50")).toBe(false);
+    expect(isLoopbackRemoteAddress("::ffff:10.0.0.1")).toBe(false);
+    expect(isLoopbackRemoteAddress("127.999.0.1")).toBe(false);
+    expect(isLoopbackRemoteAddress(undefined)).toBe(false);
+  });
+
+  it("accepts loopback socket addresses with no proxy headers", () => {
+    expect(
+      isDirectLocalHttpRequest({
+        headers: { host: "127.0.0.1:3773" },
+        source: { socket: { remoteAddress: "::ffff:127.0.0.1" } },
+      } as never),
+    ).toBe(true);
+  });
+
+  it("treats unknown or non-loopback socket addresses as remote", () => {
+    expect(
+      isDirectLocalHttpRequest({
+        headers: {},
+        source: undefined,
+      } as never),
+    ).toBe(false);
+    expect(
+      isDirectLocalHttpRequest({
+        headers: {},
+        source: { socket: { remoteAddress: "192.168.1.20" } },
+      } as never),
+    ).toBe(false);
+  });
+
+  it.each([
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "cf-connecting-ip",
+  ])("treats loopback requests carrying %s as remote", (header) => {
+    expect(
+      isDirectLocalHttpRequest({
+        headers: { [header]: "203.0.113.10" },
+        source: { socket: { remoteAddress: "127.0.0.1" } },
+      } as never),
+    ).toBe(false);
   });
 });
 

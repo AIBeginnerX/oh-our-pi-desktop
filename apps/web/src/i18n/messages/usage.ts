@@ -32,6 +32,12 @@ export const USAGE_MESSAGES: MessageCatalog = {
     "zh-CN": "查看用量",
     es: "Ver uso",
   },
+  "Open provider settings": {
+    ko: "공급자 설정 열기",
+    ja: "プロバイダー設定を開く",
+    "zh-CN": "打开提供商设置",
+    es: "Abrir ajustes del proveedor",
+  },
   Plan: {
     ko: "플랜",
     ja: "プラン",

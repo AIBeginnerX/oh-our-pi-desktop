@@ -47,6 +47,12 @@ const knownRecords: Record<(typeof COMPOSER_CONTEXT_KINDS)[number], Record<strin
     lineEnd: 514,
     text: "error: boom\n  at main.ts:1",
   },
+  "pasted-text": {
+    ...base,
+    kind: "pasted-text",
+    label: "Pasted 12 lines",
+    text: "first line\nsecond line",
+  },
   element: {
     ...base,
     kind: "element",
@@ -116,6 +122,12 @@ describe("ComposerContextRecord", () => {
     const decoded = decodeRecord(knownRecords[kind]);
     expect(Option.isSome(decoded)).toBe(true);
     expect(Option.getOrThrow(decoded)).toEqual(knownRecords[kind]);
+  });
+
+  it("bounds pasted text at 64,000 characters", () => {
+    const pasted = knownRecords["pasted-text"];
+    expect(Option.isSome(decodeRecord({ ...pasted, text: "x".repeat(64_000) }))).toBe(true);
+    expect(Option.isNone(decodeRecord({ ...pasted, text: "x".repeat(64_001) }))).toBe(true);
   });
 
   it("keeps unknown kinds with their payload", () => {

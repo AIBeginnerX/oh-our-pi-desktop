@@ -1,5 +1,11 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { DevicePlatform, ScopedThreadRef } from "@t3tools/contracts";
+import {
+  deviceSurfaceId,
+  type DeviceTabTarget,
+  selectThreadRightPanelState,
+  useRightPanelStore,
+} from "./rightPanelStore";
 import { create } from "zustand";
 
 export interface PreviewMiniPlayerPosition {
@@ -124,6 +130,21 @@ export const usePreviewMiniPlayerStore = create<PreviewMiniPlayerStoreState>()((
       return { byThreadKey };
     }),
 }));
+
+/** Called for a new server open, never for a restored session or a discovery refresh. */
+export function presentNewDeviceSession(
+  ref: ScopedThreadRef,
+  target: DeviceTabTarget,
+  floating: boolean,
+) {
+  const panels = useRightPanelStore.getState();
+  const panel = selectThreadRightPanelState(panels.byThreadKey, ref);
+  if (panel.dismissedDeviceSurfaceIds?.includes(deviceSurfaceId(target))) {
+    panels.setDevicePreviewDismissed(ref, target, false);
+  }
+  if (floating) usePreviewMiniPlayerStore.getState().open(ref, { kind: "device", ...target });
+  else panels.openDevice(ref, target, true);
+}
 
 export function selectThreadPreviewMiniPlayer(
   byThreadKey: Record<string, PreviewMiniPlayerState>,

@@ -331,9 +331,13 @@ export function useComposerMenuModel(args: {
         prompt,
         imageCount: composerImages.length + composerFiles.length,
         terminalContexts: composerTerminalContexts,
-        elementContextCount: composerPreviewAnnotations.length + composerReviewComments.length,
+        elementContextCount:
+          composerPreviewAnnotations.length +
+          composerReviewComments.length +
+          composerDraft.pastedTexts.length,
       }),
     [
+      composerDraft.pastedTexts.length,
       composerFiles.length,
       composerImages.length,
       composerPreviewAnnotations.length,

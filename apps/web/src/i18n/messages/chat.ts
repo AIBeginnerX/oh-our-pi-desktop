@@ -239,6 +239,42 @@ export const CHAT_MESSAGES: MessageCatalog = {
     "zh-CN": "查看智能体",
     es: "Ver agentes",
   },
+  "Pasted {count} lines": {
+    ko: "붙여넣음 {count}줄",
+    ja: "貼り付け {count}行",
+    "zh-CN": "已粘贴 {count} 行",
+    es: "Pegado: {count} líneas",
+  },
+  "Pasted {count} chars": {
+    ko: "붙여넣음 {count}자",
+    ja: "貼り付け {count}文字",
+    "zh-CN": "已粘贴 {count} 个字符",
+    es: "Pegado: {count} caracteres",
+  },
+  "Show full message ({count} lines)": {
+    ko: "전체 메시지 보기 ({count}줄)",
+    ja: "メッセージ全体を表示（{count}行）",
+    "zh-CN": "显示完整消息（{count} 行）",
+    es: "Mostrar mensaje completo ({count} líneas)",
+  },
+  "Show full message ({count} chars)": {
+    ko: "전체 메시지 보기 ({count}자)",
+    ja: "メッセージ全体を表示（{count}文字）",
+    "zh-CN": "显示完整消息（{count} 个字符）",
+    es: "Mostrar mensaje completo ({count} caracteres)",
+  },
+  "Show less": {
+    ko: "접기",
+    ja: "折りたたむ",
+    "zh-CN": "收起",
+    es: "Mostrar menos",
+  },
+  "Pasted text": {
+    ko: "붙여넣은 텍스트",
+    ja: "貼り付けたテキスト",
+    "zh-CN": "粘贴的文本",
+    es: "Texto pegado",
+  },
   "Stopping...": {
     ko: "중지 중…",
     ja: "停止中…",

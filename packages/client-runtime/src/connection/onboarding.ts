@@ -100,18 +100,26 @@ export const preparePairingRegistration = Effect.fn(
     scopes: presentation.scopes,
     clientMetadata: presentation.metadata,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+  const authenticatedDescriptor = yield* fetchRemoteEnvironmentDescriptor({
+    httpBaseUrl: target.httpBaseUrl,
+    bearerToken: access.access_token,
+  }).pipe(Effect.orElseSucceed(() => descriptor));
+  const label =
+    authenticatedDescriptor.environmentId === descriptor.environmentId
+      ? authenticatedDescriptor.label
+      : descriptor.label;
   const connectionId = `bearer:${descriptor.environmentId}`;
 
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({
       environmentId: descriptor.environmentId,
-      label: descriptor.label,
+      label,
       connectionId,
     }),
     profile: new BearerConnectionProfile({
       connectionId,
       environmentId: descriptor.environmentId,
-      label: descriptor.label,
+      label,
       httpBaseUrl: target.httpBaseUrl,
       wsBaseUrl: target.wsBaseUrl,
     }),

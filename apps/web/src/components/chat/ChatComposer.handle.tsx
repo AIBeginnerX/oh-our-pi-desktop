@@ -17,6 +17,7 @@ import {
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
 } from "../../composerDraftStore";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import {
@@ -25,7 +26,7 @@ import {
 } from "../../lib/terminalContext";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditor";
 import { insertInlineContextReference } from "~/lib/composerContextReferences";
-import { terminalContextReference } from "~/lib/composerContextRecords";
+import { expandPastedTextReferences, terminalContextReference } from "~/lib/composerContextRecords";
 import { randomUUID } from "~/lib/utils";
 import { getComposerSubmissionValidationMessage } from "./composerSubmission";
 import { shouldCollapseComposerForScrollKey } from "./composerScrollGesture";
@@ -73,6 +74,7 @@ export function useComposerImperativeHandle(args: {
   composerFilesRef: RefObject<ComposerFileAttachment[]>;
   composerFormRef: RefObject<HTMLFormElement | null>;
   composerImagesRef: RefObject<ComposerImageAttachment[]>;
+  composerPastedTexts: ComposerPastedText[];
   composerPreviewAnnotations: PreviewAnnotationPayload[];
   composerProjectMemoryReferences: ComposerProjectMemoryReference[];
   composerRef: RefObject<ChatComposerHandle | null>;
@@ -220,6 +222,7 @@ export function useComposerImperativeHandle(args: {
     composerFilesRef,
     composerFormRef,
     composerImagesRef,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerProjectMemoryReferences,
     composerRef,
@@ -448,6 +451,7 @@ export function useComposerImperativeHandle(args: {
         images: composerImagesRef.current,
         files: composerFilesRef.current,
         terminalContexts: composerTerminalContextsRef.current,
+        pastedTexts: composerPastedTexts,
         previewAnnotations: composerPreviewAnnotations,
         reviewComments: composerReviewComments,
         projectMemoryReferences: composerProjectMemoryReferences,
@@ -475,7 +479,7 @@ export function useComposerImperativeHandle(args: {
       setMultipleModelSelections,
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
-          prompt: promptRef.current,
+          prompt: expandPastedTextReferences(promptRef.current, composerPastedTexts),
           providerInput,
           submissionTarget: "provider-turn",
         });
@@ -498,6 +502,7 @@ export function useComposerImperativeHandle(args: {
       composerImagesRef,
       composerFilesRef,
       composerTerminalContextsRef,
+      composerPastedTexts,
       composerPreviewAnnotations,
       composerReviewComments,
       composerProjectMemoryReferences,

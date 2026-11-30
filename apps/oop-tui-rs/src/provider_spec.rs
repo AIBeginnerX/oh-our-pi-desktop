@@ -384,6 +384,7 @@ pub fn driver_fields(driver: &Driver) -> Vec<Field> {
             text_field("autoCompactWindow", Some("e.g. 300000")),
             switch_field("claudeAiConnectors", false),
             switch_field("telemetry", true),
+            switch_field("errorReporting", false),
             text_field("launchArgs", Some("e.g. --chrome")),
         ],
         "cursor" => vec![
@@ -417,6 +418,7 @@ pub fn driver_fields(driver: &Driver) -> Vec<Field> {
             text_field("gcpProject", Some("my-project-id")),
             text_field("gcpLocation", Some("us-central1")),
             text_field("binaryPath", Some("Automatic")),
+            switch_field("usageLimitsLookup", false),
         ],
         "minimax" => vec![text_field("binaryPath", Some("mcode"))],
         "zcode" => vec![

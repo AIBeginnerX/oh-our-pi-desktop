@@ -40,10 +40,10 @@ import { useDiffPanelStore } from "../diffPanelStore";
 import { useWorkspaceMutationRefresh } from "../hooks/useWorkspaceMutationRefresh";
 import { DEFAULT_THREAD_TERMINAL_ID, MAX_TERMINALS_PER_GROUP } from "../types";
 import { subscribeSnapShotComposerFocus } from "../lib/desktopSnapShot";
-import { useRightPanelStore } from "../rightPanelStore";
+import { deviceSurfaceId, useRightPanelStore } from "../rightPanelStore";
 import { BrowserSettingsReadError } from "../browser/openFileInPreview";
 import { addBrowserSurface } from "./preview/addBrowserSurface";
-import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
+import { presentNewDeviceSession, usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { useDeviceState } from "~/state/device";
 import { shortcutLabelForCommand } from "../keybindings";
 import { stackedThreadToast, toastManager } from "./ui/toast";
@@ -70,6 +70,7 @@ import {
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
   resolveDraftHeroState,
+  observeDeviceSessions,
   peekHeldThreadTimeline,
   rememberReadyThreadTimeline,
   timelineHasEphemeralPreviewUrls,
@@ -1193,8 +1194,7 @@ export function useChatViewTerminalsAndScripts({
   // or becomes a panel tab when floating previews are off. Sessions opened by
   // another client arrive the same way; sheet layouts get neither. The first
   // snapshot is a baseline: persisted tabs restore themselves, and existing
-  // sessions must not resurrect closed tabs. A session whose device summary
-  // has not arrived yet stays out of the baseline so a later snapshot opens it.
+  // sessions must not resurrect closed tabs when discovery catches up.
   const autoShowFloatingPreview = useClientSettings(selectAutoShowFloatingPreview);
   const previousDeviceSessions = useRef(new Map<string, Set<string>>());
   useEffect(() => {
@@ -1203,19 +1203,21 @@ export function useChatViewTerminalsAndScripts({
     const sessions = deviceState.sessions.filter(
       (session) => session.threadId === activeThreadRef.threadId,
     );
-    const key = (session: (typeof sessions)[number]) => `${session.hostId}:${session.deviceId}`;
     const deviceFor = (session: (typeof sessions)[number]) =>
       deviceState.devices.find(
         (entry) => entry.hostId === session.hostId && entry.id === session.deviceId,
       );
-    const previous = previousDeviceSessions.current.get(threadKey);
-    previousDeviceSessions.current.set(
-      threadKey,
-      new Set(sessions.filter((session) => deviceFor(session) !== undefined).map(key)),
+    const { seen, opened } = observeDeviceSessions(
+      previousDeviceSessions.current.get(threadKey),
+      sessions.map((session) => ({
+        ...session,
+        discovered: !!deviceFor(session),
+      })),
     );
-    if (!previous || shouldUseRightPanelSheet) return;
+    previousDeviceSessions.current.set(threadKey, seen);
+    if (shouldUseRightPanelSheet || opened.size === 0) return;
     for (const session of sessions) {
-      if (previous.has(key(session))) continue;
+      if (!opened.has(deviceSurfaceId(session))) continue;
       const device = deviceFor(session);
       if (!device) continue;
       const target = {
@@ -1224,20 +1226,7 @@ export function useChatViewTerminalsAndScripts({
         platform: device.platform,
         name: device.name,
       };
-      if (autoShowFloatingPreview) {
-        usePreviewMiniPlayerStore.getState().open(activeThreadRef, { kind: "device", ...target });
-        continue;
-      }
-      const existing = useRightPanelStore
-        .getState()
-        .byThreadKey[scopedThreadKey(activeThreadRef)]?.surfaces.some(
-          (surface) =>
-            surface.kind === "device" &&
-            surface.target?.hostId === session.hostId &&
-            surface.target.deviceId === session.deviceId,
-        );
-      if (existing) continue;
-      useRightPanelStore.getState().openDevice(activeThreadRef, target, true);
+      presentNewDeviceSession(activeThreadRef, target, autoShowFloatingPreview);
     }
   }, [
     activeThreadRef,

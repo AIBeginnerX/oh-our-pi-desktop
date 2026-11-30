@@ -3278,6 +3278,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
             },
             files: [{ path: "apps/server/src/failed.ts" }],
             rawOutput: { content: "failed output" },
+            quietExit: false,
           },
         });
       }

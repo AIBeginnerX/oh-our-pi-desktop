@@ -2,6 +2,7 @@ import {
   COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS,
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
 } from "@t3tools/contracts";
+import { pastedTextChipLabel } from "@t3tools/client-runtime/text-paste";
 import type {
   ComposerContextId,
   ComposerContextRecord,
@@ -11,6 +12,7 @@ import type {
   KnownComposerContextRecord,
   MessageId,
   OrchestrationMessageContext,
+  PastedTextContextRecord,
   PreviewAnnotationContextRecord,
   PreviewAnnotationPayload,
   ReviewCommentContextRecord,
@@ -21,6 +23,7 @@ import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLega
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
   collectComposerContextReferences,
+  replaceComposerContextReferences,
   PROJECT_MEMORY_REFERENCE_LABEL,
   sanitizeComposerContextLabel,
 } from "@t3tools/shared/composerContextReferences";
@@ -34,6 +37,7 @@ import {
 import type {
   ComposerFileAttachment,
   ComposerImageAttachment,
+  ComposerPastedText,
   ComposerProjectMemoryReference,
 } from "~/composerDraftStore";
 import type { AttachmentUploadState } from "./attachmentUploadState";
@@ -131,6 +135,58 @@ export function terminalContextReference(context: TerminalContextDraft): Compose
     contextId: toKindScopedComposerContextId("terminal", context.id),
     label: formatTerminalContextLabel(context),
   };
+}
+
+export function pastedTextContextId(id: string): ComposerContextId {
+  return toKindScopedComposerContextId("pasted-text", id);
+}
+
+/** The stored label is the English form; chips show it in the interface language. */
+export function pastedTextContextReference(
+  pastedText: ComposerPastedText,
+): ComposerContextReference {
+  return {
+    kind: "pasted-text",
+    contextId: pastedTextContextId(pastedText.id),
+    label: pastedTextChipLabel(pastedText.text),
+  };
+}
+
+export function pastedTextContextRecord(pastedText: ComposerPastedText): PastedTextContextRecord {
+  const reference = pastedTextContextReference(pastedText);
+  return {
+    version: 1,
+    contextId: pastedTextContextId(pastedText.id),
+    kind: "pasted-text",
+    label: sanitizeComposerContextLabel(reference.label, "pasted-text"),
+    text: pastedText.text,
+  };
+}
+
+export function pastedTextFromRecord(record: PastedTextContextRecord): ComposerPastedText {
+  return {
+    id: producerIdFromComposerContextId("pasted-text", record.contextId),
+    text: record.text,
+  };
+}
+
+/**
+ * The text a send carries: each pasted-text chip becomes its text verbatim, exactly as if it
+ * had been pasted inline. A chip with no entry goes out as its label. The scan is single-pass,
+ * so link-like text inside a paste is left alone and goes out as it always did.
+ */
+export function expandPastedTextReferences(
+  prompt: string,
+  pastedTexts: ReadonlyArray<ComposerPastedText>,
+): string {
+  const textByContextId = new Map(
+    pastedTexts.map((entry) => [pastedTextContextId(entry.id), entry.text]),
+  );
+  return replaceComposerContextReferences(prompt, (occurrence) =>
+    occurrence.kind === "pasted-text"
+      ? (textByContextId.get(occurrence.contextId) ?? occurrence.label)
+      : occurrence.source,
+  );
 }
 
 /** Review producers mint ids in their own grammars; the context id is a folded form of them. */

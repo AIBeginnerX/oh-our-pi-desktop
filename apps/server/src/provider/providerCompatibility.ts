@@ -103,7 +103,7 @@ export function resolveProviderCompatibility(
  * Drivers whose OOP integration differs from upstream T3 Code. The remote
  * manifest describes upstream builds, so OOP keeps its bundled policy for these.
  */
-const OOP_OWNED_COMPATIBILITY_DRIVERS: ReadonlySet<string> = new Set(["opencode"]);
+const OOP_OWNED_COMPATIBILITY_DRIVERS: ReadonlySet<string> = new Set(["opencode", "antigravity"]);
 
 export function withoutOopOwnedPolicies(
   policies: ReadonlyArray<ProviderCompatibilityPolicy> | undefined,

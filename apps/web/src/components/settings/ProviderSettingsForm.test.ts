@@ -1,7 +1,8 @@
+import { Option, Schema } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 import { ProviderDriverKind } from "@t3tools/contracts";
 
-import { DRIVER_OPTION_BY_VALUE } from "./providerDriverMeta";
+import { DRIVER_OPTION_BY_VALUE, DRIVER_OPTIONS } from "./providerDriverMeta";
 import {
   deriveProviderSettingsFields,
   nextProviderConfigWithFieldValue,
@@ -47,6 +48,7 @@ describe("ProviderSettingsForm helpers", () => {
       "gcpProject",
       "gcpLocation",
       "binaryPath",
+      "usageLimitsLookup",
     ]);
     const authMethod = fields.find((field) => field.key === "authMethod");
     expect(authMethod).toMatchObject({ control: "select", clearWhenEmpty: "omit" });
@@ -57,6 +59,34 @@ describe("ProviderSettingsForm helpers", () => {
       "agent-platform",
     ]);
     expect(fields.find((field) => field.key === "apiKey")?.control).toBe("password");
+    expect(fields.find((field) => field.key === "usageLimitsLookup")).toMatchObject({
+      control: "switch",
+      clearWhenEmpty: "omit",
+      defaultBooleanValue: false,
+    });
+  });
+
+  it("renders every visible boolean field of every driver as a switch", () => {
+    const decodesTrue = (schema: unknown) =>
+      Option.isSome(Schema.decodeUnknownOption(schema as Schema.Decoder<unknown>)(true));
+    const rejectsString = (schema: unknown) =>
+      Option.isNone(Schema.decodeUnknownOption(schema as Schema.Decoder<unknown>)("x"));
+
+    const misrendered = DRIVER_OPTIONS.flatMap((definition) => {
+      const shownWithoutSwitch = new Set(
+        deriveProviderSettingsFields(definition)
+          .filter((field) => field.control !== "switch")
+          .map((field) => field.key),
+      );
+      return Object.entries(definition.settingsSchema.fields)
+        .filter(
+          ([key, schema]) =>
+            shownWithoutSwitch.has(key) && decodesTrue(schema) && rejectsString(schema),
+        )
+        .map(([key]) => `${definition.value}.${key}`);
+    });
+
+    expect(misrendered).toEqual([]);
   });
 
   it("shows the auto-compaction threshold for Claude providers", () => {
@@ -69,6 +99,7 @@ describe("ProviderSettingsForm helpers", () => {
       "autoCompactWindow",
       "claudeAiConnectors",
       "telemetry",
+      "errorReporting",
       "launchArgs",
     ]);
   });

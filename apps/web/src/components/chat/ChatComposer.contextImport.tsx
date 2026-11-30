@@ -4,6 +4,7 @@ import { useCallback } from "react";
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { releaseAttachmentUpload, releaseDraftAttachment } from "../../lib/attachmentUploadQueue";
@@ -15,6 +16,9 @@ import {
   composerContextImportLookupIds,
   isSameComposerContextPayload,
   uploadedAttachmentContextRecord,
+  pastedTextContextId,
+  pastedTextContextRecord,
+  pastedTextFromRecord,
   previewAnnotationContextId,
   previewAnnotationContextRecord,
   previewAnnotationFromRecord,
@@ -68,6 +72,7 @@ export function useComposerContextImport(args: {
   composerFiles: ComposerFileAttachment[];
   composerFilesRef: RefObject<ComposerFileAttachment[]>;
   composerImages: ComposerImageAttachment[];
+  composerPastedTexts: ComposerPastedText[];
   composerPreviewAnnotations: PreviewAnnotationPayload[];
   composerReviewComments: ReviewCommentContext[];
   composerTerminalContexts: TerminalContextDraft[];
@@ -92,6 +97,7 @@ export function useComposerContextImport(args: {
     composerFiles,
     composerFilesRef,
     composerImages,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerTerminalContexts,
@@ -170,6 +176,7 @@ export function useComposerContextImport(args: {
   const addComposerDraftTerminalContexts = useComposerDraftStore(
     (store) => store.addTerminalContexts,
   );
+  const addComposerDraftPastedText = useComposerDraftStore((store) => store.addPastedText);
   const addComposerDraftReviewComment = useComposerDraftStore((store) => store.addReviewComment);
   const addComposerDraftPreviewAnnotation = useComposerDraftStore(
     (store) => store.addPreviewAnnotation,
@@ -191,6 +198,9 @@ export function useComposerContextImport(args: {
         ...composerTerminalContexts
           .filter((c) => wanted.has(terminalContextReference(c).contextId))
           .map(terminalContextRecord),
+        ...composerPastedTexts
+          .filter((entry) => wanted.has(pastedTextContextId(entry.id)))
+          .map(pastedTextContextRecord),
         ...composerReviewComments
           .filter((c) => wanted.has(reviewCommentContextId(c.id)))
           .map(reviewCommentContextRecord),
@@ -226,6 +236,7 @@ export function useComposerContextImport(args: {
       activeThread,
       composerFiles,
       composerImages,
+      composerPastedTexts,
       composerPreviewAnnotations,
       composerReviewComments,
       composerTerminalContexts,
@@ -366,13 +377,15 @@ export function useComposerContextImport(args: {
         const existingRecord =
           existing?.kind === "terminal"
             ? terminalContextRecord(existing.record)
-            : existing?.kind === "review-comment"
-              ? reviewCommentContextRecord(existing.record)
-              : existing?.kind === "preview-annotation"
-                ? previewAnnotationContextRecord(existing.record)
-                : existing
-                  ? (uploadedContextRecordFromDraft(existing) ?? undefined)
-                  : undefined;
+            : existing?.kind === "pasted-text"
+              ? pastedTextContextRecord(existing.record)
+              : existing?.kind === "review-comment"
+                ? reviewCommentContextRecord(existing.record)
+                : existing?.kind === "preview-annotation"
+                  ? previewAnnotationContextRecord(existing.record)
+                  : existing
+                    ? (uploadedContextRecordFromDraft(existing) ?? undefined)
+                    : undefined;
         if (existingRecord && isSameComposerContextPayload(existingRecord, record)) {
           if (record.kind === "preview-annotation" && record.screenshotContextId) {
             skippedDependentAttachmentIds.add(record.screenshotContextId);
@@ -390,6 +403,13 @@ export function useComposerContextImport(args: {
               appendReference: false,
             });
             rewritten.set(record.contextId, terminalContextReference(draft).contextId);
+            break;
+          }
+          case "pasted-text": {
+            const imported = pastedTextFromRecord(record);
+            const pastedText = conflicts ? { ...imported, id: randomUUID() } : imported;
+            addComposerDraftPastedText(composerDraftTarget, pastedText);
+            rewritten.set(record.contextId, pastedTextContextId(pastedText.id));
             break;
           }
           case "review-comment": {
@@ -439,6 +459,7 @@ export function useComposerContextImport(args: {
     [
       activeThread,
       activeThreadId,
+      addComposerDraftPastedText,
       addComposerDraftPreviewAnnotation,
       addComposerDraftReviewComment,
       addComposerDraftTerminalContexts,

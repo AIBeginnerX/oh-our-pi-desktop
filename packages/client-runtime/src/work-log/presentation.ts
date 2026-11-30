@@ -12,7 +12,7 @@ import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 
-export { isQuietCommandExit } from "./quietExit.ts";
+export { isQuietCommandExit } from "@t3tools/shared/quietExit";
 
 /**
  * Activities the worktree setup card already represents. The settled record
@@ -61,6 +61,8 @@ export interface WorkLogPresentationEntry {
   readonly toolSource?: ToolActivitySource;
   /** Set when the entry is built: a failed command whose exit 1 only answers "no". */
   readonly quietExit?: boolean;
+  readonly commandExitCode?: number;
+  readonly toolResultIsError?: boolean;
 }
 
 export type ToolGroupAction =
@@ -445,6 +447,17 @@ function workEntryIndicatesToolFailureFromOutput(
     return true;
   }
   if (!workLogEntryIsToolLike(entry)) return false;
+  if (entry.toolLifecycleStatus === "completed" && entry.commandExitCode !== undefined) {
+    return entry.commandExitCode !== 0;
+  }
+  if (entry.toolResultIsError !== undefined) return entry.toolResultIsError;
+  if (entry.itemType === "mcp_tool_call" && entry.toolLifecycleStatus === "completed") {
+    const item = asRecord(entry.toolData);
+    if (item?.status === "completed") {
+      const result = asRecord(item.result);
+      return item.error != null || result?.isError === true || result?.is_error === true;
+    }
+  }
   const output = includeCommand
     ? [entry.detail, entry.command].filter(Boolean).join("\n")
     : (entry.detail ?? "");

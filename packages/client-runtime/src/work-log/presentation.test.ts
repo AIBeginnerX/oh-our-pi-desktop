@@ -117,6 +117,24 @@ describe("workEntryIndicatesToolFailure", () => {
     expect(workEntryDisplayIndicatesToolFailure({ ...entry, detail: "File not found" })).toBe(true);
   });
 
+  it("uses the structured MCP result when a successful call quotes an error", () => {
+    const entry = {
+      ...base,
+      tone: "tool",
+      itemType: "mcp_tool_call",
+      toolLifecycleStatus: "completed",
+      detail: "File not found",
+      toolData: { status: "completed" },
+    } as const;
+    expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
+    expect(
+      workEntryDisplayIndicatesToolFailure({
+        ...entry,
+        toolData: { status: "completed", result: { isError: true } },
+      }),
+    ).toBe(true);
+  });
+
   it("treats successful tool rows as success candidates", () => {
     expect(
       workEntryIndicatesToolSuccess({

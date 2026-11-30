@@ -13,6 +13,7 @@ import {
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
 } from "../../composerDraftStore";
 import {
   reconcileAttachmentContextReferences,
@@ -26,6 +27,7 @@ import {
   formatInlineContextReference,
 } from "~/lib/composerContextReferences";
 import {
+  pastedTextContextId,
   reviewCommentContextId,
   reviewCommentContextReference,
   terminalContextReference,
@@ -88,6 +90,7 @@ export function useComposerPromptHandlers(args: {
   composerMenuItems: ComposerCommandItem[];
   composerMenuItemsRef: RefObject<ComposerCommandItem[]>;
   composerMenuSearchKey: string | null;
+  composerPastedTexts: ComposerPastedText[];
   composerPreviewAnnotations: PreviewAnnotationPayload[];
   composerReviewComments: ReviewCommentContext[];
   composerSelectLockRef: RefObject<boolean>;
@@ -117,6 +120,7 @@ export function useComposerPromptHandlers(args: {
   removedAttachmentContextPayloadsRef: RefObject<RetainedAttachmentContextPayloads>;
   removedContextPayloadsRef: RefObject<{
     terminals: Map<string, TerminalContextDraft>;
+    pastedTexts: Map<string, ComposerPastedText>;
     reviewComments: Map<string, ReviewCommentContext>;
   }>;
   resolveComposerTrigger: (candidate: ComposerTrigger | null) => ComposerTrigger | null;
@@ -124,6 +128,10 @@ export function useComposerPromptHandlers(args: {
   setComposerDraftTerminalContexts: (
     threadRef: ComposerThreadTarget,
     contexts: TerminalContextDraft[],
+  ) => void;
+  setComposerDraftPastedTexts: (
+    threadRef: ComposerThreadTarget,
+    pastedTexts: ReadonlyArray<ComposerPastedText>,
   ) => void;
   setComposerHighlightedItemId: Dispatch<SetStateAction<string | null>>;
   setComposerHighlightedSearchKey: Dispatch<SetStateAction<string | null>>;
@@ -150,6 +158,7 @@ export function useComposerPromptHandlers(args: {
     composerMenuItems,
     composerMenuItemsRef,
     composerMenuSearchKey,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerSelectLockRef,
@@ -172,6 +181,7 @@ export function useComposerPromptHandlers(args: {
     resolveComposerTrigger,
     setComposerCursor,
     setComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerHighlightedItemId,
     setComposerHighlightedSearchKey,
     setComposerTrigger,
@@ -241,6 +251,27 @@ export function useComposerPromptHandlers(args: {
         setComposerDraftTerminalContexts(composerDraftTarget, nextTerminals);
       }
 
+      // Same for pasted text: a deleted chip keeps its text so an undo brings it back.
+      const livePastedTextIds = new Set<string>(
+        composerPastedTexts.map((entry) => pastedTextContextId(entry.id)),
+      );
+      const restoredPastedTexts = [...referenced].flatMap((contextId) => {
+        if (livePastedTextIds.has(contextId)) return [];
+        const entry = retained.pastedTexts.get(contextId);
+        return entry ? [entry] : [];
+      });
+      const nextPastedTexts = [
+        ...composerPastedTexts.filter((entry) => referenced.has(pastedTextContextId(entry.id))),
+        ...restoredPastedTexts,
+      ];
+      for (const entry of composerPastedTexts) {
+        const contextId = pastedTextContextId(entry.id);
+        if (!referenced.has(contextId)) retained.pastedTexts.set(contextId, entry);
+      }
+      if (nextPastedTexts.length !== composerPastedTexts.length || restoredPastedTexts.length > 0) {
+        setComposerDraftPastedTexts(composerDraftTarget, nextPastedTexts);
+      }
+
       for (const comment of composerReviewComments) {
         const contextId = reviewCommentContextId(comment.id);
         if (!referenced.has(contextId)) {
@@ -301,6 +332,8 @@ export function useComposerPromptHandlers(args: {
       composerDraftTarget,
       composerTerminalContexts,
       setComposerDraftTerminalContexts,
+      composerPastedTexts,
+      setComposerDraftPastedTexts,
       composerReviewComments,
       composerPreviewAnnotations,
       composerImages,

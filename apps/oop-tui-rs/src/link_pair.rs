@@ -368,11 +368,23 @@ pub fn plain_http_warning(origin: &str) -> Option<String> {
 /// What the server says it is, and whether this client can talk to it. A server that speaks
 /// another protocol never gets the token (`orchestrationProtocolCompatibilityError`).
 pub(super) async fn descriptor(origin: &str) -> Result<(String, String), PairError> {
+    descriptor_with_bearer(origin, None).await
+}
+
+async fn descriptor_with_bearer(
+    origin: &str,
+    bearer: Option<&str>,
+) -> Result<(String, String), PairError> {
+    let auth = bearer.map(|token| [("Authorization", format!("Bearer {token}"))]);
+    let headers: &[(&str, String)] = match &auth {
+        Some(pair) => pair,
+        None => &[],
+    };
     let answer = http::request(
         "GET",
         origin,
         "/.well-known/t3/environment",
-        &[],
+        headers,
         None,
         Duration::from_secs(10),
     )
@@ -453,6 +465,20 @@ pub(super) async fn token_exchange(
         .ok_or_else(|| PairError::plain("The server sent no access token."))
 }
 
+async fn pair_with_server(
+    origin: &str,
+    credential: &str,
+    client_name: &str,
+) -> Result<(String, String, String), PairError> {
+    let (environment_id, initial_label) = descriptor(origin).await?;
+    let token = token_exchange(origin, credential, client_name).await?;
+    let label = match descriptor_with_bearer(origin, Some(&token)).await {
+        Ok((authed_id, authed_label)) if authed_id == environment_id => authed_label,
+        _ => initial_label,
+    };
+    Ok((environment_id, label, token))
+}
+
 /// `oop pair <link or token> [--server <address>]` (`runPair`). A link carries its own server; a
 /// bare token (or a link to the app's window) uses `server` or the discovered one, and nothing is
 /// started for it. The credential file is checked before the one-time token is spent. `Ok` is the
@@ -473,19 +499,13 @@ pub async fn pair_command(
         eprintln!("{warning}");
     }
     verify_credentials().map_err(failed)?;
-    let paired = async {
-        let (environment_id, label) = descriptor(&target.http_base_url).await?;
-        let token = token_exchange(
-            &target.http_base_url,
-            &target.credential,
-            &client_label().await,
-        )
-        .await?;
-        Ok::<_, PairError>((environment_id, label, token))
-    }
+    let (environment_id, label, token) = pair_with_server(
+        &target.http_base_url,
+        &target.credential,
+        &client_label().await,
+    )
     .await
     .map_err(|error| pair_failure_message(&error))?;
-    let (environment_id, label, token) = paired;
     save_credential(&Credential {
         environment_id,
         label: label.clone(),
@@ -890,5 +910,143 @@ mod tests {
                 .kind,
             PairKind::Transient
         );
+    }
+
+    /// Reads one HTTP/1.1 request head (and body when Content-Length is present) without timing
+    /// out, returning the full raw request string.
+    async fn serve_raw(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break request.len();
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < head_end + content_length {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (origin, seen)
+    }
+
+    #[tokio::test]
+    async fn link_pair_rereads_the_descriptor_with_the_bearer_for_the_real_label() {
+        english();
+        let (origin, seen) = serve_raw(vec![
+            (
+                200,
+                r#"{"environmentId":"env-1","label":"OOP","orchestrationProtocolVersion":1}"#,
+            ),
+            (200, r#"{"access_token":"bearer-1"}"#),
+            (
+                200,
+                r#"{"environmentId":"env-1","label":"Work Mac","orchestrationProtocolVersion":1}"#,
+            ),
+        ])
+        .await;
+
+        let paired = pair_with_server(&origin, "one-time", "oop terminal (t)")
+            .await
+            .expect("paired");
+        assert_eq!(
+            paired,
+            (
+                "env-1".to_string(),
+                "Work Mac".to_string(),
+                "bearer-1".to_string()
+            )
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /.well-known/t3/environment HTTP/1.1"));
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(requests[1].starts_with("POST /oauth/token HTTP/1.1"));
+        assert!(requests[2].starts_with("GET /.well-known/t3/environment HTTP/1.1"));
+        assert!(requests[2].contains("Authorization: Bearer bearer-1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn link_pair_falls_back_to_the_first_label_when_the_authenticated_reread_fails() {
+        english();
+        let (origin, seen) = serve_raw(vec![
+            (
+                200,
+                r#"{"environmentId":"env-1","label":"OOP","orchestrationProtocolVersion":1}"#,
+            ),
+            (200, r#"{"access_token":"bearer-1"}"#),
+            (503, r#"{"error":"unavailable"}"#),
+        ])
+        .await;
+
+        let paired = pair_with_server(&origin, "one-time", "oop terminal (t)")
+            .await
+            .expect("paired with fallback");
+        assert_eq!(
+            paired,
+            (
+                "env-1".to_string(),
+                "OOP".to_string(),
+                "bearer-1".to_string()
+            )
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn link_pair_stops_before_token_exchange_for_an_incompatible_server() {
+        english();
+        let (origin, seen) = serve_raw(vec![(
+            200,
+            r#"{"environmentId":"env-1","label":"OOP","orchestrationProtocolVersion":2}"#,
+        )])
+        .await;
+
+        let error = pair_with_server(&origin, "one-time", "oop terminal (t)")
+            .await
+            .expect_err("incompatible");
+        assert_eq!(error.kind, PairKind::Unsupported);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /.well-known/t3/environment HTTP/1.1"));
     }
 }

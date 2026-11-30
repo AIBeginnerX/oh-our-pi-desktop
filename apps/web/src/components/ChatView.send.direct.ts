@@ -84,6 +84,7 @@ export async function sendDirectMessage({
   composerImagesSnapshot,
   composerFilesSnapshot,
   composerTerminalContextsSnapshot,
+  composerPastedTextsSnapshot,
   composerPreviewAnnotationsSnapshot,
   composerReviewCommentsSnapshot,
   setOptimisticUserMessages,
@@ -166,6 +167,7 @@ export async function sendDirectMessage({
   composerImagesSnapshot: ComposerImageAttachment[];
   composerFilesSnapshot: import("../composerDraftStore.types").ComposerFileAttachment[];
   composerTerminalContextsSnapshot: import("../lib/terminalContext").TerminalContextDraft[];
+  composerPastedTextsSnapshot: import("../composerDraftStore.types").ComposerPastedText[];
   composerPreviewAnnotationsSnapshot: PreviewAnnotationPayload[];
   composerReviewCommentsSnapshot: ReviewCommentContext[];
   setOptimisticUserMessages: SendSources["threadState"]["setOptimisticUserMessages"];
@@ -293,6 +295,7 @@ export async function sendDirectMessage({
       images: composerImagesSnapshot,
       files: composerFilesSnapshot,
       terminalContexts: composerTerminalContextsSnapshot,
+      pastedTexts: composerPastedTextsSnapshot,
       previewAnnotations: composerPreviewAnnotationsSnapshot,
       reviewComments: composerReviewCommentsSnapshot,
     },

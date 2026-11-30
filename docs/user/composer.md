@@ -6,11 +6,19 @@ include a skill when the task needs more context.
 Messages can contain up to 120,000 characters. Longer drafts stay in the composer
 so you can shorten them or split them into several messages.
 
-Pasting 32 KiB or more of text adds that fragment as a text-file attachment so
-the agent can inspect it without filling the model context. A smaller paste also
-becomes an attachment when inserting it would exceed the message limit. On a
-hardware keyboard, use `Cmd+Shift+V` on Apple devices or `Ctrl+Shift+V` elsewhere
-to keep a large paste editable in the composer instead.
+Pasting text longer than 10 lines or 2,000 characters shows it as a single chip,
+such as "Pasted 143 lines". The chip is only how the composer keeps a long paste
+tidy: open it to read the text, or delete it to remove the text. The message is
+sent with the full text in place, as if you had pasted it inline, and the sent
+message shows that text. `/btw` and `/feedback` carry the full text too, and
+copying from the composer gives the full text. The full text counts toward the
+message limit. Pasting 32 KiB or more adds that fragment as a text-file
+attachment instead, so the agent can inspect it without filling the model
+context. A smaller paste also becomes an attachment when inserting it would
+exceed the message limit. On a hardware keyboard, use `Cmd+Shift+V` on Apple
+devices or `Ctrl+Shift+V` elsewhere to keep a long paste as editable text in the
+composer instead. While the agent is asking you a question, a paste stays as
+plain text.
 
 After Claude finishes a turn, the empty composer may show a suggested next prompt.
 Press Tab or tap the suggestion on your phone to add it to your draft. Suggestions

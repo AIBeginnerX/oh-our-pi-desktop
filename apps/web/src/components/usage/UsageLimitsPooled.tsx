@@ -1,7 +1,9 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import {
   CHATGPT_USAGE_URL,
   collectLimitAccounts,
   collectExternalUsageLinks,
+  collectLimitGuidance,
   collectLimitNotices,
   collectLimitPools,
   cursorUsageWindowDetails,
@@ -13,9 +15,11 @@ import {
   type LimitPoolWindow,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
-import { AlertTriangleIcon, ExternalLinkIcon, TicketIcon } from "lucide-react";
+import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
 import { Fragment, type ReactNode, useState } from "react";
 
+import { useNavigate } from "@tanstack/react-router";
+import { useT } from "~/i18n";
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -25,7 +29,7 @@ import { getDriverOption } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
-import { Alert, AlertTitle } from "../ui/alert";
+import { Alert, AlertAction, AlertTitle } from "../ui/alert";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import {
   PaceIcon,
@@ -570,13 +574,20 @@ export function UsageLimitsPooled({
   presentations,
   now,
   cursorPrompt,
+  cursorPromptEnvironmentIds,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
   readonly now: number;
   readonly cursorPrompt?: ReactNode;
+  /** Environments the Cursor prompt covers; their Cursor guidance would only repeat it. */
+  readonly cursorPromptEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
 }) {
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
   const notices = collectLimitNotices(presentations);
+  // The Cursor prompt already offers the one step Cursor's guidance would name.
+  const guidance = collectLimitGuidance(presentations).filter(
+    (entry) => !(entry.driver === "cursor" && cursorPromptEnvironmentIds?.has(entry.environmentId)),
+  );
   const externalLinks = collectExternalUsageLinks(presentations);
   const cursorPromptAt =
     Math.max(
@@ -585,7 +596,11 @@ export function UsageLimitsPooled({
     ) + 1;
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 && notices.length === 0 && !cursorPrompt && externalLinks.length === 0 ? (
+      {pools.length === 0 &&
+      notices.length === 0 &&
+      guidance.length === 0 &&
+      !cursorPrompt &&
+      externalLinks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           No provider on the selected environments reports subscription limits.
         </p>
@@ -628,6 +643,7 @@ export function UsageLimitsPooled({
         </section>
       ))}
       <LimitNotices notices={notices} />
+      <LimitGuidance guidance={guidance} />
     </div>
   );
 }
@@ -644,5 +660,37 @@ function LimitNotices({ notices }: { readonly notices: readonly string[] }) {
         </AlertTitle>
       ))}
     </Alert>
+  );
+}
+
+/** How to make limits appear for providers that need a setting turned on or a sign-in. */
+function LimitGuidance({
+  guidance,
+}: {
+  readonly guidance: ReturnType<typeof collectLimitGuidance>;
+}) {
+  const navigate = useNavigate();
+  const t = useT();
+  if (guidance.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      {guidance.map(({ environmentId, instanceId, text }) => (
+        <Alert key={`${environmentId}:${instanceId}`} variant="info" controlAlignment="first-line">
+          <InfoIcon />
+          <AlertTitle className="break-words">{text}</AlertTitle>
+          <AlertAction>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() =>
+                void navigate({ to: "/settings/providers", search: { environmentId, instanceId } })
+              }
+            >
+              {t("Open provider settings")}
+            </Button>
+          </AlertAction>
+        </Alert>
+      ))}
+    </div>
   );
 }

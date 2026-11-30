@@ -40,7 +40,7 @@ import {
   type WorkflowNodeInfo,
   type WorkflowNodeState,
 } from "./workflowGraph.ts";
-import { isQuietCommandExit } from "./work-log/quietExit.ts";
+import { isQuietCommandExit } from "@t3tools/shared/quietExit";
 
 const MAX_TURN_STEPS = 60;
 const TEXT_LIMIT = 240;

@@ -6,6 +6,7 @@ import {
   buildFileDiffIdentityKey,
   buildFileDiffRenderKey,
   buildPatchCacheKey,
+  fnv1a32,
   getDiffLineStat,
   getRenderablePatch,
   resolveFileDiffPath,
@@ -13,6 +14,28 @@ import {
 } from "./diffRendering";
 
 describe("buildPatchCacheKey", () => {
+  it.each([
+    "",
+    " \t\r\n\u00a0\ufeff",
+    "diff --git a/a.ts b/a.ts\r\n-before\r\n+after",
+    " \n+한글 café e\u0301\u0000\uffff\n ",
+    "+😀𝄞",
+    "+\ud800x\udfff",
+    "\u00a0\ufeff+content\u2028\u2029",
+    "+long patch 😀\n".repeat(10_000),
+  ])("preserves the two-pass UTF-16 cache key for case %#", (patch) => {
+    const normalized = patch.trim();
+    const primary = fnv1a32(normalized).toString(36);
+    const secondary = fnv1a32(normalized, 0x9e3779b9, 0x85ebca6b).toString(36);
+
+    expect(buildPatchCacheKey(patch)).toBe(
+      `diff-panel:${normalized.length}:${primary}:${secondary}`,
+    );
+    expect(buildPatchCacheKey(patch, "review:dark")).toBe(
+      `review:dark:${normalized.length}:${primary}:${secondary}`,
+    );
+  });
+
   it("normalizes outer whitespace before hashing", () => {
     const patch = "diff --git a/a.ts b/a.ts\n+console.log('hello')";
 
@@ -32,6 +55,27 @@ describe("buildPatchCacheKey", () => {
     expect(buildPatchCacheKey(patch, "diff-panel:light")).not.toBe(
       buildPatchCacheKey(patch, "diff-panel:dark"),
     );
+  });
+});
+
+describe("fnv1a32", () => {
+  it("retains standard FNV-1a vectors and unsigned seeds", () => {
+    expect(fnv1a32("")).toBe(0x811c9dc5);
+    expect(fnv1a32("hello")).toBe(0x4f9f2cab);
+    expect(fnv1a32("", -1)).toBe(0xffffffff);
+  });
+
+  it("supports incremental UTF-16 hashing with custom parameters", () => {
+    const first = "+한글\ud83d";
+    const second = "\ude00\udfff\u0000";
+    for (const [seed, multiplier] of [
+      [0x811c9dc5, 0x01000193],
+      [0x9e3779b9, 0x85ebca6b],
+    ]) {
+      expect(fnv1a32(second, fnv1a32(first, seed, multiplier), multiplier)).toBe(
+        fnv1a32(first + second, seed, multiplier),
+      );
+    }
   });
 });
 

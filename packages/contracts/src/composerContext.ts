@@ -22,6 +22,7 @@ export const COMPOSER_CONTEXT_KINDS = [
   "image",
   "file",
   "terminal",
+  "pasted-text",
   "element",
   "preview-annotation",
   "review-comment",
@@ -37,6 +38,8 @@ const KNOWN_KIND_PATTERN = new RegExp(`^(?!(?:${COMPOSER_CONTEXT_KINDS.join("|")
 
 export const COMPOSER_CONTEXT_LABEL_MAX_CHARS = 200;
 export const COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS = 64_000;
+/** Bound for a pasted-text record in the clipboard fragment and the stash. */
+export const COMPOSER_CONTEXT_PASTED_TEXT_MAX_CHARS = 64_000;
 const COMPOSER_CONTEXT_ELEMENT_HTML_MAX_CHARS = 8_000;
 const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
 /** Exported so producers can clamp to the same boundary the schema enforces, rather than
@@ -125,6 +128,13 @@ export const TerminalContextRecord = Schema.Struct({
   text: BoundedString(COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS),
 }).check(Schema.makeFilter((record) => record.lineEnd >= record.lineStart));
 export type TerminalContextRecord = typeof TerminalContextRecord.Type;
+
+export const PastedTextContextRecord = Schema.Struct({
+  ...recordBase,
+  kind: Schema.Literal("pasted-text"),
+  text: BoundedString(COMPOSER_CONTEXT_PASTED_TEXT_MAX_CHARS),
+});
+export type PastedTextContextRecord = typeof PastedTextContextRecord.Type;
 
 export const ElementContextSource = Schema.Struct({
   functionName: NullableShortString,
@@ -274,6 +284,7 @@ export const KnownComposerContextRecord = Schema.Union([
   ImageContextRecord,
   FileContextRecord,
   TerminalContextRecord,
+  PastedTextContextRecord,
   ElementContextRecord,
   PreviewAnnotationContextRecord,
   ReviewCommentContextRecord,

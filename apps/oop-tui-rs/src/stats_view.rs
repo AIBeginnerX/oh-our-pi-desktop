@@ -206,7 +206,7 @@ fn tally_with(activities: &[Activity], offset_of: impl Fn(i64) -> i64) -> Tally 
                 list.last_mut().expect("just pushed")
             }
         };
-        let fail = tool_failed(activity);
+        let fail = tool_failed(activity) && !crate::flow::is_quiet_command_exit(&activity.payload);
         let when = parse_iso_ms(&activity.created_at);
         stat.calls += 1;
         calls += 1;
@@ -834,6 +834,50 @@ mod tests {
             &ctx(),
         );
         plain_lines(&lines)
+    }
+
+    #[test]
+    fn quiet_exit_searches_count_as_calls_without_masking_errors() {
+        let activities = [
+            ("rg absent src", 1),
+            ("rg --bad-option x", 2),
+            ("false && rg x", 1),
+        ]
+        .map(|(command, code)| Activity {
+            kind: "tool.completed".into(),
+            payload: json!({"itemType":"command_execution","status":"failed",
+                    "data":{"item":{"command":command,"exitCode":code}}}),
+            ..Default::default()
+        });
+        let result = tally_with(&activities, |_| 0);
+        assert_eq!((result.calls, result.failed), (3, 2));
+    }
+
+    #[test]
+    fn quiet_exit_stats_preserve_projected_bracket_search_outcomes() {
+        for (command, output, quiet, failed) in [
+            ("grep -F [ /dev/null", Value::Null, true, 0),
+            ("grep -F [abc /dev/null", Value::Null, false, 1),
+            ("grep -F [ /dev/null", json!(""), false, 0),
+            ("/bin/zsh -lc 'grep a[ /dev/null'", Value::Null, true, 1),
+            ("rg absent src", json!("zsh:1: bad pattern: a["), true, 1),
+            (
+                "/bin/zsh -lc 'grep \"[x]\" /dev/null'",
+                Value::Null,
+                true,
+                0,
+            ),
+        ] {
+            let activity = Activity {
+                kind: "tool.completed".into(),
+                payload: json!({"itemType": "command_execution", "status": "failed",
+                    "data": {"quietExit": quiet,
+                        "item": {"command": command, "exitCode": 1, "aggregatedOutput": output}}}),
+                ..Default::default()
+            };
+            let result = tally_with(&[activity], |_| 0);
+            assert_eq!((result.calls, result.failed), (1, failed), "{command}");
+        }
     }
 
     #[test]

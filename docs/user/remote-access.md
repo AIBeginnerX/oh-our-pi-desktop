@@ -131,15 +131,11 @@ If your proxy rewrites the `Host` header, make it forward the original in
 `X-Forwarded-Host` so browser sessions can open WebSocket connections. Modern
 browsers also work without it when the page and the server share an origin.
 
-### Hosted web app
+### Pairing links
 
-[app.t3.codes](https://app.t3.codes) needs an HTTPS endpoint. It connects directly
-to your server; a hosted pairing link does not make an unreachable backend
-reachable or convert HTTP to HTTPS.
-
-For a plain HTTP LAN endpoint, use the direct pairing URL in a browser that can
-open it, or pair from the desktop app. On mobile, an IP address entered without a
-scheme uses HTTP, so include `https://` when your server uses HTTPS.
+A pairing link opens your own server directly, so the device that opens it must
+be able to reach that address. On mobile, an IP address entered without a scheme
+uses HTTP, so include `https://` when your server uses HTTPS.
 
 ## Desktop-managed SSH
 

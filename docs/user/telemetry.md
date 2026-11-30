@@ -21,19 +21,24 @@ raw provider events, or child-agent output. Child-agent token use is excluded fr
 
 ## Agent CLI telemetry
 
-Agent CLIs can report their own usage to their vendors. Each provider that supports it has a
-telemetry switch in **Settings → Providers**:
+Agent CLIs can report their own usage to their vendors. Each provider that supports it has
+reporting switches in **Settings → Providers**:
 
-| Provider    | Switch                | Default | When the switch is off                                                                 |
-| ----------- | --------------------- | ------- | -------------------------------------------------------------------------------------- |
-| Claude Code | Claude Code telemetry | On      | `DISABLE_TELEMETRY=1` and `DISABLE_ERROR_REPORTING=1`                                  |
-| Codex       | Codex analytics       | Off     | `-c analytics.enabled=false`, unless your `config.toml` or launch arguments set it     |
-| Grok        | Grok telemetry        | Off     | `GROK_TELEMETRY_ENABLED=false`, `DISABLE_TELEMETRY=1`, and `DISABLE_ERROR_REPORTING=1` |
-| ZCode       | ZCode telemetry       | Off     | `ZCODE_MODEL_TELEMETRY_ENABLED=false`                                                  |
+| Provider    | Switch                    | Default | When the switch is off                                                                 |
+| ----------- | ------------------------- | ------- | -------------------------------------------------------------------------------------- |
+| Claude Code | Claude Code telemetry     | On      | `DISABLE_TELEMETRY=1`                                                                  |
+| Claude Code | Claude Code error reports | Off     | `DISABLE_ERROR_REPORTING=1`                                                            |
+| Codex       | Codex analytics           | Off     | `-c analytics.enabled=false`, unless your `config.toml` or launch arguments set it     |
+| Grok        | Grok telemetry            | Off     | `GROK_TELEMETRY_ENABLED=false`, `DISABLE_TELEMETRY=1`, and `DISABLE_ERROR_REPORTING=1` |
+| ZCode       | ZCode telemetry           | Off     | `ZCODE_MODEL_TELEMETRY_ENABLED=false`                                                  |
 
-Claude Code stays on by default because turning its telemetry off also turns off the feature flags
-that features such as Remote Control use. When a switch is on, OOP leaves that CLI's own reporting
-settings alone.
+Claude Code has two switches because usage statistics and error reports are independent. **Claude
+Code telemetry** sends usage statistics to Anthropic and stays on by default, because turning it off
+also turns off the feature flags that features such as Remote Control use. **Claude Code error
+reports** sends error reports to Anthropic and is off by default; no Claude Code feature depends on
+it. OOP also sets `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` by default because OOP never shows Claude
+Code's in-CLI feedback survey. When a switch is on, OOP leaves that CLI's own reporting settings
+alone.
 
 A value you set yourself, in the server's environment or in a provider instance's environment,
 always wins over the switch.

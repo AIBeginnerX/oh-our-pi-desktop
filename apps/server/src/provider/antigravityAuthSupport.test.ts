@@ -31,6 +31,7 @@ import {
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   antigravityAuthConfigIssue,
+  antigravityLoginResponse,
   type AntigravityProfile,
   antigravityProfileSettings,
   buildAntigravityAcpSpawnInput,
@@ -249,6 +250,85 @@ describe("Antigravity process environment", () => {
     }
   });
 
+  it("launches the official CLI as `agy acp` on the same profile, without a harness", () => {
+    const baseEnv = {
+      HOME: "/home/developer",
+      PATH: "/usr/bin",
+      GEMINI_HOME: "/shared-gemini-home",
+      ANTIGRAVITY_HARNESS_PATH: "/wrong-version/harness",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "false",
+      agy_cli_disable_auto_update: "false",
+      DISPLAY: ":0",
+    };
+    const spawn = buildAntigravityAcpSpawnInput({
+      installation: { executablePath: "/usr/local/bin/agy", harnessPath: null },
+      profile,
+      cwd: "/project",
+      baseEnv,
+    });
+
+    expect(spawn).toEqual({
+      command: "/usr/local/bin/agy",
+      // No `--uid=`: that flag belongs to the standalone server.
+      args: ["acp", "--gemini-dir", profile.geminiHome, "--app-data-dir", "antigravity-acp"],
+      cwd: "/project",
+      extendEnv: false,
+      env: {
+        HOME: "/home/developer",
+        PATH: "/usr/bin",
+        DISPLAY: ":0",
+        SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+        GEMINI_HOME: profile.geminiHome,
+        AGY_ACP_FORCE_FILE_STORAGE: "1",
+        BROWSER: profile.browserCommand,
+        PYTHONUNBUFFERED: "1",
+        ELECTRON_RUN_AS_NODE: "1",
+        TMPDIR: profile.tempDirectory,
+      },
+    });
+  });
+
+  it("keeps a real SSH connection and leaves non-personal CLI sign-ins on the OS default", () => {
+    const cli = { executablePath: "/usr/local/bin/agy", harnessPath: null };
+    const overSsh = buildAntigravityAcpSpawnInput({
+      installation: cli,
+      profile,
+      cwd: "/project",
+      baseEnv: { SSH_CONNECTION: "10.0.0.2 50000 10.0.0.1 22" },
+    });
+    expect(overSsh.env?.SSH_CONNECTION).toBe("10.0.0.2 50000 10.0.0.1 22");
+
+    const apiKey = buildAntigravityAcpSpawnInput({
+      installation: cli,
+      profile,
+      cwd: "/project",
+      baseEnv: {},
+      auth: {
+        authMethod: "gemini-api-key",
+        apiKey: "gemini-secret",
+        gcpProject: "",
+        gcpLocation: "",
+      },
+    });
+    expect(apiKey.env?.SSH_CONNECTION).toBeUndefined();
+    expect(apiKey.env?.GEMINI_API_KEY).toBe("gemini-secret");
+    expect(apiKey.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+  });
+
+  it("does not give the standalone server the CLI's settings", () => {
+    const spawn = buildAntigravityAcpSpawnInput({
+      installation: { executablePath: "/release/acp", harnessPath: "/release/harness" },
+      profile,
+      cwd: "/project",
+      baseEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: "false" },
+    });
+    expect(spawn.args).toEqual(["--uid="]);
+    expect(spawn.env?.SSH_CONNECTION).toBeUndefined();
+    // Inherited as before: the server never read it.
+    expect(spawn.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("false");
+  });
+
   it.effect("keeps accounts separate even when instance IDs differ only by case", () =>
     Effect.gen(function* () {
       const first = yield* resolveAntigravityInstanceDirectories(
@@ -334,8 +414,58 @@ describe("Antigravity authorization URL", () => {
   );
 });
 
+describe("Antigravity CLI code sign-in", () => {
+  const codeUrl =
+    "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=test-client" +
+    "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test-opaque-state";
+  const pending = {
+    authorizationUrl: codeUrl,
+    redirectUri: "https://antigravity.google/oauth-callback",
+    state: "test-opaque-state",
+  };
+
+  it.effect("accepts the link `agy acp --login` prints only as a code sign-in", () =>
+    Effect.gen(function* () {
+      expect(yield* parseAntigravityAuthorizationUrl(codeUrl, "code")).toEqual(pending);
+      for (const [url, kind] of [
+        [codeUrl, "loopback"],
+        [authorizationUrl, "code"],
+        [codeUrl.replace("antigravity.google", "antigravity.google.example.invalid"), "code"],
+        [codeUrl.replace("oauth-callback", "oauth-callback%2Fother"), "code"],
+      ] as const) {
+        const result = yield* parseAntigravityAuthorizationUrl(url, kind).pipe(Effect.result);
+        expect(Result.isFailure(result)).toBe(true);
+      }
+    }),
+  );
+
+  it("passes on a pasted code or the page URL of this sign-in, and nothing else", () => {
+    expect(antigravityLoginResponse(pending, "  4/0Ab_c-D.e~f  ")).toBe("4/0Ab_c-D.e~f");
+    const pageUrl = `${pending.redirectUri}?state=test-opaque-state&code=4%2F0Abc`;
+    expect(antigravityLoginResponse(pending, pageUrl)).toBe(pageUrl);
+    for (const response of [
+      "",
+      "two words",
+      "code\nsecond line",
+      `${pending.redirectUri}?state=another-state&code=4%2F0Abc`,
+      `${pending.redirectUri}?state=test-opaque-state`,
+      "https://example.invalid/oauth-callback?state=test-opaque-state&code=4%2F0Abc",
+      "http://127.0.0.1:46353/?state=test-opaque-state&code=4%2F0Abc",
+    ]) {
+      expect(antigravityLoginResponse(pending, response)).toBeUndefined();
+    }
+  });
+});
+
 describe("Antigravity sign-in errors", () => {
   it("recognizes native auth-required errors and the blocked-login transport error", () => {
+    expect(
+      isAntigravitySignInRequiredError(
+        AcpErrors.AcpRequestError.internalError(
+          "No browser is available here. Run `agy acp --login` first.",
+        ),
+      ),
+    ).toBe(true);
     expect(isAntigravitySignInRequiredError(AcpErrors.AcpRequestError.authRequired())).toBe(true);
     expect(
       isAntigravitySignInRequiredError(

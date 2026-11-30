@@ -459,6 +459,10 @@ export const make = Effect.gen(function* () {
   const login = Effect.fn("cloud.cli_token.login")(function* () {
     const metadata = yield* cloudCliOAuthConfig;
     const hostedAppUrl = yield* hostedAppUrlConfig;
+    if (Option.isNone(hostedAppUrl)) {
+      // No hosted /connect page to open: device authorization needs none.
+      return { _tag: "HeadlessRequested" } as const;
+    }
     const { verifier, challenge, state } = yield* makePkceRequest;
     const callback = yield* Deferred.make<string>();
     const callbackRoute = HttpRouter.add(
@@ -495,7 +499,7 @@ export const make = Effect.gen(function* () {
     // a signed-out browser to /oauth/authorize directly loses the authorize
     // parameters across Clerk's sign-in redirect (#5051).
     const authorizationUrl = buildConnectAuthorizeRequestUrl({
-      hostedAppUrl,
+      hostedAppUrl: hostedAppUrl.value,
       state,
       challenge,
       loopbackPort: metadata.loopbackPort,

@@ -155,8 +155,102 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
   };
 });
 
+const v152ModelFamilies = [
+  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+  { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+  { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+  { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+  { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+  { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+  { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+  { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+  { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+];
+
+const v152AvailableModels = [
+  { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+  { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+  { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+  { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+  { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+  { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+  { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+  { modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
+  { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" },
+  { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (Low)" },
+  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+  { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+  { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+  { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+  { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  { modelId: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+  { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+  { modelId: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
+  { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+  { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+  { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+  { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+  { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+  { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+  { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+  { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+];
+
+const v152ConfigOptions = [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-4-neon",
+    options: v152ModelFamilies,
+  },
+  {
+    id: "thinking_level",
+    name: "Thinking Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: "high",
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "XHigh" },
+    ],
+  },
+] satisfies ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+
+const v152SessionSetupResult = {
+  sessionId: "session-152",
+  models: {
+    currentModelId: "gemini-4-neon-high",
+    availableModels: v152AvailableModels,
+  },
+  configOptions: v152ConfigOptions,
+} satisfies EffectAcpSchema.NewSessionResponse;
+
 describe("Antigravity model catalog", () => {
-  it("combines agent 1.4 base models with thinking levels into the IDs the agent accepts", () => {
+  it("uses exact models.availableModels in server order when both configOptions and models are present", () => {
+    const models = buildAntigravityModelsFromSession(v152SessionSetupResult);
+    const slugs = models.map((model) => model.slug);
+    expect(slugs).toEqual(v152AvailableModels.map((model) => model.modelId));
+    expect(slugs).toHaveLength(27);
+    expect(slugs).not.toContain("gemini-4-carbon-xhigh");
+    expect(slugs).not.toContain("gpt-oss-120b-medium-low");
+    expect(models.filter((model) => model.isDefault).map((model) => model.slug)).toEqual([
+      "gemini-4-neon-high",
+    ]);
+    expect(
+      models
+        .filter((model) => model.aliases?.includes(ANTIGRAVITY_DEFAULT_MODEL))
+        .map((model) => model.slug),
+    ).toEqual(["gemini-4-neon-high"]);
+  });
+
+  it("combines base models with thinking levels when models is absent", () => {
     const models = buildAntigravityModelsFromSession({
       configOptions: [
         {
@@ -214,17 +308,18 @@ describe("Antigravity model catalog", () => {
     expect(models.every((model) => !model.isCustom)).toBe(true);
   });
 
-  it("uses legacy session models only when model config is absent", () => {
-    const fromLegacy = buildAntigravityModelsFromSession({
-      models: sessionSetupResult.models,
+  it("prefers exact session models over model config and falls back when models is empty", () => {
+    const fromExact = buildAntigravityModelsFromSession({
+      ...sessionSetupResult,
+      configOptions: [{ ...modelConfig, options: [] }],
     });
-    expect(fromLegacy).toEqual(buildAntigravityModelsFromSession(sessionSetupResult));
+    expect(fromExact).toEqual(buildAntigravityModelsFromSession(sessionSetupResult));
     expect(
       buildAntigravityModelsFromSession({
-        ...sessionSetupResult,
-        configOptions: [{ ...modelConfig, options: [] }],
-      }),
-    ).toEqual([]);
+        models: { currentModelId: "gemini-3.7-flash-high", availableModels: [] },
+        configOptions: [{ ...modelConfig, options: modelOptions.slice(0, 2) }],
+      }).map((model) => model.slug),
+    ).toEqual(["gemini-3.8-flash-high", "gemini-3.8-flash-medium"]);
   });
 
   it("flattens native option groups without combining distinct model IDs", () => {
@@ -423,35 +518,136 @@ it.layer(testLayer)("Antigravity provider snapshots", (it) => {
     ),
   );
 
-  it.effect("replaces live model choices and accepts an empty catalog", () =>
+  it.effect(
+    "rebuilds the catalog from config options when the session has no exact model list",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness();
+          yield* harness.initialize;
+          yield* harness.provider.onSessionStarted(started, "/workspace");
+          yield* harness.provider.onAvailableCommands(commands, "/workspace");
+          const before = yield* harness.provider.snapshot.getSnapshot;
+          const configOptions = [
+            {
+              ...modelConfig,
+              currentValue: "gemini-3.8-flash-high",
+              options: modelOptions.slice(0, 3),
+            },
+          ];
+          const nextSnapshot = yield* Stream.toPull(
+            harness.provider.snapshot.streamChanges.pipe(
+              Stream.filter((snapshot) => snapshot.models.length === 3),
+            ),
+          );
+          yield* harness.provider.onConfigOptionsUpdated(configOptions);
+          expect((yield* nextSnapshot)[0]).toMatchObject({
+            models: buildAntigravityModelsFromSession({ configOptions }),
+            auth: before.auth,
+            workspaceSnapshots: before.workspaceSnapshots,
+            slashCommands: commands,
+          });
+          yield* harness.provider.onConfigOptionsUpdated([]);
+          expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect("keeps exact models on config updates and only moves the default marker", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeHarness();
         yield* harness.initialize;
-        yield* harness.provider.onSessionStarted(started, "/workspace");
+        yield* harness.provider.onSessionStarted(
+          { ...started, sessionSetupResult: v152SessionSetupResult },
+          "/workspace",
+        );
         yield* harness.provider.onAvailableCommands(commands, "/workspace");
         const before = yield* harness.provider.snapshot.getSnapshot;
-        const configOptions = [
-          {
-            ...modelConfig,
-            currentValue: "gemini-3.8-flash-high",
-            options: modelOptions.slice(0, 3),
-          },
-        ];
+        const expectedSlugs = v152AvailableModels.map((model) => model.modelId);
+        expect(before.models.map((model) => model.slug)).toEqual(expectedSlugs);
+
         const nextSnapshot = yield* Stream.toPull(
           harness.provider.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.models.length === 3),
+            Stream.filter((snapshot) =>
+              snapshot.models.some(
+                (model) => model.slug === "claude-opus-5-5-high" && model.isDefault,
+              ),
+            ),
           ),
         );
-        yield* harness.provider.onConfigOptionsUpdated(configOptions);
-        expect((yield* nextSnapshot)[0]).toMatchObject({
-          models: buildAntigravityModelsFromSession({ configOptions }),
+        yield* harness.provider.onConfigOptionsUpdated(
+          [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "claude-opus-5-5",
+              options: v152ModelFamilies,
+            },
+            {
+              id: "thinking_level",
+              name: "Thinking Level",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+          v152SessionSetupResult.models,
+        );
+        const [updated] = yield* nextSnapshot;
+        expect(updated.models.map((model) => model.slug)).toEqual(expectedSlugs);
+        expect(
+          updated.models.filter((model) => model.isDefault).map((model) => model.slug),
+        ).toEqual(["claude-opus-5-5-high"]);
+        expect(
+          updated.models
+            .filter((model) => model.aliases?.includes(ANTIGRAVITY_DEFAULT_MODEL))
+            .map((model) => model.slug),
+        ).toEqual(["claude-opus-5-5-high"]);
+        expect(updated).toMatchObject({
           auth: before.auth,
           workspaceSnapshots: before.workspaceSnapshots,
           slashCommands: commands,
         });
-        yield* harness.provider.onConfigOptionsUpdated([]);
-        expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual([]);
+
+        // A model with no thinking level moves the default marker without dropping models.
+        yield* harness.provider.onConfigOptionsUpdated(
+          [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gpt-oss-120b-medium",
+              options: v152ModelFamilies,
+            },
+          ],
+          v152SessionSetupResult.models,
+        );
+        const afterNoLevel = yield* harness.provider.snapshot.getSnapshot;
+        expect(afterNoLevel.models.map((model) => model.slug)).toEqual(expectedSlugs);
+        expect(
+          afterNoLevel.models.filter((model) => model.isDefault).map((model) => model.slug),
+        ).toEqual(["gpt-oss-120b-medium"]);
+
+        // A current model outside the exact list neither invents nor drops models, and the
+        // default goes back to the one the session started with.
+        yield* harness.provider.onConfigOptionsUpdated(
+          [{ ...modelConfig, currentValue: "gemini-4-carbon-xhigh", options: v152ModelFamilies }],
+          v152SessionSetupResult.models,
+        );
+        const afterUnknown = yield* harness.provider.snapshot.getSnapshot;
+        expect(afterUnknown.models.map((model) => model.slug)).toEqual(expectedSlugs);
+        expect(
+          afterUnknown.models.filter((model) => model.isDefault).map((model) => model.slug),
+        ).toEqual([v152SessionSetupResult.models.currentModelId]);
       }),
     ),
   );

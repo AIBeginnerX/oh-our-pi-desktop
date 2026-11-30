@@ -123,6 +123,7 @@ export function useChatViewShortcutsAndRevert({
     addComposerDraftFiles,
     composerTerminalContextsRef,
     setComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerDraftPreviewAnnotations,
     setComposerDraftReviewComments,
     setComposerDraftProjectMemoryReferences,
@@ -846,6 +847,10 @@ export function useChatViewShortcutsAndRevert({
     composerTerminalContextsRef.current = restoredTerminalContexts;
     setComposerDraftTerminalContexts(composerDraftTarget, restoredTerminalContexts);
     const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+    setComposerDraftPastedTexts(composerDraftTarget, [
+      ...(draft?.pastedTexts ?? []),
+      ...compatibleMessages.flatMap((message) => message.pastedTexts ?? []),
+    ]);
     setComposerDraftPreviewAnnotations(composerDraftTarget, [
       ...(draft?.previewAnnotations ?? []),
       ...compatibleMessages.flatMap((message) => message.previewAnnotations),

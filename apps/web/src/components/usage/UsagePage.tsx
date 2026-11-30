@@ -514,6 +514,9 @@ export function UsagePage() {
               <UsageLimitsSection
                 selectedEnvironmentIds={selectedEnvironmentIds}
                 now={limitsNow}
+                cursorPromptEnvironmentIds={
+                  new Set(cursorAccessEnvironments.map((environment) => environment.environmentId))
+                }
                 cursorPrompt={
                   cursorAccessEnvironments.length > 0 ? (
                     <CursorEnableLimits

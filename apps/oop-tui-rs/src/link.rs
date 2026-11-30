@@ -220,6 +220,13 @@ pub async fn connect_once_expecting(
             return Err(failed(reason));
         }
     };
+    let mut found = found;
+    // A gateway session's config is the other computer's, not this server's.
+    if plan.remote.is_none()
+        && let Some(label) = signed_in_label(&config)
+    {
+        found.label = label;
+    }
     Ok(Session {
         rpc,
         config,
@@ -228,6 +235,13 @@ pub async fn connect_once_expecting(
         remote: plan.remote,
         fallback: plan.fallback,
     })
+}
+
+/// The server's name as it tells a signed-in client. A server hides its name from a request that
+/// has not signed in, so the one read while finding it may be the placeholder.
+fn signed_in_label(config: &Value) -> Option<String> {
+    let label = config["environment"]["label"].as_str()?.trim();
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 fn jitter() -> f64 {
@@ -375,6 +389,17 @@ pub async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signed_in_name_is_the_one_the_config_carries() {
+        let config = json!({ "environment": { "label": " Studio " } });
+        assert_eq!(signed_in_label(&config).as_deref(), Some("Studio"));
+        assert_eq!(
+            signed_in_label(&json!({ "environment": { "label": "" } })),
+            None
+        );
+        assert_eq!(signed_in_label(&json!({})), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn switching_computers_closes_the_previous_socket_even_with_an_outstanding_request() {

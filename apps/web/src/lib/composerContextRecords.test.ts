@@ -21,7 +21,9 @@ import {
   attachmentContextRecord,
   buildMessageContext,
   composerContextImportLookupIds,
+  expandPastedTextReferences,
   hasProjectMemoryRecords,
+  pastedTextContextReference,
   isPullRequestSummaryContext,
   isSameComposerContextPayload,
   projectMemoryContextId,
@@ -841,5 +843,51 @@ describe("project memory context records", () => {
     expect(hasProjectMemoryRecords(withMemory)).toBe(true);
     expect(hasProjectMemoryRecords(withoutMemory)).toBe(false);
     expect(hasProjectMemoryRecords(undefined)).toBe(false);
+  });
+});
+
+describe("expandPastedTextReferences", () => {
+  const entry = (id: string, text: string) => ({ id, text });
+  const link = (pasted: { id: string; text: string }) =>
+    formatInlineContextReference(pastedTextContextReference(pasted));
+
+  it("puts each chip's text in place and keeps everything around it byte for byte", () => {
+    const a = entry("a", "one\ntwo\n".repeat(8));
+    const b = entry("b", "  indented\r\nkept  ");
+    const prompt = `  lead\n\n${link(a)} middle\t${link(b)}\ntail \n`;
+    expect(expandPastedTextReferences(prompt, [a, b])).toBe(
+      `  lead\n\n${a.text} middle\t${b.text}\ntail \n`,
+    );
+  });
+
+  it("expands a chip that appears twice and leaves a prompt without chips untouched", () => {
+    const a = entry("a", "x".repeat(2_500));
+    expect(expandPastedTextReferences(`${link(a)} and ${link(a)}`, [a])).toBe(
+      `${a.text} and ${a.text}`,
+    );
+    expect(expandPastedTextReferences("plain [text](https://example.com)", [a])).toBe(
+      "plain [text](https://example.com)",
+    );
+  });
+
+  it("falls back to the label for a chip with no entry, never leaving a context link", () => {
+    const missing = entry("gone", "x\n".repeat(20));
+    const out = expandPastedTextReferences(`see ${link(missing)}`, []);
+    expect(out).toBe("see Pasted 20 lines");
+    expect(out).not.toContain("t3-context");
+  });
+
+  it("does not rescan pasted text, so link-like content stays verbatim", () => {
+    const tricky = entry(
+      "t",
+      "[a](t3-context://v1/pasted-text/pasted-text_t) [b](t3-context://v1/file/file_f)\n[c](http://x)",
+    );
+    expect(expandPastedTextReferences(link(tricky), [tricky])).toBe(tricky.text);
+  });
+
+  it("leaves other context references alone", () => {
+    const a = entry("a", "pasted\n".repeat(12));
+    const terminal = "[@terminal-1](t3-context://v1/terminal/terminal_t1)";
+    expect(expandPastedTextReferences(`${terminal} ${link(a)}`, [a])).toBe(`${terminal} ${a.text}`);
   });
 });

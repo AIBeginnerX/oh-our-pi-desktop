@@ -66,8 +66,8 @@ import type * as AcpSessionRuntime from "../acp/AcpSessionRuntime.ts";
 import { acpTurnTokenUsageFromPromptResponses } from "../acp/AcpTurnTokenUsage.ts";
 import {
   antigravityPermissionMode,
-  antigravityModelOptions,
   applyAntigravityAcpModelSelection,
+  isAntigravityModelAvailable,
   buildAntigravityPrompt,
   type AntigravityAcpRuntimeInput,
   resolveAntigravityModel,
@@ -142,6 +142,7 @@ export interface AntigravityAdapterOptions {
   ) => Effect.Effect<void>;
   readonly onConfigOptionsUpdated?: (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    sessionModels?: EffectAcpSchema.SessionModelState | null,
   ) => Effect.Effect<void>;
   readonly onAuthRequired?: Effect.Effect<void>;
   /** Model the provider default alias selects, when the account offers it. */
@@ -205,6 +206,7 @@ interface SessionContext {
   readonly nativeSessionId: string;
   readonly scope: Scope.Closeable;
   readonly runtime: Runtime;
+  readonly sessionModels: EffectAcpSchema.SessionModelState | null | undefined;
   readonly promptLock: Semaphore.Semaphore;
   readonly stopLock: Semaphore.Semaphore;
   readonly commandLock: Semaphore.Semaphore;
@@ -592,7 +594,10 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
         yield* options.onAvailableCommands?.(event.availableCommands, context.cwd) ?? Effect.void;
         return;
       case "ConfigOptionsUpdated":
-        yield* options.onConfigOptionsUpdated?.(event.configOptions) ?? Effect.void;
+        yield* (
+          options.onConfigOptionsUpdated?.(event.configOptions, context.sessionModels) ??
+            Effect.void
+        );
         return;
       case "ConnectionTerminated":
         // The shutdown signal kills the agent with the server, which is not an
@@ -873,6 +878,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               const started = yield* runtime.start();
               const model = yield* applyAntigravityAcpModelSelection({
                 runtime,
+                models: started.sessionSetupResult.models,
                 model: input.modelSelection?.model,
                 defaultModel: yield* options.defaultModel ?? Effect.undefined,
                 mapError: (cause) => cause,
@@ -898,6 +904,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 nativeSessionId: started.sessionId,
                 scope: sessionScope,
                 runtime,
+                sessionModels: started.sessionSetupResult.models,
                 promptLock: yield* Semaphore.make(1),
                 stopLock: yield* Semaphore.make(1),
                 commandLock: yield* Semaphore.make(1),
@@ -1082,11 +1089,14 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             const configOptions = yield* context.runtime.getConfigOptions;
             const model = resolveAntigravityModel({
               configOptions,
+              models: context.sessionModels,
               model: requestedModel,
               defaultModel: yield* options.defaultModel ?? Effect.undefined,
             });
-            const availableModels = antigravityModelOptions(configOptions);
-            if (model && !availableModels.some((option) => option.value === model)) {
+            if (
+              model &&
+              !isAntigravityModelAvailable(configOptions, model, context.sessionModels)
+            ) {
               return yield* EffectAcpErrors.AcpRequestError.invalidParams(
                 `Antigravity model '${model}' is unavailable for this Google account. Select an available model.`,
               );
@@ -1133,6 +1143,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             }
             yield* applyAntigravityAcpModelSelection({
               runtime: context.runtime,
+              models: context.sessionModels,
               model,
               mapError: (cause) => cause,
             });

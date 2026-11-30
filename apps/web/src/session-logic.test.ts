@@ -9,7 +9,10 @@ import {
   type OrchestrationThreadActivity,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { resolveWorkEntryToolPresentation } from "@t3tools/client-runtime/work-log/presentation";
+import {
+  workEntryDisplayIndicatesToolFailure,
+  resolveWorkEntryToolPresentation,
+} from "@t3tools/client-runtime/work-log/presentation";
 
 import {
   createMessageAttachmentPreviewProjector,
@@ -892,6 +895,88 @@ describe("deriveWorkLogEntries", () => {
 
     const [entry] = deriveWorkLogEntries(activities);
     expect(entry?.command).toBe("bun run lint");
+  });
+
+  it.each([
+    [0, false],
+    [2, true],
+  ] as const)("uses command exit %s when output quotes an error", (exitCode, failed) => {
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        kind: "tool.completed",
+        tone: "tool",
+        summary: "Ran command",
+        payload: {
+          itemType: "command_execution",
+          status: "completed",
+          data: {
+            item: { command: "cat diagnostics.txt", aggregatedOutput: "File not found", exitCode },
+          },
+        },
+      }),
+    ]);
+    expect(workEntryDisplayIndicatesToolFailure(entry!)).toBe(failed);
+  });
+
+  it.each([
+    ["completed", false],
+    ["failed", true],
+    [undefined, true],
+  ] as const)("reads a pre-upgrade Bash row with stored status %s", (status, expectedFailure) => {
+    // Frozen output from the old server. There is no result block or toolResultIsError field.
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        kind: "tool.completed",
+        tone: "tool",
+        summary: "Bash",
+        payload: {
+          itemType: "command_execution",
+          status,
+          data: {
+            command: "cat diagnostics",
+            toolName: "Bash",
+            rawOutput: { content: "File not found" },
+          },
+        },
+      }),
+    ]);
+    expect(entry?.detail).toBe("File not found");
+    expect(workEntryDisplayIndicatesToolFailure(entry!)).toBe(expectedFailure);
+  });
+
+  it("excludes a successful Claude Bash result containing an error message from failures", () => {
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        kind: "tool.completed",
+        tone: "tool",
+        summary: "Bash",
+        payload: {
+          itemType: "command_execution",
+          status: "completed",
+          toolResultIsError: false,
+          data: { command: "cat diagnostics", rawOutput: { content: "File not found" } },
+        },
+      }),
+    ]);
+    expect(entry?.detail).toBe("File not found");
+    expect(workEntryDisplayIndicatesToolFailure(entry!)).toBe(false);
+  });
+
+  it.each([true, false])("uses the stored query verdict in a work row (%s)", (quietExit) => {
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        kind: "tool.completed",
+        summary: "Ran command",
+        tone: "tool",
+        payload: {
+          itemType: "command_execution",
+          status: "failed",
+          data: { quietExit, item: { command: "rg missing src" } },
+        },
+      }),
+    ]);
+    expect(entry?.toolLifecycleStatus).toBe("failed");
+    expect(entry?.quietExit === true).toBe(quietExit);
   });
 
   it("extracts failed tool lifecycle status from item payloads", () => {

@@ -1448,6 +1448,7 @@ function QueuedMessageTimelineRow({
   const attachmentCount = queuedMessage.images.length + queuedMessage.files.length;
   const contextCount =
     queuedMessage.terminalContexts.length +
+    (queuedMessage.pastedTexts?.length ?? 0) +
     queuedMessage.previewAnnotations.length +
     queuedMessage.reviewComments.length;
   const text = queuedMessage.prompt.trim();

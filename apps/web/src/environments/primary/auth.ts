@@ -143,6 +143,11 @@ let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
 
+/** Whether this page has signed in to the server that serves it. */
+export function isPrimaryServerAuthenticated(): boolean {
+  return resolvedAuthenticatedGateState !== null;
+}
+
 export function peekPairingTokenFromUrl(): string | null {
   return getPairingTokenFromUrl(new URL(window.location.href));
 }

@@ -766,7 +766,16 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Claude Code telemetry",
         description:
-          "Let Claude Code send usage and error reports to Anthropic. Turning this off also turns off Claude Code feature flags, which features such as Remote Control use.",
+          "Let Claude Code send usage statistics to Anthropic. Turning this off also turns off Claude Code feature flags, which features such as Remote Control use.",
+        providerSettingsForm: { control: "switch" },
+      }),
+    ),
+    errorReporting: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Claude Code error reports",
+        description:
+          "Let Claude Code send error reports to Anthropic. No Claude Code feature depends on it.",
         providerSettingsForm: { control: "switch" },
       }),
     ),
@@ -778,6 +787,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       "autoCompactWindow",
       "claudeAiConnectors",
       "telemetry",
+      "errorReporting",
       "launchArgs",
     ],
   },
@@ -998,12 +1008,25 @@ export const AntigravitySettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "Automatic", clearWhenEmpty: "persist" },
       }),
     ),
+    // Off by default: Google offers outside apps no way to read limits, so this reads the
+    // profile's sign-in and calls Google's servers itself.
+    usageLimitsLookup: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Show usage limits",
+        description:
+          "OOP reads this profile's Google sign-in and asks Google's servers directly. Google does not offer this to outside apps and may restrict accounts that do it.",
+        providerSettingsForm: { control: "switch" },
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  {
+    order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath", "usageLimitsLookup"],
+  },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
@@ -1667,6 +1690,7 @@ const ClaudeSettingsPatch = Schema.Struct({
   ),
   claudeAiConnectors: Schema.optionalKey(Schema.Boolean),
   telemetry: Schema.optionalKey(Schema.Boolean),
+  errorReporting: Schema.optionalKey(Schema.Boolean),
 });
 
 const CursorSettingsPatch = Schema.Struct({
@@ -1703,6 +1727,7 @@ const AntigravitySettingsPatch = Schema.Struct({
   gcpProject: Schema.optionalKey(TrimmedString),
   gcpLocation: Schema.optionalKey(TrimmedString),
   binaryPath: Schema.optionalKey(TrimmedString),
+  usageLimitsLookup: Schema.optionalKey(Schema.Boolean),
   customModels: Schema.optionalKey(Schema.Array(CustomModelSetting)),
 });
 

@@ -40,6 +40,7 @@ import {
   ComposerImageAttachment,
   ComposerFileAttachment,
   PersistedTerminalContextDraft,
+  ComposerPastedText,
   ComposerProjectMemoryReference,
   ProviderOptionSelectionsByProvider,
   LegacyCodexFields,
@@ -112,6 +113,7 @@ export const EMPTY_FILES: ComposerFileAttachment[] = [];
 export const EMPTY_IDS: string[] = [];
 export const EMPTY_PERSISTED_ATTACHMENTS: PersistedComposerImageAttachment[] = [];
 export const EMPTY_TERMINAL_CONTEXTS: TerminalContextDraft[] = [];
+export const EMPTY_PASTED_TEXTS: ComposerPastedText[] = [];
 export const EMPTY_PREVIEW_ANNOTATIONS: PreviewAnnotationPayload[] = [];
 export const EMPTY_REVIEW_COMMENTS: ReviewCommentContext[] = [];
 export const EMPTY_PROJECT_MEMORY_REFERENCES: ComposerProjectMemoryReference[] = [];
@@ -119,6 +121,7 @@ Object.freeze(EMPTY_IMAGES);
 Object.freeze(EMPTY_FILES);
 Object.freeze(EMPTY_IDS);
 Object.freeze(EMPTY_PERSISTED_ATTACHMENTS);
+Object.freeze(EMPTY_PASTED_TEXTS);
 Object.freeze(EMPTY_PREVIEW_ANNOTATIONS);
 Object.freeze(EMPTY_REVIEW_COMMENTS);
 Object.freeze(EMPTY_PROJECT_MEMORY_REFERENCES);
@@ -137,6 +140,7 @@ export const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   nonPersistedImageIds: EMPTY_IDS,
   persistedAttachments: EMPTY_PERSISTED_ATTACHMENTS,
   terminalContexts: EMPTY_TERMINAL_CONTEXTS,
+  pastedTexts: EMPTY_PASTED_TEXTS,
   previewAnnotations: EMPTY_PREVIEW_ANNOTATIONS,
   reviewComments: EMPTY_REVIEW_COMMENTS,
   projectMemoryReferences: EMPTY_PROJECT_MEMORY_REFERENCES,
@@ -160,6 +164,7 @@ export function createEmptyThreadDraft(): ComposerThreadDraftState {
     nonPersistedImageIds: [],
     persistedAttachments: [],
     terminalContexts: [],
+    pastedTexts: [],
     previewAnnotations: [],
     reviewComments: [],
     projectMemoryReferences: [],
@@ -255,6 +260,7 @@ export function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     draft.files.length === 0 &&
     draft.persistedAttachments.length === 0 &&
     draft.terminalContexts.length === 0 &&
+    draft.pastedTexts.length === 0 &&
     draft.previewAnnotations.length === 0 &&
     draft.reviewComments.length === 0 &&
     draft.projectMemoryReferences.length === 0 &&

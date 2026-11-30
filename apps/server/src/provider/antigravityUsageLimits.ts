@@ -15,7 +15,12 @@ import {
   HttpClientResponse,
 } from "effect/unstable/http";
 
-import { makeUnavailableUsageLimits, makeUsageLimits } from "./providerUsageLimits.ts";
+import {
+  hasUsageData,
+  makeUnavailableUsageLimits,
+  makeUsageLimits,
+  makeUsageLookupCache,
+} from "./providerUsageLimits.ts";
 
 const ENDPOINTS = [
   "https://daily-cloudcode-pa.googleapis.com",
@@ -172,6 +177,8 @@ function modelWindows(models: typeof Models.Type) {
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
+  /** The user's "Show usage limits" switch. Off means the sign-in is never read. */
+  readonly enabled: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -204,6 +211,13 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
       return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
+    }
+    if (!input.enabled) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Turn on Show usage limits in Antigravity's provider settings to see limits.",
+      });
     }
     if (!(yield* fs.exists(tokenPath))) {
       cached = undefined;
@@ -288,11 +302,15 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       }),
     ),
   );
+  const answers = makeUsageLookupCache(hasUsageData);
   return {
-    probe,
-    clear: Effect.sync(() => {
-      cached = undefined;
-      generation++;
-    }),
+    probe: answers.get("", probe),
+    clear: Effect.andThen(
+      answers.clear,
+      Effect.sync(() => {
+        cached = undefined;
+        generation++;
+      }),
+    ),
   };
 });

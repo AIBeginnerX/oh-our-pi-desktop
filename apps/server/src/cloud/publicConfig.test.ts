@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 
 import {
@@ -50,18 +51,24 @@ it.effect("rejects an injected relay URL with a non-origin path", () =>
 
 it.effect("normalizes the hosted app URL to an absolute origin", () =>
   Effect.gen(function* () {
-    assert.equal(
+    assert.deepEqual(
       yield* hostedAppUrlConfig.pipe(
         provideEnv({ T3CODE_HOSTED_APP_URL: "https://nightly.app.t3.codes" }),
       ),
-      "https://nightly.app.t3.codes",
+      Option.some("https://nightly.app.t3.codes"),
     );
-    assert.equal(
+    assert.deepEqual(
       yield* hostedAppUrlConfig.pipe(
         provideEnv({ T3CODE_HOSTED_APP_URL: "http://localhost:5733" }),
       ),
-      "http://localhost:5733",
+      Option.some("http://localhost:5733"),
     );
+  }),
+);
+
+it.effect("has no hosted app URL unless one is configured", () =>
+  Effect.gen(function* () {
+    assert.deepEqual(yield* hostedAppUrlConfig.pipe(provideEnv({})), Option.none());
   }),
 );
 

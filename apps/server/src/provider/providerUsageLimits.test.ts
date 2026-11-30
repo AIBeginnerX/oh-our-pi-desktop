@@ -1,6 +1,17 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "vite-plus/test";
 
-import { applyUsageLimitsUpdate, resolveUsageLimitsAfterProbe } from "./providerUsageLimits.ts";
+import {
+  applyUsageLimitsUpdate,
+  hasUsageData,
+  makeUnavailableUsageLimits,
+  makeUsageLimits,
+  makeUsageLookupCache,
+  resolveUsageLimitsAfterProbe,
+} from "./providerUsageLimits.ts";
 
 const checkedAt = "2026-09-03T12:00:00.000Z";
 const session = {
@@ -86,4 +97,58 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
   });
+});
+
+describe("makeUsageLookupCache", () => {
+  const counted = (answers: ReadonlyArray<ReturnType<typeof makeUsageLimits>>) => {
+    let calls = 0;
+    return {
+      calls: () => calls,
+      lookup: Effect.sync(() => answers[Math.min(calls++, answers.length - 1)]!),
+    };
+  };
+  const limits = makeUsageLimits({ checkedAt, windows: [session] });
+  const unavailable = makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+
+  effectIt.effect("asks the vendor once in five minutes, then again", () =>
+    Effect.gen(function* () {
+      const cache = makeUsageLookupCache(hasUsageData);
+      const vendor = counted([limits]);
+
+      expect(yield* cache.get("", vendor.lookup)).toBe(limits);
+      yield* TestClock.adjust(Duration.minutes(4));
+      expect(yield* cache.get("", vendor.lookup)).toBe(limits);
+      expect(vendor.calls()).toBe(1);
+
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* cache.get("", vendor.lookup);
+      expect(vendor.calls()).toBe(2);
+    }),
+  );
+
+  effectIt.effect("tries again at once after an answer without data", () =>
+    Effect.gen(function* () {
+      const cache = makeUsageLookupCache(hasUsageData);
+      const vendor = counted([unavailable, limits]);
+
+      expect(yield* cache.get("", vendor.lookup)).toBe(unavailable);
+      expect(yield* cache.get("", vendor.lookup)).toBe(limits);
+      expect(vendor.calls()).toBe(2);
+    }),
+  );
+
+  effectIt.effect("asks again when what the answer depends on changed, or it was cleared", () =>
+    Effect.gen(function* () {
+      const cache = makeUsageLookupCache(hasUsageData);
+      const vendor = counted([limits]);
+
+      yield* cache.get("keychain-off", vendor.lookup);
+      yield* cache.get("keychain-on", vendor.lookup);
+      expect(vendor.calls()).toBe(2);
+
+      yield* cache.clear;
+      yield* cache.get("keychain-on", vendor.lookup);
+      expect(vendor.calls()).toBe(3);
+    }),
+  );
 });

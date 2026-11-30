@@ -107,6 +107,10 @@
       "types": "./src/schemaYaml.ts",
       "import": "./src/schemaYaml.ts"
     },
+    "./quietExit": {
+      "types": "./src/quietExit.ts",
+      "import": "./src/quietExit.ts"
+    },
     "./toolActivity": {
       "types": "./src/toolActivity.ts",
       "import": "./src/toolActivity.ts"

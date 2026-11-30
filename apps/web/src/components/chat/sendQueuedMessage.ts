@@ -22,6 +22,7 @@ import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 
 import {
   buildMessageContext,
+  expandPastedTextReferences,
   hasProjectMemoryRecords,
   promptWithoutProjectMemoryReferences,
   terminalContextReference,
@@ -29,6 +30,7 @@ import {
 import type {
   ComposerFileAttachment,
   ComposerImageAttachment,
+  ComposerPastedText,
   ComposerProjectMemoryReference,
   ComposerThreadTarget,
 } from "../../composerDraftStore";
@@ -236,6 +238,7 @@ export function restoreComposerDraftAfterDirectSendFailure(input: {
   images: ReadonlyArray<ComposerImageAttachment>;
   files: ReadonlyArray<ComposerFileAttachment>;
   terminalContexts: ReadonlyArray<import("../../lib/terminalContext").TerminalContextDraft>;
+  pastedTexts: ReadonlyArray<ComposerPastedText>;
   previewAnnotations: ReadonlyArray<import("@t3tools/contracts").PreviewAnnotationPayload>;
   reviewComments: ReadonlyArray<import("../../reviewCommentContext").ReviewCommentContext>;
   memoryRestoreMatchesProject: boolean;
@@ -252,6 +255,7 @@ export function restoreComposerDraftAfterDirectSendFailure(input: {
     store.addFiles(input.composerDraftTarget, [...input.files]);
   }
   store.setTerminalContexts(input.composerDraftTarget, [...input.terminalContexts]);
+  store.setPastedTexts(input.composerDraftTarget, [...input.pastedTexts]);
   store.setPreviewAnnotations(input.composerDraftTarget, [...input.previewAnnotations]);
   store.setReviewComments(input.composerDraftTarget, [...input.reviewComments]);
   if (input.memoryRestoreMatchesProject) {
@@ -302,7 +306,8 @@ export async function sendQueuedMessage(
       elementContextCount:
         message.previewAnnotations.length +
         message.reviewComments.length +
-        (message.projectMemoryReferences?.length ?? 0),
+        (message.projectMemoryReferences?.length ?? 0) +
+        (message.pastedTexts?.length ?? 0),
     });
     // Only expired terminal context was left. Retrying would block the queue
     // on every boundary, so drop it and let the queue move on.
@@ -311,14 +316,17 @@ export async function sendQueuedMessage(
       return;
     }
     // Expired terminal excerpts are not sent; their chips leave the text with them.
-    const prompt = message.terminalContexts
-      .filter((context) => !sendableTerminalContexts.includes(context))
-      .reduce(
-        (text, context) =>
-          removeInlineContextReference(text, terminalContextReference(context).contextId).prompt,
-        message.prompt,
-      )
-      .trim();
+    // Pasted-text chips are a composer view: the turn carries their text in place.
+    const prompt = expandPastedTextReferences(
+      message.terminalContexts
+        .filter((context) => !sendableTerminalContexts.includes(context))
+        .reduce(
+          (text, context) =>
+            removeInlineContextReference(text, terminalContextReference(context).contextId).prompt,
+          message.prompt,
+        ),
+      message.pastedTexts ?? [],
+    ).trim();
     const text = applyClaudePromptEffortPrefix(
       prompt || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
       sendSettings.promptEffort,

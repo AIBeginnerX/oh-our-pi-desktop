@@ -32,14 +32,27 @@ const CLIENT_PRESENTATION_LAYER = Layer.succeed(
 
 function pairingHttpLayer(
   calls: Array<{ readonly url: string; readonly init: RequestInit }>,
-  options?: { readonly failDescriptor?: boolean; readonly protocolVersion?: number },
+  options?: {
+    readonly failDescriptor?: boolean;
+    readonly failAuthenticatedDescriptor?: boolean;
+    readonly unauthenticatedLabel?: string;
+    readonly authenticatedLabel?: string;
+    readonly protocolVersion?: number;
+  },
 ) {
   const fetchFn = ((input, init = {}) => {
     const url = String(input);
     calls.push({ url, init });
 
     if (url.endsWith("/.well-known/t3/environment")) {
-      if (options?.failDescriptor === true) {
+      const headers = new Headers(init.headers);
+      const isAuthenticated = headers.get("authorization") === "Bearer bearer-token";
+      if (!isAuthenticated && options?.failDescriptor === true) {
+        return Promise.resolve(
+          Response.json({ message: "descriptor unavailable" }, { status: 503 }),
+        );
+      }
+      if (isAuthenticated && options?.failAuthenticatedDescriptor === true) {
         return Promise.resolve(
           Response.json({ message: "descriptor unavailable" }, { status: 503 }),
         );
@@ -47,11 +60,18 @@ function pairingHttpLayer(
       return Promise.resolve(
         Response.json({
           environmentId: "environment-paired",
-          label: "Paired environment",
-          platform: {
-            os: "linux",
-            arch: "x64",
-          },
+          label: isAuthenticated
+            ? (options?.authenticatedLabel ?? "Paired environment")
+            : (options?.unauthenticatedLabel ?? "OOP"),
+          platform: isAuthenticated
+            ? {
+                os: "linux",
+                arch: "x64",
+              }
+            : {
+                os: "unknown",
+                arch: "other",
+              },
           serverVersion: "0.0.0-test",
           orchestrationProtocolVersion: options?.protocolVersion ?? ORCHESTRATION_PROTOCOL_VERSION,
           capabilities: {
@@ -80,47 +100,105 @@ function pairingHttpLayer(
 }
 
 describe("connection onboarding", () => {
-  it.effect("prepares a persisted bearer registration from pairing details", () =>
-    Effect.gen(function* () {
-      const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
-      const registration = yield* preparePairingRegistration({
-        host: "remote.example.test",
-        pairingCode: "pairing-token",
-      }).pipe(Effect.provide(Layer.mergeAll(CLIENT_PRESENTATION_LAYER, pairingHttpLayer(calls))));
+  it.effect(
+    "prepares a persisted bearer registration using the label from the authenticated descriptor read",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const registration = yield* preparePairingRegistration({
+          host: "remote.example.test",
+          pairingCode: "pairing-token",
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              CLIENT_PRESENTATION_LAYER,
+              pairingHttpLayer(calls, {
+                unauthenticatedLabel: "OOP",
+                authenticatedLabel: "Paired environment",
+              }),
+            ),
+          ),
+        );
 
-      expect(registration).toMatchObject({
-        _tag: "BearerConnectionRegistration",
-        target: {
-          environmentId: "environment-paired",
-          label: "Paired environment",
-          connectionId: "bearer:environment-paired",
-        },
-        profile: {
-          environmentId: "environment-paired",
-          label: "Paired environment",
-          connectionId: "bearer:environment-paired",
-          httpBaseUrl: "https://remote.example.test/",
-          wsBaseUrl: "wss://remote.example.test/",
-        },
-        credential: {
-          token: "bearer-token",
-        },
-      });
-      expect(calls.map((call) => call.url)).toEqual([
-        "https://remote.example.test/.well-known/t3/environment",
-        "https://remote.example.test/oauth/token",
-      ]);
+        expect(registration).toMatchObject({
+          _tag: "BearerConnectionRegistration",
+          target: {
+            environmentId: "environment-paired",
+            label: "Paired environment",
+            connectionId: "bearer:environment-paired",
+          },
+          profile: {
+            environmentId: "environment-paired",
+            label: "Paired environment",
+            connectionId: "bearer:environment-paired",
+            httpBaseUrl: "https://remote.example.test/",
+            wsBaseUrl: "wss://remote.example.test/",
+          },
+          credential: {
+            token: "bearer-token",
+          },
+        });
+        expect(calls.map((call) => call.url)).toEqual([
+          "https://remote.example.test/.well-known/t3/environment",
+          "https://remote.example.test/oauth/token",
+          "https://remote.example.test/.well-known/t3/environment",
+        ]);
+        expect(new Headers(calls[0]?.init.headers).get("authorization")).toBeNull();
+        expect(new Headers(calls[2]?.init.headers).get("authorization")).toBe(
+          "Bearer bearer-token",
+        );
 
-      const tokenRequest = calls.find((call) => call.url.endsWith("/oauth/token"));
-      const tokenBody =
-        tokenRequest?.init.body instanceof Uint8Array
-          ? new TextDecoder().decode(tokenRequest.init.body)
-          : String(tokenRequest?.init.body);
-      const tokenParams = new URLSearchParams(tokenBody);
-      expect(tokenParams.get("subject_token")).toBe("pairing-token");
-      expect(tokenParams.get("scope")).toBe(AuthStandardClientScopes.join(" "));
-      expect(tokenParams.get("client_label")).toBe("T3 Code Test");
-    }),
+        const tokenRequest = calls.find((call) => call.url.endsWith("/oauth/token"));
+        const tokenBody =
+          tokenRequest?.init.body instanceof Uint8Array
+            ? new TextDecoder().decode(tokenRequest.init.body)
+            : String(tokenRequest?.init.body);
+        const tokenParams = new URLSearchParams(tokenBody);
+        expect(tokenParams.get("subject_token")).toBe("pairing-token");
+        expect(tokenParams.get("scope")).toBe(AuthStandardClientScopes.join(" "));
+        expect(tokenParams.get("client_label")).toBe("T3 Code Test");
+      }),
+  );
+
+  it.effect(
+    "falls back to the first descriptor label when the authenticated second read fails",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const registration = yield* preparePairingRegistration({
+          host: "remote.example.test",
+          pairingCode: "pairing-token",
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              CLIENT_PRESENTATION_LAYER,
+              pairingHttpLayer(calls, {
+                unauthenticatedLabel: "OOP",
+                failAuthenticatedDescriptor: true,
+              }),
+            ),
+          ),
+        );
+
+        expect(registration).toMatchObject({
+          target: {
+            environmentId: "environment-paired",
+            label: "OOP",
+          },
+          profile: {
+            environmentId: "environment-paired",
+            label: "OOP",
+          },
+          credential: {
+            token: "bearer-token",
+          },
+        });
+        expect(calls.map((call) => call.url)).toEqual([
+          "https://remote.example.test/.well-known/t3/environment",
+          "https://remote.example.test/oauth/token",
+          "https://remote.example.test/.well-known/t3/environment",
+        ]);
+      }),
   );
 
   it.effect("rejects an incompatible server without consuming the pairing credential", () =>

@@ -101,6 +101,7 @@ import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { getTerminalFocusOwner } from "../../lib/terminalFocus";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { useT } from "../../i18n";
+import { expandPastedTextReferences } from "~/lib/composerContextRecords";
 import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../ComposerPromptEditor";
 import {
   ComposerContextActionsContext,
@@ -345,6 +346,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     inlineFileIdSet,
   );
   const composerTerminalContexts = composerDraft.terminalContexts;
+  const composerPastedTexts = composerDraft.pastedTexts;
   const composerPreviewAnnotations = composerDraft.previewAnnotations;
   const composerReviewComments = composerDraft.reviewComments;
   const composerProjectMemoryReferences = composerDraft.projectMemoryReferences;
@@ -411,6 +413,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () =>
       composerContextRecordsFromDraft({
         terminalContexts: composerTerminalContexts,
+        pastedTexts: composerPastedTexts,
         reviewComments: composerReviewComments,
         previewAnnotations: composerPreviewAnnotations,
         images: composerImages,
@@ -421,6 +424,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [
       composerFiles,
       composerImages,
+      composerPastedTexts,
       composerPreviewAnnotations,
       composerProjectMemoryReferences,
       composerReviewComments,
@@ -470,6 +474,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const setComposerDraftTerminalContexts = useComposerDraftStore(
     (store) => store.setTerminalContexts,
   );
+  const addComposerDraftPastedText = useComposerDraftStore((store) => store.addPastedText);
+  const setComposerDraftPastedTexts = useComposerDraftStore((store) => store.setPastedTexts);
   const removeComposerDraftPreviewAnnotation = useComposerDraftStore(
     (store) => store.removePreviewAnnotation,
   );
@@ -944,6 +950,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerFiles,
     composerFilesRef,
     composerImages,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerTerminalContexts,
@@ -979,6 +986,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerMenuItems,
     composerMenuOpen,
     composerMenuSearchKey,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerScrollGestureRef,
@@ -1034,6 +1042,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerMenuItems,
     composerMenuItemsRef,
     composerMenuSearchKey,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerSelectLockRef,
@@ -1056,6 +1065,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     resolveComposerTrigger,
     setComposerCursor,
     setComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerHighlightedItemId,
     setComposerHighlightedSearchKey,
     setComposerTrigger,
@@ -1108,7 +1118,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           return;
         }
         const currentPrompt = promptRef.current;
-        applyPromptReplacement(0, currentPrompt.length, "", { expectedText: currentPrompt });
+        const cleared = applyPromptReplacement(0, currentPrompt.length, "", {
+          expectedText: currentPrompt,
+        });
+        // The chips went with the prompt; drop their draft entries too. While a question
+        // waits, the prompt is its answer and the draft still holds its own chips.
+        if (cleared && pendingUserInputs.length === 0) {
+          setComposerDraftPastedTexts(composerDraftTarget, []);
+        }
         setSideQuestion({ request, result: null });
         const finish = (result: SideQuestionResult) =>
           setSideQuestion((current) =>
@@ -1124,7 +1141,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           () => finish({ status: "unavailable" }),
         );
       }),
-    [applyPromptReplacement, askSideQuestion, promptRef, routeKind, routeThreadRef],
+    [
+      applyPromptReplacement,
+      askSideQuestion,
+      composerDraftTarget,
+      pendingUserInputs.length,
+      promptRef,
+      routeKind,
+      routeThreadRef,
+      setComposerDraftPastedTexts,
+    ],
   );
 
   const closeSideQuestion = useCallback(() => setSideQuestion(null), []);
@@ -1163,6 +1189,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     composerMenuItemsRef,
     composerMenuOpenRef,
     composerPreviewAnnotations,
@@ -1217,6 +1244,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerTerminalContextsRef,
@@ -1228,6 +1256,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     removeComposerDraftPreviewAnnotation,
     removeComposerDraftReviewComment,
     setComposerCursor,
+    setComposerDraftPastedTexts,
     setComposerDraftPrompt,
     setComposerTrigger,
     setIsStashMenuOpen,
@@ -1471,11 +1500,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     addComposerFilesToDraft,
     addComposerImage,
     addComposerImagesToDraft,
+    addComposerPastedText: (pastedText) =>
+      addComposerDraftPastedText(composerDraftTarget, pastedText),
     applyPromptReplacement,
     attachmentTargetKey,
     composerEditorRef,
     composerFilesRef,
     composerImagesRef,
+    composerPastedTexts,
     environmentId,
     expandMobileComposer,
     fileStagingLimit,
@@ -1631,6 +1663,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerFilesRef,
     composerFormRef,
     composerImagesRef,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerProjectMemoryReferences,
     composerRef,
@@ -1689,7 +1722,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     <form
       ref={composerFormRef}
       onSubmit={(event) => {
-        if (handleComposerSideQuestion(promptRef)) {
+        if (
+          handleComposerSideQuestion(promptRef, (question) =>
+            expandPastedTextReferences(question, composerPastedTexts),
+          )
+        ) {
           event.preventDefault();
           return;
         }
@@ -2013,7 +2050,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    if (!handleComposerSideQuestion(promptRef)) submitComposer();
+                    if (
+                      !handleComposerSideQuestion(promptRef, (question) =>
+                        expandPastedTextReferences(question, composerPastedTexts),
+                      )
+                    )
+                      submitComposer();
                   }}
                 >
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">

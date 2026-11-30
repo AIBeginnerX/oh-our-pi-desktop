@@ -12,6 +12,7 @@ import { PullRequestDetailPanel } from "./pullRequest/PullRequestDetailPanel";
 import { PullRequestDetailGhost } from "./pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "./pullRequest/PullRequestsUnavailableState";
 import { RightPanelTabs } from "./RightPanelTabs";
+import { DiffPanelLoadingState } from "./DiffPanelShell";
 import { AgentsPanel } from "./AgentsPanel";
 import { WorkflowsPanel } from "./workflows/WorkflowsPanel";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
@@ -555,7 +556,7 @@ export default function ChatView(props: ChatViewProps) {
         closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
       />
     ) : renderedRightPanelSurface?.kind === "diff" ? (
-      <Suspense fallback={null}>
+      <Suspense fallback={<DiffPanelLoadingState label="Loading diff..." />}>
         <DiffPanel
           key={activeThreadKey}
           mode="embedded"

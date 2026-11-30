@@ -8,7 +8,7 @@
 
 use crate::app::App;
 use crate::i18n::{Lang, lang, tr};
-use crate::text::{parse_iso_ms, sanitize, truncate, width};
+use crate::text::{Join, parse_iso_ms, sanitize, truncate, width, wrap_flow};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -24,6 +24,8 @@ const USED_ERROR: f64 = 90.0;
 /// than `MAX_BAR`, and the reset time is added only when the bar still keeps `MIN_BAR_WITH_RESET`.
 const MIN_BAR: usize = 6;
 const MAX_BAR: usize = 20;
+/// Rows one guidance note may take; the last is cut with an ellipsis rather than dropped.
+const GUIDANCE_ROWS: usize = 3;
 const MIN_BAR_WITH_RESET: usize = 10;
 
 /// How a row is painted.
@@ -207,16 +209,64 @@ fn gauge(
     }
 }
 
-/// Every usable provider with at least one window, as gauge rows no wider than `w`; one dim line
-/// when there is nothing to show.
+/// A guidance note wrapped to `w` cells in at most `GUIDANCE_ROWS` dim rows, bulleted like a
+/// gauge row with the later rows hanging under the text.
+fn guidance_rows(text: &str, w: usize) -> Vec<Row> {
+    let inner = w.saturating_sub(3);
+    let mut flow = wrap_flow(text, inner);
+    let mut lines: Vec<String> = Vec::new();
+    if flow.len() > GUIDANCE_ROWS {
+        // The cut rows run together as the text did: a space only where the wrap dropped one.
+        let mut rest = String::new();
+        for (row, join) in flow.split_off(GUIDANCE_ROWS - 1) {
+            if join != Join::Cont && !rest.is_empty() {
+                rest.push(' ');
+            }
+            rest.push_str(&row);
+        }
+        lines.extend(flow.into_iter().map(|(row, _)| row));
+        lines.push(truncate(&rest, inner));
+    } else {
+        lines.extend(flow.into_iter().map(|(row, _)| row));
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = if i == 0 { " ● " } else { "   " };
+            Row::plain(format!("{lead}{line}"), Kind::Dim)
+        })
+        .collect()
+}
+
+/// Every usable provider with at least one window, as gauge rows no wider than `w`, then a short
+/// dim note (at most `GUIDANCE_ROWS` rows) per provider that says how to make its limits appear;
+/// one dim line when there is nothing to show.
 pub fn rows(providers: &Value, now: i64, w: usize, ko: bool) -> Vec<Row> {
     let mut out = Vec::new();
+    let mut guidance = Vec::new();
     for provider in providers.as_array().into_iter().flatten() {
         let usable = provider["enabled"].as_bool() == Some(true)
             && provider["installed"].as_bool() == Some(true)
             && provider["availability"].as_str() != Some("unavailable");
         let limits = &provider["usageLimits"];
-        if !usable || !limits["unavailable"].is_null() {
+        if !usable {
+            continue;
+        }
+        if !limits["unavailable"].is_null() {
+            // How to make limits appear (a setting, a sign-in); other answers stay hidden.
+            let message = limits["unavailable"]["message"].as_str().map(str::trim);
+            if limits["unavailable"]["reason"].as_str() == Some("unsupported")
+                && limits["externalUsage"].is_null()
+                && let Some(message) = message.filter(|m| !m.is_empty())
+            {
+                let name = provider["displayName"]
+                    .as_str()
+                    .or_else(|| provider["instanceId"].as_str())
+                    .unwrap_or("?");
+                let text = format!("{}: {}", sanitize(name), sanitize(message)).replace('\n', " ");
+                guidance.extend(guidance_rows(&text, w));
+            }
             continue;
         }
         let wins: Vec<Win> = limits["windows"]
@@ -268,6 +318,7 @@ pub fn rows(providers: &Value, now: i64, w: usize, ko: bool) -> Vec<Row> {
             ));
         }
     }
+    out.extend(guidance);
     if out.is_empty() {
         out.push(Row::plain(
             truncate(
@@ -598,6 +649,48 @@ mod tests {
         let r = rows(&p, NOW, 40, false);
         assert!(texts(&r)[0].starts_with(" ● Ok "), "{r:?}");
         assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn shows_guidance_for_unsupported_providers_with_a_message() {
+        let mut off = provider("Antigravity", json!([]));
+        off["usageLimits"]["unavailable"] =
+            json!({"reason": "unsupported", "message": "Turn on Show usage limits."});
+        let mut linked = provider("Linked", json!([]));
+        linked["usageLimits"]["unavailable"] = json!({"reason": "unsupported", "message": "Hi"});
+        linked["usageLimits"]["externalUsage"] = json!({"label": "x", "url": "https://x"});
+        let mut failed = provider("Failed", json!([]));
+        failed["usageLimits"]["unavailable"] = json!({"reason": "probeFailed", "message": "No"});
+        let r = rows(&json!([off, linked, failed]), NOW, 60, false);
+        assert_eq!(texts(&r), [" ● Antigravity: Turn on Show usage limits."]);
+        assert_eq!(r[0].kind, Kind::Dim);
+    }
+
+    #[test]
+    fn a_cut_guidance_token_is_not_split_by_a_space() {
+        let mut guided = provider("A", json!([]));
+        let token = "x".repeat(60);
+        guided["usageLimits"]["unavailable"] = json!({"reason": "unsupported", "message": token});
+        let r = rows(&json!([guided]), NOW, 16, false);
+        let t = texts(&r);
+        assert_eq!(t.len(), GUIDANCE_ROWS, "{t:?}");
+        assert!(t.iter().all(|line| width(line) <= 16), "{t:?}");
+        assert!(!t[GUIDANCE_ROWS - 1].trim().contains(' '), "{t:?}");
+    }
+
+    #[test]
+    fn guidance_follows_the_gauges_and_wraps_instead_of_losing_its_end() {
+        let mut guided = provider("Antigravity", json!([]));
+        guided["usageLimits"]["unavailable"] =
+            json!({"reason": "unsupported", "message": "Turn on Show usage limits in settings."});
+        let ok = provider("Ok", json!([window("S", 1.0, 5)]));
+        let r = rows(&json!([guided, ok]), NOW, 24, false);
+        let t = texts(&r);
+        assert!(t[0].starts_with(" ● Ok "), "{t:?}");
+        assert!(r[1..].iter().all(|row| row.kind == Kind::Dim), "{t:?}");
+        assert!(r.len() <= 1 + GUIDANCE_ROWS, "{t:?}");
+        assert!(t.iter().all(|line| width(line) <= 24), "{t:?}");
+        assert!(t.join(" ").contains("settings."), "{t:?}");
     }
 
     #[test]

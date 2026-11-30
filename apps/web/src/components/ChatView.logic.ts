@@ -40,7 +40,11 @@ import {
   type ThreadShell,
   type TurnDiffSummary,
 } from "../types";
-import { type ComposerImageAttachment, type DraftThreadState } from "../composerDraftStore";
+import {
+  type ComposerImageAttachment,
+  type ComposerPastedText,
+  type DraftThreadState,
+} from "../composerDraftStore";
 import * as Schema from "effect/Schema";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
@@ -52,7 +56,7 @@ import type { ReviewCommentContext } from "../reviewCommentContext";
 import type { TimelineEntry } from "../session-logic";
 import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
 import type { DesktopPreviewOverlay } from "../previewStateStore";
-import type { RightPanelSurface } from "../rightPanelStore";
+import { deviceSurfaceId, type RightPanelSurface } from "../rightPanelStore";
 import {
   NO_PROVIDER_MODEL_SELECTION,
   resolveSelectableProviderInstanceEntry,
@@ -100,10 +104,35 @@ export function agentControlledBrowserCloseConfirmation(
   ].join("\n");
 }
 
-/** The floating player hides only while the same source is rendered in the panel. */
+// Existing sessions are a baseline, even if device discovery is still loading.
+// Only a newly opened session waits for a device that can be shown.
+export function observeDeviceSessions(
+  previous: ReadonlySet<string> | undefined,
+  sessions: ReadonlyArray<{
+    hostId: string;
+    deviceId: string;
+    openedAt: string;
+    discovered: boolean;
+  }>,
+) {
+  const seen = new Set<string>();
+  const opened = new Set<string>();
+  for (const session of sessions) {
+    const surface = deviceSurfaceId(session);
+    const key = JSON.stringify([surface, session.openedAt]);
+    if (!previous || previous.has(key)) seen.add(key);
+    else if (session.discovered) {
+      seen.add(key);
+      opened.add(surface);
+    }
+  }
+  return { seen, opened };
+}
+
 export function shouldRenderPreviewMiniPlayer(
   source: PreviewMiniPlayerSource | null,
   renderedRightPanelSurface: RightPanelSurface | null,
+  dismissedDeviceSurfaceIds?: readonly string[],
 ): boolean {
   if (source === null) return false;
   if (source.kind === "browser") {
@@ -112,6 +141,7 @@ export function shouldRenderPreviewMiniPlayer(
       renderedRightPanelSurface.resourceId === source.tabId
     );
   }
+  if (dismissedDeviceSurfaceIds?.includes(deviceSurfaceId(source))) return false;
   return !(
     renderedRightPanelSurface?.kind === "device" &&
     renderedRightPanelSurface.target?.hostId === source.hostId &&
@@ -1375,6 +1405,7 @@ interface PreparingComposerDraft {
   readonly images: readonly { id: string }[];
   readonly files: readonly { id: string }[];
   readonly terminalContexts: readonly unknown[];
+  readonly pastedTexts?: readonly unknown[];
   readonly previewAnnotations: readonly unknown[];
   readonly reviewComments: readonly unknown[];
   readonly projectMemoryReferences: readonly unknown[];
@@ -1407,6 +1438,7 @@ export function hasComposerDraftChangedWhilePreparing(
     !sameAttachmentIds(submitted?.images, current?.images) ||
     !sameAttachmentIds(submitted?.files, current?.files) ||
     !sameContextChips(submitted?.terminalContexts, current?.terminalContexts) ||
+    !sameContextChips(submitted?.pastedTexts, current?.pastedTexts) ||
     !sameContextChips(submitted?.previewAnnotations, current?.previewAnnotations) ||
     !sameContextChips(submitted?.reviewComments, current?.reviewComments) ||
     !sameContextChips(submitted?.projectMemoryReferences, current?.projectMemoryReferences)
@@ -1440,6 +1472,7 @@ export function recoverFailedComposerSend<Draft>(input: {
 export interface PlanFollowUpComposerSnapshot {
   readonly prompt: string;
   readonly terminalContexts: ReadonlyArray<TerminalContextDraft>;
+  readonly pastedTexts: ReadonlyArray<ComposerPastedText>;
   readonly reviewComments: ReadonlyArray<ReviewCommentContext>;
   readonly previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
 }
@@ -1453,6 +1486,7 @@ export function restorePlanFollowUpComposer(input: {
   readonly snapshot: PlanFollowUpComposerSnapshot;
   readonly writePrompt: (prompt: string) => void;
   readonly writeTerminalContexts: (contexts: ReadonlyArray<TerminalContextDraft>) => void;
+  readonly writePastedTexts: (pastedTexts: ReadonlyArray<ComposerPastedText>) => void;
   readonly writeReviewComments: (comments: ReadonlyArray<ReviewCommentContext>) => void;
   readonly writePreviewAnnotations: (annotations: ReadonlyArray<PreviewAnnotationPayload>) => void;
   readonly resetCursor: (options: {
@@ -1463,6 +1497,7 @@ export function restorePlanFollowUpComposer(input: {
 }): void {
   input.writePrompt(input.snapshot.prompt);
   input.writeTerminalContexts(input.snapshot.terminalContexts);
+  input.writePastedTexts(input.snapshot.pastedTexts);
   input.writeReviewComments(input.snapshot.reviewComments);
   input.writePreviewAnnotations(input.snapshot.previewAnnotations);
   input.resetCursor({

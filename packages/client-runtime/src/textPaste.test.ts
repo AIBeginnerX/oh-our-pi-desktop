@@ -4,7 +4,10 @@ import {
   nextPastedTextFileName,
   PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES,
   isPasteAsTextShortcut,
+  normalizePastedLineEnds,
+  pastedTextChipLabel,
   pastedTextDisposition,
+  pastedTextLineCount,
   replaceTextSelection,
   wouldTextPasteExceedLimit,
 } from "./textPaste.ts";
@@ -47,6 +50,76 @@ describe("pasted text disposition", () => {
         wouldExceedInputLimit: true,
       }),
     ).toBe("attachment");
+  });
+});
+
+describe("pasted text chip", () => {
+  const lines = (count: number) => Array.from({ length: count }, () => "x").join("\n");
+  const chip = (text: string, extra?: { bypassAutoAttachment?: boolean }) =>
+    pastedTextDisposition({ text, canAttach: true, canFoldIntoChip: true, ...extra });
+
+  it("folds past ten lines or 2,000 characters and not at the limits", () => {
+    expect(chip(lines(10))).toBe("inline");
+    expect(chip(lines(11))).toBe("chip");
+    expect(chip("a".repeat(2_000))).toBe("inline");
+    expect(chip("a".repeat(2_001))).toBe("chip");
+  });
+
+  it("does not count a final line end as a line", () => {
+    expect(pastedTextLineCount(`${lines(10)}\n`)).toBe(10);
+    expect(chip(`${lines(10)}\n`)).toBe("inline");
+    expect(chip(`${lines(11)}\n`)).toBe("chip");
+  });
+
+  it("normalizes line ends before counting, so CRLF and lone CR count like LF", () => {
+    expect(normalizePastedLineEnds("a\r\nb\rc\nd")).toBe("a\nb\nc\nd");
+    expect(pastedTextLineCount(lines(11).replaceAll("\n", "\r\n"))).toBe(11);
+    expect(pastedTextLineCount(lines(11).replaceAll("\n", "\r"))).toBe(11);
+    expect(chip(lines(11).replaceAll("\n", "\r"))).toBe("chip");
+    expect(chip(`${lines(10).replaceAll("\n", "\r\n")}\r\n`)).toBe("inline");
+    expect(pastedTextChipLabel("a".repeat(1_000) + "\r\n" + "b".repeat(1_000))).toBe(
+      "Pasted 2 lines",
+    );
+  });
+
+  it("counts characters, not bytes", () => {
+    expect(chip("가".repeat(2_000))).toBe("inline");
+    expect(chip("가".repeat(2_001))).toBe("chip");
+    expect(chip("🙂".repeat(2_000))).toBe("inline");
+  });
+
+  it("keeps the user's way out and the cases that cannot hold a chip", () => {
+    const long = lines(50);
+    expect(chip(long, { bypassAutoAttachment: true })).toBe("inline");
+    expect(pastedTextDisposition({ text: long, canAttach: true })).toBe("inline");
+    expect(pastedTextDisposition({ text: long, canAttach: true, canFoldIntoChip: false })).toBe(
+      "inline",
+    );
+  });
+
+  it("keeps whitespace-only text inline unless it is attachment-sized", () => {
+    expect(chip("\n".repeat(30))).toBe("inline");
+    expect(chip(" ".repeat(2_500))).toBe("inline");
+    expect(chip(" ".repeat(PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES))).toBe("attachment");
+  });
+
+  it("leaves a very large paste to the file path", () => {
+    expect(chip("x".repeat(PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES))).toBe("attachment");
+    expect(
+      pastedTextDisposition({
+        text: lines(50),
+        canAttach: true,
+        canFoldIntoChip: true,
+        wouldExceedInputLimit: true,
+      }),
+    ).toBe("attachment");
+  });
+
+  it("names lines for several lines and characters for one long line, with grouping", () => {
+    expect(pastedTextChipLabel(lines(143))).toBe("Pasted 143 lines");
+    expect(pastedTextChipLabel("a".repeat(2_345))).toBe("Pasted 2,345 chars");
+    expect(pastedTextChipLabel(lines(1_234))).toBe("Pasted 1,234 lines");
+    expect(pastedTextChipLabel(`${"a".repeat(3_000)}\n`)).toBe("Pasted 3,001 chars");
   });
 });
 

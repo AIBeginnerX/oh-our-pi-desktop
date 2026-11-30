@@ -72,6 +72,8 @@ async function startBackend() {
           url: request.url,
           host: request.headers.host,
           cookie: request.headers.cookie,
+          forwardedHost: request.headers["x-forwarded-host"],
+          forwarded: request.headers.forwarded,
           body: Buffer.concat(chunks).toString(),
         }),
       );
@@ -152,8 +154,40 @@ describe("startRemoteRelayTunnel", () => {
       url: "/api/auth/session?x=1",
       host: "oop-relay.example.workers.dev",
       cookie: "session=abc",
+      forwardedHost: "oop-relay.example.workers.dev",
       body: "hello",
     });
+  });
+
+  it("stamps the relay host on tunnelled HTTP requests and drops spoofed forwarding headers", async () => {
+    const { relay } = startTunnel(await startBackend());
+    const id = 43;
+    const end = relay.nextFrame(OopRelayFrameKind.responseEnd, id);
+
+    relay.deliver(
+      encodeOopRelayJsonFrame(OopRelayFrameKind.requestHead, id, {
+        method: "GET",
+        path: "/.well-known/t3/environment",
+        headers: [
+          ["X-Forwarded-Host", "evil.example"],
+          ["Forwarded", "host=evil.example"],
+        ],
+      }),
+    );
+    relay.deliver(encodeOopRelayFrame(OopRelayFrameKind.requestEnd, id));
+
+    await end;
+    const body = relay.frames
+      .filter((frame) => frame.kind === OopRelayFrameKind.responseBody && frame.id === id)
+      .map((frame) => decodeOopRelayText(frame.payload))
+      .join("");
+
+    expect(JSON.parse(body)).toMatchObject({
+      method: "GET",
+      url: "/.well-known/t3/environment",
+      forwardedHost: "oop-relay.example.workers.dev",
+    });
+    expect(JSON.parse(body).forwarded).toBeUndefined();
   });
 
   it("replays the phone's cookie on the backend WebSocket handshake", async () => {

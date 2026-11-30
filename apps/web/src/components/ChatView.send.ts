@@ -24,6 +24,7 @@ import {
 } from "../lib/attachmentUploadQueue";
 import {
   buildMessageContext,
+  expandPastedTextReferences,
   previewAnnotationContextReference,
   terminalContextReference,
 } from "../lib/composerContextRecords";
@@ -117,6 +118,7 @@ export function useChatViewSend({
     environmentId,
     composerTerminalContextsRef,
     setComposerDraftTerminalContexts,
+    setComposerDraftPastedTexts,
     setComposerDraftReviewComments,
     setComposerDraftPreviewAnnotations,
     setComposerDraftProjectMemoryReferences,
@@ -223,7 +225,16 @@ export function useChatViewSend({
     },
   ) => {
     e?.preventDefault();
-    if (handleComposerSideQuestion(promptRef)) return;
+    if (
+      handleComposerSideQuestion(promptRef, (question) =>
+        expandPastedTextReferences(
+          question,
+          composerRef.current?.getSendContext().pastedTexts ?? [],
+        ),
+      )
+    ) {
+      return;
+    }
     // Typed out in full rather than picked from the menu. Attachments or contexts
     // mean the user is sending a prompt, so those go through as usual.
     if (
@@ -332,6 +343,7 @@ export function useChatViewSend({
       images: sendContextImages,
       files: composerFiles,
       terminalContexts: composerTerminalContexts,
+      pastedTexts: composerPastedTexts,
       previewAnnotations: sendContextPreviewAnnotations,
       reviewComments: composerReviewComments,
       projectMemoryReferences: composerProjectMemoryReferences,
@@ -391,13 +403,16 @@ export function useChatViewSend({
       prompt: promptForSend,
       imageCount: composerImages.length + composerFiles.length,
       terminalContexts: composerTerminalContexts,
-      // Memory selections count like element contexts: a memory-only draft is
-      // a valid send; the server re-resolves the content.
+      // Memory selections and pasted text count like element contexts: a draft of
+      // only either is a valid send.
       elementContextCount:
         composerPreviewAnnotations.length +
         composerReviewComments.length +
-        composerProjectMemoryReferences.length,
+        composerProjectMemoryReferences.length +
+        composerPastedTexts.length,
     });
+    // Commands read the text a chip stands for, as if it had been pasted inline.
+    const trimmedWithPastes = expandPastedTextReferences(trimmed, composerPastedTexts).trim();
     const feedbackCommand =
       ctxSelectedProvider === "codex" &&
       composerImages.length === 0 &&
@@ -406,7 +421,7 @@ export function useChatViewSend({
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
       composerProjectMemoryReferences.length === 0
-        ? parseCodexFeedbackCommand(trimmed)
+        ? parseCodexFeedbackCommand(trimmedWithPastes)
         : null;
     if (feedbackCommand && multipleModelSelections === null) {
       if (!isServerThread || activeThread.session === null) {
@@ -423,7 +438,7 @@ export function useChatViewSend({
       await submitCodexFeedback({
         submission: {
           id: newMessageId(),
-          command: trimmed,
+          command: trimmedWithPastes,
           createdAt: new Date().toISOString(),
         },
         clearDraft: () => {
@@ -474,8 +489,9 @@ export function useChatViewSend({
       composerFiles.length === 0 &&
       composerProjectMemoryReferences.length === 0
     ) {
+      // Pasted-text chips are a composer view: the follow-up carries their text in place.
       const followUp = resolvePlanFollowUpSubmission({
-        draftText: promptForSend,
+        draftText: expandPastedTextReferences(promptForSend, composerPastedTexts),
         planMarkdown: activeProposedPlan.planMarkdown,
       });
       const outgoingFollowUpText = formatOutgoingPrompt({
@@ -493,6 +509,7 @@ export function useChatViewSend({
         draft: {
           prompt: promptWithoutExpiredTerminalContexts,
           terminalContexts: [...sendableComposerTerminalContexts],
+          pastedTexts: [...composerPastedTexts],
           reviewComments: [...composerReviewComments],
           previewAnnotations: [...composerPreviewAnnotations],
         },
@@ -509,6 +526,8 @@ export function useChatViewSend({
               writePrompt: (prompt) => setComposerDraftPrompt(composerDraftTarget, prompt),
               writeTerminalContexts: (contexts) =>
                 setComposerDraftTerminalContexts(composerDraftTarget, [...contexts]),
+              writePastedTexts: (pastedTexts) =>
+                setComposerDraftPastedTexts(composerDraftTarget, [...pastedTexts]),
               writeReviewComments: (comments) =>
                 setComposerDraftReviewComments(composerDraftTarget, [...comments]),
               writePreviewAnnotations: (annotations) =>
@@ -559,7 +578,7 @@ export function useChatViewSend({
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
       composerProjectMemoryReferences.length === 0
-        ? parseStandaloneComposerSlashCommand(trimmed)
+        ? parseStandaloneComposerSlashCommand(trimmedWithPastes)
         : null;
     if (standaloneSlashCommand && multipleModelSelections === null) {
       handleInteractionModeChange(standaloneSlashCommand);
@@ -611,7 +630,10 @@ export function useChatViewSend({
       const sendSettings = readComposerSendSettings(sendCtx);
       if (
         composerRef.current?.validateProviderInput(
-          applyClaudePromptEffortPrefix(promptForSend, sendSettings.promptEffort),
+          applyClaudePromptEffortPrefix(
+            expandPastedTextReferences(promptForSend, composerPastedTexts),
+            sendSettings.promptEffort,
+          ),
         ) === false
       ) {
         return;
@@ -621,6 +643,7 @@ export function useChatViewSend({
         images: [...composerImages],
         files: [...composerFiles],
         terminalContexts: [...composerTerminalContexts],
+        pastedTexts: [...composerPastedTexts],
         previewAnnotations: [...composerPreviewAnnotations],
         reviewComments: [...composerReviewComments],
         projectMemoryReferences: [...composerProjectMemoryReferences],
@@ -662,6 +685,7 @@ export function useChatViewSend({
     const composerFilesSnapshot = [...composerFiles];
     const composerAttachmentsSnapshot = [...composerImagesSnapshot, ...composerFilesSnapshot];
     const composerTerminalContextsSnapshot = [...sendableComposerTerminalContexts];
+    const composerPastedTextsSnapshot = [...composerPastedTexts];
     const composerPreviewAnnotationsSnapshot = [...composerPreviewAnnotations];
     const composerReviewCommentsSnapshot: ReviewCommentContext[] = [...composerReviewComments];
     const composerProjectMemoryReferencesSnapshot = [...composerProjectMemoryReferences];
@@ -671,7 +695,12 @@ export function useChatViewSend({
       environmentId: activeProject.environmentId,
       projectId: activeProject.id,
     };
+    // The draft keeps its chips (restore, queue); the turn carries their text in place.
     const messageTextForSend = promptWithoutExpiredTerminalContexts.trim();
+    const expandedMessageText = expandPastedTextReferences(
+      promptWithoutExpiredTerminalContexts,
+      composerPastedTextsSnapshot,
+    ).trim();
     // Records bind attachments by the id each side knows: the local id for the optimistic
     // row, the upload id (or local id on the data-URL path) on the wire; the server
     // rebinds them to the persisted id.
@@ -694,7 +723,7 @@ export function useChatViewSend({
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
-      text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+      text: expandedMessageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
     });
     if (composerRef.current?.validateProviderInput(outgoingMessageText) === false) {
       return;
@@ -749,7 +778,7 @@ export function useChatViewSend({
         model: selection.model,
         models: provider.models,
         modelOptions: selection.options,
-        promptInjectionState: getComposerPromptInjectionState(messageTextForSend),
+        promptInjectionState: getComposerPromptInjectionState(expandedMessageText),
         planModeEnabled: settings.planModeEnabled,
       });
       const text = formatOutgoingPrompt({
@@ -757,7 +786,7 @@ export function useChatViewSend({
         model: selection.model,
         models: provider.models,
         effort: providerState.promptEffort,
-        text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        text: expandedMessageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
       });
       if (composerRef.current?.validateProviderInput(text) === false) return;
       multipleTargets.push({
@@ -926,7 +955,7 @@ export function useChatViewSend({
         readLiveAttachmentCapabilities,
         buildOutgoingMessageContext,
         composerAttachmentsSnapshot,
-        trimmed,
+        trimmed: expandedMessageText,
         clearSubmittedComposer,
         composerImagesSnapshot,
         composerDraftTarget,
@@ -965,6 +994,8 @@ export function useChatViewSend({
         composerFilesSnapshot,
         setComposerDraftTerminalContexts,
         composerTerminalContextsSnapshot,
+        setComposerDraftPastedTexts,
+        composerPastedTextsSnapshot,
         setComposerDraftPreviewAnnotations,
         composerPreviewAnnotationsSnapshot,
         setComposerDraftReviewComments,
@@ -1006,13 +1037,14 @@ export function useChatViewSend({
       composerImagesSnapshot,
       composerFilesSnapshot,
       composerTerminalContextsSnapshot,
+      composerPastedTextsSnapshot,
       composerPreviewAnnotationsSnapshot,
       composerReviewCommentsSnapshot,
       setOptimisticUserMessages,
       setThreadError,
       expiredTerminalContextCount,
       clearSubmittedComposer,
-      trimmed,
+      trimmed: expandedMessageText,
       ctxSelectedModelSelection,
       ctxSelectedModel,
       activeProjectDefaultModelSelection,

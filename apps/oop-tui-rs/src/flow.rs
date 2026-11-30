@@ -241,9 +241,8 @@ fn quiet_or_tool_state(payload: &Value) -> NodeState {
     tool_state(&payload["status"])
 }
 
-/// Output words that report trouble, so an exit 1 beside them is a real failure. Mirrors
-/// packages/client-runtime/src/work-log/quietExit.ts.
-const QUIET_EXIT_ERROR_WORDS: [&str; 25] = [
+/// Output words that report trouble, so an exit 1 beside them is a real failure.
+const QUIET_EXIT_ERROR_WORDS: [&str; 26] = [
     "error",
     "fail",
     "fatal",
@@ -269,58 +268,97 @@ const QUIET_EXIT_ERROR_WORDS: [&str; 25] = [
     "✗",
     "×",
     "no matches found",
+    "bad pattern",
 ];
 
+fn has_quiet_exit_error(output: &str) -> bool {
+    let lowered = output.to_lowercase();
+    QUIET_EXIT_ERROR_WORDS
+        .iter()
+        .any(|word| lowered.contains(word))
+}
+
 /// Whether a failed command item is a quiet exit: an intended "no" to draw dim as "exit 1"
-/// instead of red. Conservative like the TypeScript rule — an unknown or non-1 exit code, error
-/// words in the output, or a last command that mutates rather than queries all stay failed.
+/// instead of red. Reloaded activity can carry a projected verdict and a shorter output preview.
 pub(crate) fn is_quiet_command_exit(payload: &Value) -> bool {
     if payload["itemType"].as_str() != Some("command_execution")
         || payload["status"].as_str() != Some("failed")
     {
         return false;
     }
-    let Some((output, command)) = quiet_exit_facts(&payload["data"]) else {
-        return false;
-    };
-    let lowered = output.to_lowercase();
-    if QUIET_EXIT_ERROR_WORDS
-        .iter()
-        .any(|word| lowered.contains(word))
+    let data = &payload["data"];
+    let item = &data["item"];
+    let raw = &data["rawOutput"];
+    let aggregate = item["aggregatedOutput"].as_str();
+    let result = claude_content_text(&data["result"]["content"]);
+    let raw_content = claude_content_text(&raw["content"]).or_else(|| claude_content_text(raw));
+    if [
+        aggregate,
+        result.as_deref(),
+        raw_content.as_deref(),
+        raw["stdout"].as_str(),
+        raw["stderr"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(has_quiet_exit_error)
     {
         return false;
     }
-    last_command_queries(command)
-}
 
-/// The exit facts a payload must state outright: a Codex item's numeric `exitCode`, or a Claude
-/// result (or raw output) whose first line is the code. Any other shape (ACP records without a code) proves
-/// nothing and stays failed.
-fn quiet_exit_facts(data: &Value) -> Option<(String, Option<&str>)> {
-    let item = &data["item"];
-    if let Some(code) = item["exitCode"].as_i64() {
-        if code != 1 {
-            return None;
-        }
-        return Some((
-            item["aggregatedOutput"].as_str().unwrap_or("").to_string(),
-            item["command"].as_str(),
-        ));
+    // Codex carries a numeric exit code. Claude puts it on the first line of the result.
+    let content = result.as_deref().or(raw_content.as_deref());
+    let (first_line, rest) = content
+        .map(|text| text.split_once('\n').unwrap_or((text, "")))
+        .unwrap_or_default();
+    let item_code = item["exitCode"].as_i64();
+    let exit_code =
+        item_code.or_else(|| first_line.trim().strip_prefix("Exit code ")?.parse().ok());
+    if exit_code.is_some_and(|code| code != 1) {
+        return false;
     }
-    // Claude states the code as the first line of its result, under `result` or `rawOutput`.
-    let content = claude_content_text(&data["result"]["content"])
-        .or_else(|| claude_content_text(&data["rawOutput"]["content"]))?;
-    let (first_line, rest) = match content.split_once('\n') {
-        Some((first, rest)) => (first, rest),
-        None => (content.as_str(), ""),
-    };
-    if first_line.trim() != "Exit code 1" {
-        return None;
-    }
-    let command = data["input"]["command"]
+
+    let command = item["command"]
         .as_str()
+        .or_else(|| data["input"]["command"].as_str())
         .or_else(|| data["command"].as_str());
-    Some((rest.to_string(), command))
+    let projected = data["quietExit"].as_bool();
+    // A raw Claude result or Codex output can disambiguate shell expansion.
+    // A summarized header can omit everything after the exit code.
+    let output = if item_code.is_some() {
+        aggregate
+    } else {
+        result.as_ref().map(|_| rest)
+    };
+    let has_output = exit_code == Some(1) && output.is_some();
+    match projected {
+        Some(true) => is_standalone_query(
+            command,
+            if has_output {
+                BracketCheck::Ignore
+            } else {
+                BracketCheck::AllowLone
+            },
+        ),
+        // Repair a verdict from the old bracket guard only when the raw result is still present.
+        Some(false) => {
+            exit_code == Some(1)
+                && output == Some("")
+                && !is_standalone_query(command, BracketCheck::Strict)
+                && is_standalone_query(command, BracketCheck::Ignore)
+        }
+        None => {
+            exit_code == Some(1)
+                && is_standalone_query(
+                    command,
+                    if has_output {
+                        BracketCheck::Ignore
+                    } else {
+                        BracketCheck::AllowLone
+                    },
+                )
+        }
+    }
 }
 
 /// Claude results carry text either as one string or as `{type: "text", text}` blocks.
@@ -359,55 +397,77 @@ fn unwrap_shell_wrapper(command: &str) -> &str {
         return trimmed;
     };
     let shell = head[..head.len() - flag.len()].trim_end();
+    if !shell
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/_.-".contains(c))
+    {
+        return trimmed;
+    }
     let basename = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
-    if matches!(basename, "zsh" | "bash" | "sh") {
-        &trimmed[open_offset + closing.len_utf8()..body_end]
+    let body = &trimmed[open_offset + closing.len_utf8()..body_end];
+    if matches!(basename, "zsh" | "bash" | "sh") && !body.contains(closing) {
+        body
     } else {
         trimmed
     }
 }
 
-/// Splits on newlines, `;`, `&&`, `||`, and `|` outside quotes; empty segments dropped.
-fn split_command_segments(script: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let mut quote: Option<char> = None;
-    let mut chars = script.char_indices().peekable();
-    while let Some((index, c)) = chars.next() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => quote = Some(c),
-            '\n' | ';' => {
-                segments.push(&script[start..index]);
-                start = index + c.len_utf8();
-            }
-            '|' => {
-                let double = chars.peek() == Some(&(index + 1, '|'));
-                if double {
-                    chars.next();
+#[derive(Clone, Copy)]
+enum BracketCheck {
+    Strict,
+    AllowLone,
+    Ignore,
+}
+
+/// A compound script or an unquoted bracket glob can return 1 before the query runs.
+fn is_simple_command(script: &str, brackets: BracketCheck) -> bool {
+    let mut open_bracket = false;
+    let mut quote = None;
+    let mut word_start = true;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        let word_boundary = quote.is_none() && matches!(c, ' ' | '\t');
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some('"') if c == '$' => {
+                let braced = chars.next_if_eq(&'{').is_some();
+                if chars
+                    .next_if(|c| c.is_ascii_alphabetic() || *c == '_')
+                    .is_none()
+                {
+                    return false;
                 }
-                segments.push(&script[start..index]);
-                start = index + 1 + usize::from(double);
+                if braced {
+                    while chars
+                        .next_if(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .is_some()
+                    {}
+                    if chars.next_if_eq(&'}').is_none() {
+                        return false;
+                    }
+                }
             }
-            '&' if chars.peek() == Some(&(index + 1, '&')) => {
-                chars.next();
-                segments.push(&script[start..index]);
-                start = index + 2;
+            Some('"') if matches!(c, '\\' | '`') => return false,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if c == '[' => {
+                let lone = word_start && chars.peek().is_none_or(|next| matches!(next, ' ' | '\t'));
+                open_bracket |= match brackets {
+                    BracketCheck::Strict => true,
+                    BracketCheck::AllowLone => !lone,
+                    BracketCheck::Ignore => false,
+                };
             }
-            _ => {}
+            None if c == ']' => open_bracket = false,
+            None if c.is_whitespace() && open_bracket => return false,
+            None if "\\;&|<>()`$".contains(c) || (c.is_whitespace() && c != ' ' && c != '\t') => {
+                return false;
+            }
+            None => {}
         }
+        word_start = word_boundary;
     }
-    segments.push(&script[start..]);
-    segments
-        .into_iter()
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect()
+    quote.is_none() && !open_bracket
 }
 
 fn strip_leading_assignment(segment: &str) -> Option<String> {
@@ -466,16 +526,21 @@ fn strip_command_head(segment: &str) -> String {
 }
 
 /// Whether the last command's exit 1 can only mean "no": a query tool, probe, or quiet git check.
-fn last_command_queries(command: Option<&str>) -> bool {
+fn is_standalone_query(command: Option<&str>, brackets: BracketCheck) -> bool {
     let Some(command) = command else {
         return false;
     };
-    let segments = split_command_segments(unwrap_shell_wrapper(command));
-    let Some(last) = segments.last() else {
-        return false;
+    let script = unwrap_shell_wrapper(command).trim();
+    let head = strip_command_head(script);
+    let simple = match head.split_whitespace().next() {
+        // The opening token of a shell test is part of the command name.
+        Some(probe @ ("[" | "[[")) => {
+            let prefix = &script[..script.len() - head.len()];
+            is_simple_command(prefix, brackets) && is_simple_command(&head[probe.len()..], brackets)
+        }
+        _ => is_simple_command(script, brackets),
     };
-    let head = strip_command_head(last);
-    if head.trim_start().starts_with('!') {
+    if !simple || head.starts_with('!') {
         return false;
     }
     let tokens: Vec<&str> = head.split_whitespace().map(unquote).collect();
@@ -2955,6 +3020,41 @@ mod tests {
     }
 
     #[test]
+    fn quoted_variable_search_verdict() {
+        for (command, expected) in [
+            (r#"grep "$HOME" /dev/null"#, true),
+            (r#"grep "${HOME}" /dev/null"#, true),
+            (r#"false && grep "$HOME" /dev/null"#, false),
+            (r#"grep "$(false)" /dev/null"#, false),
+        ] {
+            let mut payload = codex_failed(command, 1, "");
+            assert_eq!(is_quiet_command_exit(&payload), expected);
+            payload["data"] = json!({"quietExit": expected, "item": {"command": command}});
+            assert_eq!(is_quiet_command_exit(&payload), expected);
+        }
+    }
+
+    #[test]
+    fn skipped_query_preserves_failure() {
+        let mut payload = codex_failed("sh -c 'exit 1' && grep present /dev/null", 1, "");
+        assert!(!is_quiet_command_exit(&payload));
+        payload["data"]["quietExit"] = json!(true);
+        assert!(!is_quiet_command_exit(&payload));
+    }
+
+    #[test]
+    fn projected_query_verdict_survives_replay() {
+        for quiet in [true, false] {
+            let payload = json!({
+                "itemType": "command_execution",
+                "status": "failed",
+                "data": {"quietExit": quiet, "item": {"command": "rg missing src"}}
+            });
+            assert_eq!(is_quiet_command_exit(&payload), quiet);
+        }
+    }
+
+    #[test]
     fn a_grep_no_match_is_quiet() {
         assert!(is_quiet_command_exit(&codex_failed(
             "/bin/zsh -lc 'grep pattern src/main.ts'",
@@ -2972,6 +3072,108 @@ mod tests {
                 {"type": "text", "text": "no output"},
             ])
         )));
+    }
+
+    #[test]
+    fn quiet_exit_uses_raw_bracket_search_outcomes() {
+        for (command, output, quiet) in [
+            ("grep -F [ /dev/null", "", true),
+            ("/bin/bash -lc 'grep -F [ /dev/null'", "", true),
+            ("/bin/zsh -lc 'grep -F [ /dev/null'", "", true),
+            ("grep -F [abc /dev/null", "", true),
+            ("/bin/bash -c 'grep -F [abc /dev/null'", "", true),
+            ("grep -F [abc /dev/null", "zsh:1: bad pattern: [abc", false),
+            (
+                "/bin/zsh -c 'grep -F [abc /dev/null'",
+                "zsh:1: bad pattern: [abc",
+                false,
+            ),
+            ("false && grep -F [ /dev/null", "", false),
+            (
+                "/bin/false && /bin/bash -lc 'grep -F [ /dev/null'",
+                "",
+                false,
+            ),
+            ("grep -F [abc /dev/null | head", "", false),
+            ("grep -F [ /dev/null; false", "", false),
+        ] {
+            let mut payload = codex_failed(command, 1, output);
+            assert_eq!(is_quiet_command_exit(&payload), quiet, "{command}");
+            payload["data"]["quietExit"] = json!(false);
+            assert_eq!(is_quiet_command_exit(&payload), quiet, "{command}");
+        }
+    }
+
+    #[test]
+    fn grep_count_no_match_stays_quiet_after_projection() {
+        // Bash returned 1 with stdout "0\n" and empty stderr.
+        let command = "/bin/bash -c 'grep -Fc [abc /dev/null'";
+        let raw = codex_failed(command, 1, "0\n");
+        assert!(is_quiet_command_exit(&raw), "initial record");
+        assert!(is_quiet_command_exit(&claude_failed(
+            command,
+            json!("Exit code 1\n0\n")
+        )));
+
+        for quiet in [true, false] {
+            let mut projected = codex_failed(command, 1, "0");
+            projected["data"]["quietExit"] = json!(quiet);
+            assert!(
+                is_quiet_command_exit(&projected) == quiet,
+                "projected record: {quiet}"
+            );
+
+            projected["data"]["item"]
+                .as_object_mut()
+                .unwrap()
+                .remove("aggregatedOutput");
+            assert!(
+                !is_quiet_command_exit(&projected),
+                "missing output: {quiet}"
+            );
+        }
+    }
+
+    #[test]
+    fn zsh_mixed_quoted_bracket_failure_stays_failed_without_output() {
+        // zsh returned 1 with empty stdout and this diagnostic on stderr.
+        let command = r#"/bin/zsh -c 'grep -F "a"[ /dev/null'"#;
+        let mut payload = codex_failed(command, 1, "zsh:1: bad pattern: a[\n");
+        assert!(!is_quiet_command_exit(&payload));
+
+        payload["data"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aggregatedOutput");
+        assert!(!is_quiet_command_exit(&payload));
+        for quiet in [true, false] {
+            payload["data"]["quietExit"] = json!(quiet);
+            assert!(
+                !is_quiet_command_exit(&payload),
+                "projected record: {quiet}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_exit_prefers_diagnostics_and_keeps_legacy_false_without_raw_output() {
+        let command = "grep -F [abc /dev/null";
+        let mut payload = claude_failed(command, json!("Exit code 1\n"));
+        assert!(is_quiet_command_exit(&payload));
+        payload["data"]["quietExit"] = json!(false);
+        assert!(is_quiet_command_exit(&payload));
+        payload["data"] = json!({
+            "command": command,
+            "quietExit": false,
+            "rawOutput": {"content": "Exit code 1"}
+        });
+        assert!(!is_quiet_command_exit(&payload));
+        payload["data"]["rawOutput"]["content"] = json!("Exit code 1\n");
+        assert!(!is_quiet_command_exit(&payload));
+        payload["data"]["quietExit"] = json!(true);
+        assert!(!is_quiet_command_exit(&payload));
+        payload["data"]["rawOutput"]["stderr"] = json!("zsh:1: bad pattern: [abc");
+        assert!(!is_quiet_command_exit(&payload));
     }
 
     #[test]
@@ -3013,7 +3215,40 @@ mod tests {
     }
 
     #[test]
+    fn shell_pattern_errors_override_quiet_exit() {
+        assert!(is_quiet_command_exit(&codex_failed(
+            "rg absent file[12]",
+            1,
+            ""
+        )));
+        let diagnostic = "zsh:1: bad pattern: a[";
+        let command = "rg absent src";
+        assert!(!is_quiet_command_exit(&codex_failed(
+            command, 1, diagnostic
+        )));
+        assert!(!is_quiet_command_exit(&codex_failed(
+            "/bin/zsh -lc 'grep a[ /dev/null'",
+            1,
+            diagnostic
+        )));
+        let mut payload = claude_failed(command, json!(format!("Exit code 1\n{diagnostic}")));
+        assert!(!is_quiet_command_exit(&payload));
+        payload["data"] = json!({
+            "quietExit": true,
+            "command": command,
+            "rawOutput": {"content": diagnostic}
+        });
+        assert!(!is_quiet_command_exit(&payload));
+    }
+
+    #[test]
     fn probes_and_quiet_git_checks_are_quiet() {
+        assert!(is_quiet_command_exit(&codex_failed("[ -f xyz ]", 1, "")));
+        assert!(is_quiet_command_exit(&codex_failed(
+            "/bin/zsh -lc '[[ -f xyz ]]'",
+            1,
+            ""
+        )));
         assert!(is_quiet_command_exit(&codex_failed("kill -0 123", 1, "")));
         assert!(is_quiet_command_exit(&codex_failed(
             "command -v docker",

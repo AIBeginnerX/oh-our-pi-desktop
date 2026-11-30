@@ -12,6 +12,7 @@ import {
   composerFileNeedsReattach,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
   type ComposerProjectMemoryReference,
 } from "~/composerDraftStore";
 import { useTheme } from "~/hooks/useTheme";
@@ -25,6 +26,7 @@ import {
   imageContextReference,
   isPullRequestSummaryContext,
   previewAnnotationContextId,
+  pastedTextContextId,
   previewAnnotationContextLabel,
   projectMemoryContextId,
   pullRequestContextDisplayState,
@@ -37,6 +39,7 @@ import {
 import type { TerminalContextDraft } from "~/lib/terminalContext";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 import { ComposerPendingTerminalContextChip } from "./chat/ComposerPendingTerminalContexts";
+import { PastedTextInlineChip } from "./chat/PastedTextInlineChip";
 import {
   createContextPresentationRegistry,
   type ContextPresentationCapability,
@@ -59,6 +62,7 @@ import {
  */
 export type ComposerDraftContextRecord =
   | { kind: "terminal"; record: TerminalContextDraft }
+  | { kind: "pasted-text"; record: ComposerPastedText }
   | { kind: "review-comment"; record: ReviewCommentContext }
   | { kind: "preview-annotation"; record: PreviewAnnotationPayload }
   | { kind: "image"; record: ComposerImageAttachment; upload?: AttachmentUploadState | undefined }
@@ -99,6 +103,7 @@ export const ComposerContextRecordsContext = createContext<ComposerDraftContextR
 
 export function composerContextRecordsFromDraft(input: {
   terminalContexts: ReadonlyArray<TerminalContextDraft>;
+  pastedTexts?: ReadonlyArray<ComposerPastedText>;
   reviewComments?: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations?: ReadonlyArray<PreviewAnnotationPayload>;
   images?: ReadonlyArray<ComposerImageAttachment>;
@@ -123,6 +128,9 @@ export function composerContextRecordsFromDraft(input: {
   }
   for (const record of input.terminalContexts) {
     records.set(terminalContextReference(record).contextId, { kind: "terminal", record });
+  }
+  for (const record of input.pastedTexts ?? []) {
+    records.set(pastedTextContextId(record.id), { kind: "pasted-text", record });
   }
   for (const record of input.reviewComments ?? []) {
     records.set(reviewCommentContextId(record.id), { kind: "review-comment", record });
@@ -407,8 +415,28 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
   ComposerContextRenderContext,
   ReactElement
 >({
-  requiredKinds: ["image", "file", "terminal", "review-comment", "preview-annotation"],
+  requiredKinds: [
+    "image",
+    "file",
+    "terminal",
+    "pasted-text",
+    "review-comment",
+    "preview-annotation",
+  ],
   handlers: [
+    {
+      kind: "pasted-text",
+      canRender: (entry) => entry.kind === "pasted-text",
+      render: (entry, context, definition) =>
+        entry.kind === "pasted-text" ? (
+          <PastedTextInlineChip
+            text={entry.record.text}
+            detailsMode={definition.capabilities.details}
+          />
+        ) : (
+          <UnresolvedContextChip label={context.label} />
+        ),
+    },
     {
       kind: "terminal",
       canRender: (entry) => entry.kind === "terminal",

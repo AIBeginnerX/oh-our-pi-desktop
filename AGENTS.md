@@ -103,6 +103,8 @@ An empty database is a bad test. Seed your worktree's `.t3` with a copy of real 
 
 ## Verifying
 
+- Run independent shell probes as separate tool calls. A standalone `rg` or `grep` with no matches returns 1, which OOP can display as an empty search. Appending it to an unrelated command gives the whole script that exit status and hides which step produced it.
+
 - Smallest proof that the change works. `vp test run <files>` for the tests you touched, targeted lint and typecheck for the scope you changed.
 - Test meaningful logic or observable behavior. Do not render components to static markup to assert props or attributes, or add tests that merely assert callback wiring or mirror the implementation.
 - **Do not run repo-wide checks.** No `vp check`, no `vp run -r test`, no `vp run -r typecheck` unless I ask. CI owns the full suite.

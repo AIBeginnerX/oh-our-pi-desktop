@@ -27,6 +27,7 @@ import { makeCursorTextGeneration } from "../../textGeneration/CursorTextGenerat
 import { ProviderDriverError } from "../Errors.ts";
 import { makeCursorAdapter } from "../Layers/CursorAdapter.ts";
 import { readCursorUsageLimits } from "../Layers/cursorUsageLimits.ts";
+import { hasUsageData, makeUsageLookupCache } from "../providerUsageLimits.ts";
 import {
   buildInitialCursorProviderSnapshot,
   checkCursorProviderStatus,
@@ -136,6 +137,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
       const textGeneration = yield* makeCursorTextGeneration(effectiveConfig, processEnv);
 
       const modelDiscovery = yield* makeCursorModelDiscovery(effectiveConfig, processEnv);
+      const usageAnswers = makeUsageLookupCache(hasUsageData);
       const checkProvider = checkCursorProviderStatus(
         effectiveConfig,
         processEnv,
@@ -151,10 +153,13 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           (snapshot) =>
             Effect.gen(function* () {
               const settings = yield* serverSettings.getSettings;
-              const usageLimits = yield* readCursorUsageLimits(
-                effectiveConfig,
-                processEnv,
-                settings.cursorKeychainUsageEnabled,
+              const usageLimits = yield* usageAnswers.get(
+                `${settings.cursorKeychainUsageEnabled}|${snapshot.auth.email ?? ""}`,
+                readCursorUsageLimits(
+                  effectiveConfig,
+                  processEnv,
+                  settings.cursorKeychainUsageEnabled,
+                ),
               );
               return { ...snapshot, usageLimits };
             }),

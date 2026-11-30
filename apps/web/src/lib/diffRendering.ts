@@ -34,13 +34,14 @@ export function fnv1a32(
 
 export function buildPatchCacheKey(patch: string, scope = "diff-panel"): string {
   const normalizedPatch = patch.trim();
-  const primary = fnv1a32(normalizedPatch, FNV_OFFSET_BASIS_32, FNV_PRIME_32).toString(36);
-  const secondary = fnv1a32(
-    normalizedPatch,
-    SECONDARY_HASH_SEED,
-    SECONDARY_HASH_MULTIPLIER,
-  ).toString(36);
-  return `${scope}:${normalizedPatch.length}:${primary}:${secondary}`;
+  let primary = FNV_OFFSET_BASIS_32;
+  let secondary = SECONDARY_HASH_SEED;
+  for (let index = 0; index < normalizedPatch.length; index += 1) {
+    const codeUnit = normalizedPatch.charCodeAt(index);
+    primary = Math.imul(primary ^ codeUnit, FNV_PRIME_32) >>> 0;
+    secondary = Math.imul(secondary ^ codeUnit, SECONDARY_HASH_MULTIPLIER) >>> 0;
+  }
+  return `${scope}:${normalizedPatch.length}:${primary.toString(36)}:${secondary.toString(36)}`;
 }
 
 export type RenderablePatch =

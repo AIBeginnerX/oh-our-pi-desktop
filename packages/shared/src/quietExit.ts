@@ -7,7 +7,7 @@
  */
 
 interface QuietExitFacts {
-  readonly output: string;
+  readonly output: string | null;
   readonly command: unknown;
 }
 
@@ -56,6 +56,7 @@ const ERROR_WORDS: ReadonlyArray<string> = [
   "✗",
   "×",
   "no matches found",
+  "bad pattern",
 ];
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -90,71 +91,40 @@ function quietExitFacts(dataValue: unknown): QuietExitFacts | null {
   if (itemExitCode !== undefined) {
     if (itemExitCode !== 1) return null;
     return {
-      output: typeof item?.aggregatedOutput === "string" ? item.aggregatedOutput : "",
+      output: typeof item?.aggregatedOutput === "string" ? item.aggregatedOutput : null,
       command: item?.command,
     };
   }
   // Claude states the code as the first line of its result, under `result` or `rawOutput`.
-  const content =
-    resultText(asRecord(data.result)?.content) ?? resultText(asRecord(data.rawOutput)?.content);
+  const original = resultText(asRecord(data.result)?.content);
+  const content = original ?? resultText(asRecord(data.rawOutput)?.content);
   if (content !== null) {
     const newlineAt = content.indexOf("\n");
     const firstLine = (newlineAt === -1 ? content : content.slice(0, newlineAt)).trim();
     if (firstLine !== "Exit code 1") return null;
+    const body = newlineAt >= 0 ? content.slice(newlineAt + 1) : "";
     return {
-      output: newlineAt === -1 ? "" : content.slice(newlineAt + 1),
+      // A projection can retain just the exit-code heading after dropping diagnostics.
+      output: original === null && body.trim() === "" ? null : body,
       command: asRecord(data.input)?.command ?? data.command,
     };
   }
   return null;
 }
 
-/** Unwraps a `/bin/zsh -lc '…'` / `bash -lc "…"` wrapper; an unterminated quote leaves it on. */
-function unwrapShellWrapper(command: string): string {
-  const wrapper = /^(?:(?:[\w.-]+)?\/)*(?:zsh|bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(
-    command.trim(),
-  );
-  return wrapper === null ? command : (wrapper[2] ?? command);
+/** Extract the output following Claude's exit-code header before it is summarized. */
+export function exitOneToolOutput(result: unknown): string | null {
+  const content = resultText(asRecord(result)?.content);
+  if (content === "Exit code 1") return "";
+  return content?.startsWith("Exit code 1\n") ? content.slice("Exit code 1\n".length) : null;
 }
 
-/** Splits on newlines, `;`, `&&`, `||`, and `|` outside quotes; empty segments dropped. */
-function splitCommandSegments(script: string): string[] {
-  const segments: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < script.length; index += 1) {
-    const character = script[index]!;
-    if (quote !== null) {
-      current += character;
-      if (character === quote) quote = null;
-      continue;
-    }
-    if (character === "'" || character === '"') {
-      quote = character;
-      current += character;
-      continue;
-    }
-    if (character === "\n" || character === ";") {
-      segments.push(current);
-      current = "";
-      continue;
-    }
-    if (character === "|") {
-      if (script[index + 1] === "|") index += 1;
-      segments.push(current);
-      current = "";
-      continue;
-    }
-    if (character === "&" && script[index + 1] === "&") {
-      index += 1;
-      segments.push(current);
-      current = "";
-      continue;
-    }
-    current += character;
-  }
-  segments.push(current);
-  return segments.map((segment) => segment.trim()).filter((segment) => segment.length > 0);
+/** Unwraps a `/bin/zsh -lc '…'` / `bash -lc "…"` wrapper; an unterminated quote leaves it on. */
+function unwrapShellWrapper(command: string): string {
+  const wrapper = /^(?:(?:[\w.-]+)?\/)*(?:zsh|bash|sh)\s+-l?c\s+(?:'([^']*)'|"([^"]*)")\s*$/.exec(
+    command.trim(),
+  );
+  return wrapper?.[1] ?? wrapper?.[2] ?? command;
 }
 
 function stripLeadingAssignments(segment: string): string {
@@ -182,13 +152,15 @@ function unquote(token: string): string {
   return /^(['"]).*\1$/.test(token) ? token.slice(1, -1) : token;
 }
 
-/** Whether the last command's exit 1 can only mean "no": a query tool, probe, or quiet git check. */
-function lastCommandQueries(commandValue: unknown): boolean {
+/** Whether a standalone command's exit 1 can only mean "no": a query tool, probe, or quiet git check. */
+function isStandaloneQuery(commandValue: unknown, hasOutputEvidence = false): boolean {
   if (typeof commandValue !== "string") return false;
-  const segments = splitCommandSegments(unwrapShellWrapper(commandValue));
-  const last = segments.at(-1);
-  if (last === undefined) return false;
-  const segment = stripLeadingPrefixes(stripLeadingAssignments(last));
+  const script = unwrapShellWrapper(commandValue).trim();
+  // A compound script's exit code does not identify the command that returned it.
+  const simpleCommand =
+    /^(?:[^\s'"\\;&|<>()`$]|[ \t]|'[^']*'|"(?:[^"\\$`]|\$(?=[A-Za-z_])|\$\{[A-Za-z_][A-Za-z0-9_]*\})*")+$/;
+  if (!simpleCommand.test(script)) return false;
+  const segment = stripLeadingPrefixes(stripLeadingAssignments(script));
   if (segment.trimStart().startsWith("!")) return false;
   const tokens = segment
     .trim()
@@ -196,6 +168,15 @@ function lastCommandQueries(commandValue: unknown): boolean {
     .map((token) => unquote(token));
   const program = tokens[0]?.replace(/^.*[/\\]/, "").toLowerCase();
   if (program === undefined || program.length === 0) return false;
+  // Unquoted bracket arguments may fail during shell expansion, before the query runs.
+  // Quoted text cannot open a glob, but still forms part of the same shell word.
+  const unquotedArguments = segment
+    .replace(/^\S+\s*/, "")
+    .replace(/'[^']*'|"[^"]*"/g, (quoted) => (quoted.length > 2 ? "x" : ""));
+  // A lone `[` is literal in Bash and zsh; `[abc` can be a zsh parse error.
+  // With actual output, diagnostics decide instead of guessing the user's shell.
+  if (!hasOutputEvidence && /(?:\S\[[^\]\s]*|\[[^\]\s]+)(?:\s|$)/.test(unquotedArguments))
+    return false;
   if (QUIET_PROGRAMS.has(program)) return true;
   switch (program) {
     case "kill":
@@ -210,6 +191,11 @@ function lastCommandQueries(commandValue: unknown): boolean {
     default:
       return false;
   }
+}
+
+function hasErrorOutput(text: string): boolean {
+  const lower = text.toLowerCase();
+  return ERROR_WORDS.some((word) => lower.includes(word));
 }
 
 export interface QuietExitCandidate {
@@ -228,9 +214,33 @@ export interface QuietExitCandidate {
  */
 export function isQuietCommandExit(candidate: QuietExitCandidate): boolean {
   if (candidate.itemType !== "command_execution" || candidate.status !== "failed") return false;
+  const data = asRecord(candidate.data);
+  const projected = data?.quietExit;
   const facts = quietExitFacts(candidate.data);
-  if (facts === null) return false;
-  const output = facts.output.toLowerCase();
-  if (ERROR_WORDS.some((word) => output.includes(word))) return false;
-  return lastCommandQueries(facts.command);
+  const rawOutput = asRecord(data?.rawOutput);
+  const output = [
+    asRecord(data?.item)?.aggregatedOutput,
+    resultText(asRecord(data?.result)?.content),
+    resultText(rawOutput?.content ?? data?.rawOutput),
+    rawOutput?.stdout,
+    rawOutput?.stderr,
+  ];
+  if (output.some((text) => typeof text === "string" && hasErrorOutput(text))) return false;
+  // Full exit/output facts can repair an old false verdict. Missing output is not
+  // evidence of silence: slimming drops empty output and may have dropped diagnostics.
+  const confirmedSilence =
+    facts?.output === "" &&
+    (asRecord(data?.item)?.aggregatedOutput === "" || data?.result !== undefined);
+  if (facts !== null && facts.output !== null && (projected !== false || confirmedSilence)) {
+    return !hasErrorOutput(facts.output) && isStandaloneQuery(facts.command, true);
+  }
+  if (typeof projected === "boolean") {
+    if (!projected) return false;
+    const exitCode = asRecord(data?.item)?.exitCode;
+    if (typeof exitCode === "number" && exitCode !== 1) return false;
+    return isStandaloneQuery(
+      asRecord(data?.item)?.command ?? asRecord(data?.input)?.command ?? data?.command,
+    );
+  }
+  return facts !== null && isStandaloneQuery(facts.command);
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { isQuietCommandExit } from "./quietExit.ts";
+import { isQuietCommandExit } from "@t3tools/shared/quietExit";
 
 function codexFailed(command: string, exitCode: number, aggregatedOutput: string) {
   return {

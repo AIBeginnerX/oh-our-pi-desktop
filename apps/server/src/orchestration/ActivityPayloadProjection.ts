@@ -1,3 +1,4 @@
+import { exitOneToolOutput, isQuietCommandExit } from "@t3tools/shared/quietExit";
 import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
 import type {
   OrchestrationEvent,
@@ -90,6 +91,9 @@ function projectCommandData(data: Record<string, unknown>): Record<string, unkno
   }
 
   const projectedItem: Record<string, unknown> = {};
+  if (typeof item.exitCode === "number" && Number.isInteger(item.exitCode)) {
+    projectedItem.exitCode = item.exitCode;
+  }
   if ("command" in item) {
     projectedItem.command = item.command;
   }
@@ -100,6 +104,9 @@ function projectCommandData(data: Record<string, unknown>): Record<string, unkno
     if (summary) {
       projectedItem.aggregatedOutput = summary;
     }
+  } else if (item.exitCode === 1 && item.aggregatedOutput === "") {
+    // A silent exit is evidence that a search ran. Older compact records can lack output entirely.
+    projectedItem.aggregatedOutput = "";
   }
 
   const input = asRecord(item.input);
@@ -433,14 +440,35 @@ export function projectActivityPayload(
     return activity;
   }
 
-  const itemStatus = asRecord(data.item)?.status;
-  const statusPayload =
-    payload.status === "completed" && (itemStatus === "failed" || itemStatus === "declined")
-      ? { ...payload, status: itemStatus }
-      : payload;
+  const providerItem = asRecord(data.item);
+  const result = asRecord(providerItem?.result ?? data.result);
+  const resultError = result?.is_error ?? result?.isError;
+  // Claude's tool_result omits is_error on some successful calls.
+  const toolResultIsError =
+    typeof resultError === "boolean"
+      ? resultError
+      : result?.type === "tool_result"
+        ? false
+        : undefined;
+  let statusPayload = payload;
+  if (payload.status === "completed") {
+    const itemStatus = providerItem?.status;
+    if (itemStatus === "failed" || itemStatus === "declined") {
+      statusPayload = { ...payload, status: itemStatus };
+    } else if (
+      toolResultIsError === true ||
+      (payload.itemType === "command_execution" &&
+        typeof providerItem?.exitCode === "number" &&
+        providerItem.exitCode !== 0) ||
+      (payload.itemType === "mcp_tool_call" && providerItem?.error != null)
+    ) {
+      statusPayload = { ...payload, status: "failed" };
+    }
+  }
   const projectedPayload = {
     ...projectPreviewToolMetadata(data, statusPayload.status),
     ...statusPayload,
+    ...(toolResultIsError !== undefined ? { toolResultIsError } : {}),
   };
   const questionInput = projectQuestionToolInput(data, payload.title);
 
@@ -455,8 +483,21 @@ export function projectActivityPayload(
   }
 
   const projectedData: Record<string, unknown> = { ...questionInput };
+  if (payload.itemType === "command_execution" && statusPayload.status === "failed") {
+    // The compact preview loses the exit code and can omit diagnostics on later lines.
+    projectedData.quietExit = isQuietCommandExit({
+      itemType: payload.itemType,
+      status: statusPayload.status,
+      data,
+    });
+  }
   const item = projectCommandData(data);
   if (item) {
+    // A separate diagnostic may disappear from the compact preview. Preserve the
+    // failure verdict without leaving empty stdout as evidence of a silent exit.
+    if (projectedData.quietExit === false && item.aggregatedOutput === "") {
+      delete item.aggregatedOutput;
+    }
     projectedData.item = item;
   }
   const command = projectCommandValue(data);
@@ -491,6 +532,19 @@ export function projectActivityPayload(
     (payload.itemType === "command_execution" ? summarizeMcpResult(data.result) : undefined);
   if (rawOutput) {
     projectedData.rawOutput = rawOutput;
+    // Keep the output after the exit code: the rawOutput preview may only contain the header.
+    if (!item && projectedData.quietExit === true && command !== undefined) {
+      const previewOutput = exitOneToolOutput(data.rawOutput);
+      const output =
+        exitOneToolOutput(data.result) ?? (previewOutput?.trim() ? previewOutput : null);
+      if (output !== null) {
+        projectedData.item = {
+          command,
+          exitCode: 1,
+          aggregatedOutput: summarizeToolTextOutput(output) ?? output.slice(0, 84),
+        };
+      }
+    }
   }
 
   return {

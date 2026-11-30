@@ -141,6 +141,22 @@ export const PersistedTerminalContextDraft = Schema.Struct({
 export type PersistedTerminalContextDraft = typeof PersistedTerminalContextDraft.Type;
 
 /**
+ * Long pasted text behind a chip. `id` is the producer id; the chip's context id is
+ * `pastedTextContextId(id)`. The text is the whole paste and is what the agent receives.
+ */
+export interface ComposerPastedText {
+  id: string;
+  text: string;
+}
+
+export const PersistedComposerPastedText = Schema.Struct({
+  id: Schema.String,
+  text: Schema.String,
+});
+export type PersistedComposerPastedText = typeof PersistedComposerPastedText.Type;
+export const isPersistedComposerPastedText = Schema.is(PersistedComposerPastedText);
+
+/**
  * Persisted project-memory selection: identifiers only. Titles and bodies stay
  * in the server's memory store, so localStorage never holds memory content.
  */
@@ -202,6 +218,7 @@ export const PersistedComposerThreadDraftState = Schema.Struct({
   attachments: Schema.Array(PersistedComposerImageAttachment),
   files: Schema.optionalKey(Schema.Array(PersistedComposerDraftFileAttachment)),
   terminalContexts: Schema.optionalKey(Schema.Array(PersistedTerminalContextDraft)),
+  pastedTexts: Schema.optionalKey(Schema.Array(PersistedComposerPastedText)),
   previewAnnotations: Schema.optionalKey(Schema.Array(PreviewAnnotationPayloadSchema)),
   reviewComments: Schema.optionalKey(Schema.Array(ReviewCommentContextSchema)),
   projectMemoryReferences: Schema.optionalKey(
@@ -358,6 +375,7 @@ export interface ComposerThreadDraftState {
   nonPersistedImageIds: string[];
   persistedAttachments: PersistedComposerImageAttachment[];
   terminalContexts: TerminalContextDraft[];
+  pastedTexts: ComposerPastedText[];
   previewAnnotations: PreviewAnnotationPayload[];
   reviewComments: ReviewCommentContext[];
   /**
@@ -438,6 +456,7 @@ export function composerDraftHasUserContent(
     draft.files.length > 0 ||
     draft.persistedAttachments.length > 0 ||
     draft.terminalContexts.length > 0 ||
+    draft.pastedTexts.length > 0 ||
     draft.previewAnnotations.length > 0 ||
     draft.reviewComments.length > 0 ||
     draft.projectMemoryReferences.length > 0
@@ -672,6 +691,19 @@ export interface ComposerDraftStoreState {
   ) => void;
   removeTerminalContext: (threadRef: ComposerThreadTarget, contextId: string) => void;
   clearTerminalContexts: (threadRef: ComposerThreadTarget) => void;
+  /**
+   * Adds a pasted-text record without touching the prompt: the caller has already placed its
+   * link at the paste position. Deduped by id.
+   */
+  addPastedText: (threadRef: ComposerThreadTarget, pastedText: ComposerPastedText) => void;
+  /**
+   * Restores an exact pasted-text list (editor undo, failed-send restore, queue restore).
+   * Links are re-ensured for every entry; entries that no longer appear lose their links.
+   */
+  setPastedTexts: (
+    threadRef: ComposerThreadTarget,
+    pastedTexts: ReadonlyArray<ComposerPastedText>,
+  ) => void;
   addPreviewAnnotation: (
     threadRef: ComposerThreadTarget,
     annotation: PreviewAnnotationPayload,

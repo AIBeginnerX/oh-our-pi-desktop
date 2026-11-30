@@ -184,11 +184,11 @@ export const PANELS_MESSAGES: MessageCatalog = {
     "zh-CN": "打开项目后可用。",
     es: "Disponible cuando hay un proyecto abierto.",
   },
-  "Available for Git repositories.": {
-    ko: "Git 저장소에서 사용할 수 있습니다.",
-    ja: "Git リポジトリで利用できます。",
-    "zh-CN": "适用于 Git 仓库。",
-    es: "Disponible para repositorios Git.",
+  "Open a saved thread in a Git project to view changes.": {
+    ko: "Git 프로젝트에서 저장된 스레드를 열면 변경 사항을 볼 수 있습니다.",
+    ja: "Git プロジェクトの保存済みスレッドを開くと変更を確認できます。",
+    "zh-CN": "打开 Git 项目中已保存的会话即可查看更改。",
+    es: "Abre un hilo guardado en un proyecto Git para ver los cambios.",
   },
   "No pull request on this branch yet.": {
     ko: "이 브랜치에는 아직 풀 리퀘스트가 없습니다.",

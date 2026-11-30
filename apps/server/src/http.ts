@@ -38,6 +38,7 @@ import {
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import { isDirectLocalHttpRequest } from "./auth/utils.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
   annotateEnvironmentRequest,
@@ -302,11 +303,27 @@ export const serverEnvironmentHttpApiLayer = HttpApiBuilder.group(
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        if (isDirectLocalHttpRequest(request)) {
+          return descriptor;
+        }
+        const session = yield* serverAuth.getSessionState(request).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Failed to verify optional session for environment descriptor.", {
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => ({ authenticated: false as const })),
+        );
+        return session.authenticated
+          ? descriptor
+          : ServerEnvironment.redactEnvironmentDescriptor(descriptor);
       }, traceRelayRequest),
     );
   }),

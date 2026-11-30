@@ -66,16 +66,26 @@ describe("provider compatibility", () => {
     }
   });
 
-  it("keeps the bundled OpenCode policy when the upstream manifest marks 2.x broken", () => {
+  it("keeps bundled OOP-owned policies when the upstream manifest diverges", () => {
     const bundled = ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility;
     const bundledOpenCode = bundled?.find((entry) => entry.driver === "opencode");
+    const bundledAntigravity = bundled?.find((entry) => entry.driver === "antigravity");
     assert.isDefined(bundledOpenCode);
+    assert.isDefined(bundledAntigravity);
     const upstream: ReadonlyArray<ProviderCompatibilityPolicy> = [
       {
         ...bundledOpenCode!,
         ranges: [
           { range: ">=2.0.0", status: "broken" },
           { range: ">=1.14.19 <2.0.0", status: "supported" },
+        ],
+      },
+      {
+        ...bundledAntigravity!,
+        recommendedRange: "=9.0.0",
+        ranges: [
+          { range: "=9.0.0", status: "supported" },
+          { range: "=1.5.2", status: "broken" },
         ],
       },
       policy,
@@ -85,6 +95,12 @@ describe("provider compatibility", () => {
       driver: ProviderDriverKind.make("opencode"),
       instanceId: ProviderInstanceId.make("opencode"),
       version: "2.1.4",
+    };
+    const antigravity: ServerProvider = {
+      ...provider,
+      driver: ProviderDriverKind.make("antigravity"),
+      instanceId: ProviderInstanceId.make("antigravity"),
+      version: "1.5.2",
     };
 
     assert.strictEqual(
@@ -96,6 +112,17 @@ describe("provider compatibility", () => {
         .compatibilityAdvisory?.status,
       "supported",
     );
+    assert.strictEqual(
+      applyProviderCompatibility(antigravity, upstream, bundled).compatibilityAdvisory?.status,
+      "broken",
+    );
+    const antigravityAdvisory = applyProviderCompatibility(
+      antigravity,
+      withoutOopOwnedPolicies(upstream),
+      bundled,
+    ).compatibilityAdvisory;
+    assert.strictEqual(antigravityAdvisory?.status, "supported");
+    assert.strictEqual(antigravityAdvisory?.recommendedRange, "=1.5.2");
     assert.deepStrictEqual(withoutOopOwnedPolicies(upstream), [policy]);
   });
 

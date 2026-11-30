@@ -372,3 +372,40 @@ it.layer(NodeServices.layer)("CliTokenManager refresh", (it) => {
     }).pipe(provideTestEnv),
   );
 });
+
+it.layer(NodeServices.layer)("CliTokenManager login", (it) => {
+  it.effect("asks for device authorization when no hosted app is configured", () =>
+    Effect.gen(function* () {
+      const manager = yield* CliTokenManager.make.pipe(
+        Effect.provide(ExternalLauncher.layer),
+        Effect.provideService(
+          ServerSecretStore,
+          ServerSecretStore.of({
+            get: () => Effect.succeedNone,
+            set: () => Effect.die("Unexpected set"),
+            remove: () => Effect.void,
+            create: () => Effect.die("Unexpected create"),
+            getOrCreateRandom: () => Effect.die("Unexpected random request"),
+          }),
+        ),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("Unexpected request")),
+        ),
+      );
+
+      assert.deepEqual(yield* manager.get, { _tag: "HeadlessRequested" });
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              T3CODE_CLERK_PUBLISHABLE_KEY: TEST_ENV.T3CODE_CLERK_PUBLISHABLE_KEY,
+              T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: TEST_ENV.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID,
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+});

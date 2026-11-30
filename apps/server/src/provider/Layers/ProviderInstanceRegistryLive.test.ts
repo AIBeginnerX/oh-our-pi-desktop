@@ -122,6 +122,7 @@ const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings =>
   autoCompactWindow: "",
   claudeAiConnectors: false,
   telemetry: true,
+  errorReporting: false,
   ...overrides,
 });
 

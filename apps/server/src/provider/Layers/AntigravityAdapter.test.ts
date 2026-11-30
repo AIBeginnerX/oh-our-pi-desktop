@@ -76,6 +76,8 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
   readonly holdClose?: boolean;
   readonly holdDispatch?: boolean;
   readonly isShuttingDown?: () => boolean;
+  readonly configOptions?: ReadonlyArray<AcpSchema.SessionConfigOption>;
+  readonly sessionModels?: AcpSchema.SessionModelState;
 }) {
   const runtimeEvents = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const canonicalEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
@@ -104,19 +106,20 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
       ) => Effect.Effect<AcpSchema.RequestPermissionResponse, AcpErrors.AcpError>)
     | undefined;
 
-  const configOptions = (): ReadonlyArray<AcpSchema.SessionConfigOption> => [
-    {
-      id: "model",
-      name: "Model",
-      type: "select",
-      category: "model",
-      currentValue: currentModel,
-      options: [
-        { value: nativeDefault, name: "Gemini test low" },
-        { value: nativeAlternative, name: "Gemini test high" },
-      ],
-    },
-  ];
+  const configOptions = (): ReadonlyArray<AcpSchema.SessionConfigOption> =>
+    options?.configOptions ?? [
+      {
+        id: "model",
+        name: "Model",
+        type: "select",
+        category: "model",
+        currentValue: currentModel,
+        options: [
+          { value: nativeDefault, name: "Gemini test low" },
+          { value: nativeAlternative, name: "Gemini test high" },
+        ],
+      },
+    ];
   const drainEvents = Effect.gen(function* () {
     const acknowledge = yield* Deferred.make<void>();
     yield* Queue.offer(runtimeEvents, { _tag: "EventStreamBarrier", acknowledge });
@@ -161,7 +164,11 @@ const makeHarness = Effect.fn("makeAntigravityAdapterHarness")(function* (option
             protocolVersion: 1,
             agentCapabilities: { sessionCapabilities: { resume: {} } },
           },
-          sessionSetupResult: { sessionId: nativeSessionId, configOptions: configOptions() },
+          sessionSetupResult: {
+            sessionId: nativeSessionId,
+            configOptions: configOptions(),
+            ...(options?.sessionModels ? { models: options.sessionModels } : {}),
+          },
           modelConfigId: "model",
         };
       }),
@@ -661,6 +668,90 @@ it.layer(layer)("AntigravityAdapter", (it) => {
         model: nativeAlternative,
       });
     }),
+  );
+
+  it.effect(
+    "checks exact session models and applies them as model and thinking level on 1.5.2 sessions",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+                { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+                { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+              ],
+            },
+            {
+              id: "thinking_level",
+              name: "Thinking Level",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+                { value: "xhigh", name: "XHigh" },
+              ],
+            },
+          ],
+          sessionModels: {
+            currentModelId: "gemini-4-neon-high",
+            availableModels: [
+              { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+              { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+              { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+              { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+              { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+            ],
+          },
+        });
+        const session = yield* h.adapter.startSession({
+          threadId,
+          cwd: process.cwd(),
+          runtimeMode: "approval-required",
+          modelSelection: { instanceId, model: "claude-opus-5-5-high" },
+        });
+        expect(session.model).toBe("claude-opus-5-5-high");
+
+        const first = yield* h.adapter
+          .sendTurn({
+            threadId,
+            input: "Use a model without thinking levels",
+            modelSelection: { instanceId, model: "gpt-oss-120b-medium" },
+          })
+          .pipe(Effect.forkChild);
+        const prompt = yield* h.nextPrompt;
+
+        const invalidSteer = yield* h.adapter
+          .sendTurn({
+            threadId,
+            input: "Try invented model",
+            modelSelection: { instanceId, model: "gemini-4-carbon-xhigh" },
+          })
+          .pipe(Effect.flip);
+        expect(invalidSteer.message).toContain(
+          "Antigravity model 'gemini-4-carbon-xhigh' is unavailable for this Google account",
+        );
+        expect(h.calls.some((call) => call.startsWith("cancel:"))).toBe(false);
+
+        yield* Deferred.succeed(prompt.result, { stopReason: "end_turn" });
+        yield* Fiber.join(first);
+        expect(h.calls.filter((call) => /^(model|config):/.test(call))).toEqual([
+          "model:claude-opus-5-5",
+          "config:thinking_level=high",
+          "model:gpt-oss-120b-medium",
+        ]);
+      }),
   );
 
   it.effect("rejects an unavailable steer model without cancelling current work", () =>

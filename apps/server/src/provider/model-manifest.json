@@ -130,15 +130,19 @@
     {
       "driver": "antigravity",
       "t3CodeRange": ">=0.0.42",
-      "recommendedRange": "=1.4.0",
+      "recommendedRange": "=1.5.2",
       "ranges": [
         {
-          "range": "=1.4.0",
+          "range": "=1.5.2",
           "status": "supported"
         },
         {
+          "range": "=1.4.0",
+          "status": "graceful"
+        },
+        {
           "range": "=1.1.1",
-          "status": "supported"
+          "status": "graceful"
         }
       ]
     },

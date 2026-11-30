@@ -423,6 +423,7 @@ export type AuthOtherClientSessionsRevokeResult = typeof AuthOtherClientSessions
 
 class EnvironmentMetadataHttpApi extends HttpApiGroup.make("metadata").add(
   HttpApiEndpoint.get("descriptor", "/.well-known/t3/environment", {
+    headers: OptionalBearerHeaders,
     success: ExecutionEnvironmentDescriptor,
   }),
 ) {}

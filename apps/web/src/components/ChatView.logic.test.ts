@@ -86,6 +86,7 @@ import {
   shouldOpenProactivePullRequest,
   shouldRetargetThreadPullRequestPanel,
   shouldOpenProactiveTurnDiff,
+  observeDeviceSessions,
   shouldRenderPreviewMiniPlayer,
   shouldShowBranchMismatchBanner,
   shouldShowPlanFollowUpPrompt,
@@ -237,6 +238,8 @@ describe("floating browser preview", () => {
         target: { ...target, deviceId: "emulator-5554" },
       }),
     ).toBe(true);
+    expect(shouldRenderPreviewMiniPlayer(pixel, null, ["device:nucbox:emulator-5580"])).toBe(false);
+    expect(shouldRenderPreviewMiniPlayer(pixel, null, ["device:other:emulator-5580"])).toBe(true);
     expect(shouldRenderPreviewMiniPlayer(pixel, { id: "device", kind: "device" })).toBe(true);
     expect(
       shouldRenderPreviewMiniPlayer(pixel, {
@@ -246,6 +249,18 @@ describe("floating browser preview", () => {
       }),
     ).toBe(true);
   });
+});
+
+it("does not auto-show a restored Android session after delayed discovery", () => {
+  const update = (previous: Set<string> | undefined, discovered: boolean) =>
+    observeDeviceSessions(previous, [
+      { hostId: "local", deviceId: "android", openedAt: "2026-11-27T13:32:50Z", discovered },
+    ]);
+  const restored = update(undefined, false);
+  expect(update(restored.seen, true).opened.size).toBe(0);
+  const closed = observeDeviceSessions(restored.seen, []);
+  const newSession = update(closed.seen, false);
+  expect(update(newSession.seen, true).opened.has("device:local:android")).toBe(true);
 });
 
 describe("proactive panels", () => {
@@ -2441,10 +2456,12 @@ describe("restorePlanFollowUpComposer", () => {
           diff: "",
         },
       ],
+      pastedTexts: [{ id: "paste-1", text: "pasted\n".repeat(20) }],
       previewAnnotations: [],
     };
     const writePrompt = vi.fn();
     const writeTerminalContexts = vi.fn();
+    const writePastedTexts = vi.fn();
     const writeReviewComments = vi.fn();
     const writePreviewAnnotations = vi.fn();
     const resetCursor = vi.fn();
@@ -2453,6 +2470,7 @@ describe("restorePlanFollowUpComposer", () => {
       snapshot,
       writePrompt,
       writeTerminalContexts,
+      writePastedTexts,
       writeReviewComments,
       writePreviewAnnotations,
       resetCursor,

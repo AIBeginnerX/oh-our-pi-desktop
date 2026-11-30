@@ -285,6 +285,24 @@ describe("Antigravity setup", () => {
     expect(setup.authState).toHaveBeenLastCalledWith({ environmentId, input: { instanceId } });
   });
 
+  it("submits a pasted sign-in code without requiring a URL", async () => {
+    setup.auth = authState({
+      interaction: {
+        type: "credentials",
+        id: "flow-1",
+        fields: [{ name: "code", label: "Code", secret: false }],
+      },
+    });
+    setCallback(renderSetup(), "4/0Abc");
+    submitCallback(renderSetup());
+    await flushPromises();
+
+    expect(setup.completeAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, flowId: "flow-1", callbackUrl: "4/0Abc" },
+    });
+  });
+
   it("coalesces repeated sign-in clicks while start is pending", async () => {
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
     let completeStart: (value: { _tag: "Success"; value: undefined }) => void = () => {

@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  TrimmedNonEmptyString,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
@@ -25,6 +26,21 @@ import { ProjectSkillUsePolicy } from "../skills/ProjectSkillUsePolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
+
+export const REDACTED_ENVIRONMENT_LABEL = TrimmedNonEmptyString.make("OOP");
+
+export function redactEnvironmentDescriptor(
+  descriptor: ExecutionEnvironmentDescriptor,
+): ExecutionEnvironmentDescriptor {
+  return {
+    ...descriptor,
+    label: REDACTED_ENVIRONMENT_LABEL,
+    platform: {
+      os: "unknown",
+      arch: "other",
+    },
+  };
+}
 
 export class ServerEnvironmentIdPersistenceError extends Schema.TaggedError<ServerEnvironmentIdPersistenceError>()(
   "ServerEnvironmentIdPersistenceError",

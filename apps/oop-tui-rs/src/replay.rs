@@ -400,6 +400,8 @@ fn tool_step(a: &Activity, began: Option<i64>) -> Step {
     }
     let status = if a.kind == "tool.denied" {
         s("denied", "거부됨")
+    } else if crate::flow::is_quiet_command_exit(&a.payload) {
+        "exit 1"
     } else if failed {
         s("failed", "실패")
     } else {
@@ -999,6 +1001,79 @@ mod tests {
 
     fn kinds(steps: &[Step]) -> Vec<Kind> {
         steps.iter().map(|s| s.kind).collect()
+    }
+
+    #[test]
+    fn quiet_exit_search_replay_keeps_the_exit_code() {
+        let activity = Activity {
+            kind: "tool.completed".into(),
+            payload: json!({"itemType":"command_execution","status":"failed",
+                "data":{"item":{"command":"rg absent src","exitCode":1}}}),
+            ..Default::default()
+        };
+        assert!(
+            tool_step(&activity, None)
+                .facts
+                .contains(&("Status", "exit 1".into()))
+        );
+    }
+
+    #[test]
+    fn quiet_exit_replay_preserves_bracket_search_outcomes_after_reload() {
+        for (data, expected) in [
+            (
+                json!({"quietExit": true, "item": {
+                    "command": "/bin/bash -lc 'grep -F [ /dev/null'", "exitCode": 1}}),
+                "exit 1",
+            ),
+            (
+                json!({"quietExit": true, "item": {
+                    "command": "grep -F [ /dev/null", "exitCode": 1}}),
+                "exit 1",
+            ),
+            (
+                json!({"quietExit": false, "item": {
+                    "command": "grep -F [ /dev/null", "exitCode": 1}}),
+                "failed",
+            ),
+            (
+                json!({"quietExit": false, "item": {
+                    "command": "grep -F [abc /dev/null", "exitCode": 1}}),
+                "failed",
+            ),
+            (
+                json!({"quietExit": true, "item": {"command": "/bin/zsh -lc 'grep a[ /dev/null'"}}),
+                "failed",
+            ),
+            (
+                json!({"quietExit": true, "item": {"command": "rg absent src",
+                    "aggregatedOutput": "zsh:1: bad pattern: a["}}),
+                "failed",
+            ),
+            (
+                json!({"quietExit": true, "command": "rg absent src"}),
+                "exit 1",
+            ),
+        ] {
+            let mut snapshot = thread_json("completed");
+            snapshot["activities"] = json!([{
+                "id": "search", "kind": "tool.completed", "summary": "Ran",
+                "turnId": "turn-2", "createdAt": "2026-01-01T00:01:05.000Z",
+                "payload": {"itemType": "command_execution", "status": "failed", "data": data}
+            }]);
+            let replay = steps(&serde_json::from_value(snapshot).unwrap()).unwrap();
+            let search = replay.iter().find(|step| step.kind == Kind::Tool).unwrap();
+            let status = if expected == "failed" {
+                s("failed", "실패")
+            } else {
+                expected
+            };
+            assert!(
+                search.facts.contains(&(s("Status", "상태"), status.into())),
+                "{data}: {:?}",
+                search.facts
+            );
+        }
     }
 
     #[test]

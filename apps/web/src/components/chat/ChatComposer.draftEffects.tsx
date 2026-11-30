@@ -17,6 +17,8 @@ import {
 } from "../../composerDraftStore";
 import { type RetainedAttachmentContextPayloads } from "./composerContextUndo";
 import { type TerminalContextDraft } from "../../lib/terminalContext";
+import type { ComposerPastedText } from "../../composerDraftStore";
+import { expandPastedTextReferences } from "~/lib/composerContextRecords";
 import {
   shouldUseCompactComposerPrimaryActions,
   shouldUseCompactComposerFooter,
@@ -66,6 +68,7 @@ export function useComposerDraftEffects(args: {
   composerMenuItems: ComposerCommandItem[];
   composerMenuOpen: boolean;
   composerMenuSearchKey: string | null;
+  composerPastedTexts: ComposerPastedText[];
   composerPreviewAnnotations: PreviewAnnotationPayload[];
   composerReviewComments: ReviewCommentContext[];
   composerScrollGestureRef: RefObject<ComposerScrollGestureState>;
@@ -115,6 +118,7 @@ export function useComposerDraftEffects(args: {
     composerMenuItems,
     composerMenuOpen,
     composerMenuSearchKey,
+    composerPastedTexts,
     composerPreviewAnnotations,
     composerReviewComments,
     composerScrollGestureRef,
@@ -153,11 +157,13 @@ export function useComposerDraftEffects(args: {
 
   useEffect(() => {
     if (composerSubmissionError === null) return;
-    const nextError = getComposerPromptLengthValidationMessage(prompt);
+    const nextError = getComposerPromptLengthValidationMessage(
+      expandPastedTextReferences(prompt, composerPastedTexts),
+    );
     if (nextError !== composerSubmissionError) {
       setComposerSubmissionError(nextError);
     }
-  }, [composerSubmissionError, prompt]);
+  }, [composerPastedTexts, composerSubmissionError, prompt]);
 
   useEffect(() => {
     setProviderInputSubmissionError(null);
@@ -416,9 +422,11 @@ export function useComposerDraftEffects(args: {
    */
   const removedContextPayloadsRef = useRef<{
     terminals: Map<string, TerminalContextDraft>;
+    pastedTexts: Map<string, ComposerPastedText>;
     reviewComments: Map<string, ReviewCommentContext>;
   }>({
     terminals: new Map(),
+    pastedTexts: new Map(),
     reviewComments: new Map(),
   });
   const reconcileProjectMemoryFromPrompt =

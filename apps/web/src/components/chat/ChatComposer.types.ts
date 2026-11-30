@@ -21,6 +21,7 @@ import { type ComposerSubmissionIntent } from "../../composer-logic";
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerPastedText,
   type ComposerProjectMemoryReference,
   type DraftId,
 } from "../../composerDraftStore";
@@ -87,6 +88,7 @@ export interface ChatComposerHandle {
     images: ComposerImageAttachment[];
     files: ComposerFileAttachment[];
     terminalContexts: TerminalContextDraft[];
+    pastedTexts: ComposerPastedText[];
     previewAnnotations: PreviewAnnotationPayload[];
     reviewComments: ReviewCommentContext[];
     projectMemoryReferences: ReadonlyArray<ComposerProjectMemoryReference>;

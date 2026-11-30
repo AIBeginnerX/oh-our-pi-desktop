@@ -1,5 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ORCHESTRATION_PROTOCOL_VERSION, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ExecutionEnvironmentDescriptor,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  ProviderDriverKind,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -506,4 +512,38 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       }
     }),
   );
+});
+
+it("redacts label and platform while preserving identity, version, protocol, and capabilities", () => {
+  const full: ExecutionEnvironmentDescriptor = {
+    environmentId: EnvironmentId.make("env-123"),
+    label: TrimmedNonEmptyString.make("Alice's MacBook Pro"),
+    platform: {
+      os: "darwin",
+      arch: "arm64",
+      machine: "laptop",
+    },
+    serverVersion: TrimmedNonEmptyString.make("1.2.3"),
+    orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+    capabilities: {
+      repositoryIdentity: true,
+      connectionProbe: true,
+    },
+  };
+
+  const redacted = ServerEnvironment.redactEnvironmentDescriptor(full);
+  const decoded = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor)(redacted);
+
+  expect(decoded).toEqual({
+    environmentId: full.environmentId,
+    label: "OOP",
+    platform: {
+      os: "unknown",
+      arch: "other",
+    },
+    serverVersion: full.serverVersion,
+    orchestrationProtocolVersion: full.orchestrationProtocolVersion,
+    capabilities: full.capabilities,
+  });
+  expect("machine" in redacted.platform).toBe(false);
 });

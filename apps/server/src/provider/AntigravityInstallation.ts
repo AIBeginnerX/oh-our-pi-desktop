@@ -7,6 +7,8 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
+import { compareSemverVersions } from "@t3tools/shared/semver";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -24,6 +26,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -44,6 +47,8 @@ import {
 const DRIVER = ProviderDriverKind.make("antigravity");
 const DOWNLOAD_TIMEOUT = "45 minutes";
 const VALIDATION_TIMEOUT = "90 seconds";
+const CLI_VERSION_TIMEOUT = "10 seconds";
+const MINIMUM_CLI_VERSION = "1.5.0";
 const FREE_SPACE_MARGIN = 256 * 1024 * 1024;
 const RECORD_MAX_BYTES = 8 * 1024;
 const RELEASE_RECORD = ".install-complete.json";
@@ -77,7 +82,8 @@ const isInstallationError = Schema.is(AntigravityInstallationError);
 
 export interface AntigravityExecutable {
   readonly executablePath: string;
-  readonly harnessPath: string;
+  /** Null for the official `agy` CLI, which embeds the harness and runs as `agy acp`. */
+  readonly harnessPath: string | null;
   readonly source: "override" | "managed" | "path";
   readonly version: string | null;
   readonly managedVersionDirectory: string | null;
@@ -141,6 +147,13 @@ function executableNames(platform: NodeJS.Platform) {
   return platform === "win32"
     ? { executable: "agy_acp_server.exe", harness: "localharness_external.exe" }
     : { executable: "agy_acp_server.par", harness: "localharness_external" };
+}
+
+/** The official CLI serves ACP itself (`agy acp`), so it has no `localharness_external` sibling. */
+function isAntigravityCli(...candidates: ReadonlyArray<string>) {
+  return candidates.some((candidate) =>
+    /^agy(?:\.(?:exe|cmd|bat))?$/iu.test(candidate.split(/[\\/]/u).at(-1) ?? ""),
+  );
 }
 
 function isRunning(state: ProviderInstallState) {
@@ -363,15 +376,78 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     } satisfies AntigravityExecutable;
   });
 
+  const cliVersions = new Map<string, { fingerprint: string; version: string | null }>();
+  /** Asks the CLI once per file on disk. Null when it does not answer with a version. */
+  const cliVersion = Effect.fn("AntigravityInstallation.cliVersion")(function* (
+    candidate: string,
+    executablePath: string,
+    processEnvironment: NodeJS.ProcessEnv,
+  ) {
+    const info = yield* fs.stat(executablePath);
+    const fingerprint = `${executablePath}:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime()}`;
+    const cached = cliVersions.get(candidate);
+    if (cached?.fingerprint === fingerprint) return cached.version;
+    const version = yield* Effect.gen(function* () {
+      // Asking for the version must not let the CLI replace itself.
+      const env = { ...processEnvironment, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+      const resolved = yield* resolveSpawnCommand(candidate, ["--version"], {
+        env,
+        extendEnv: false,
+      }).pipe(Effect.provideService(HostProcessPlatform, platform));
+      const child = yield* spawner.spawn(
+        ChildProcess.make(resolved.command, resolved.args, {
+          shell: resolved.shell,
+          env,
+          extendEnv: false,
+        }),
+      );
+      const [output] = yield* Effect.all(
+        [
+          child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+          child.stderr.pipe(Stream.runDrain),
+          child.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+      return /\d+\.\d+\.\d+/u.exec(output)?.[0] ?? null;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout(CLI_VERSION_TIMEOUT),
+      Effect.orElseSucceed(() => null),
+    );
+    // An unanswered check is remembered too, so status checks do not start the CLI each time.
+    cliVersions.set(candidate, { fingerprint, version });
+    return version;
+  });
+
   const fromExternal = Effect.fn("AntigravityInstallation.fromExternal")(function* (
     candidate: string,
     source: "override" | "path",
+    processEnvironment = environment,
   ) {
     if (!(yield* executableFile(candidate))) return null;
     const executablePath = yield* fs.realPath(candidate);
     const directory = path.dirname(executablePath);
     const harnessPath = path.join(directory, names.harness);
-    if (!(yield* executableFile(harnessPath))) return null;
+    if (!(yield* executableFile(harnessPath))) {
+      // Only a chosen Binary path selects the CLI. PATH discovery keeps finding the server alone.
+      if (source !== "override" || !isAntigravityCli(candidate, executablePath)) return null;
+      const version = yield* cliVersion(candidate, executablePath, processEnvironment);
+      if (version !== null && compareSemverVersions(version, MINIMUM_CLI_VERSION) < 0) {
+        return yield* installationError(
+          "resolve",
+          `Antigravity CLI ${version} is too old. Update it to 1.5 or newer.`,
+        );
+      }
+      // Keep launcher symlinks intact: version-manager shims dispatch by their invoked name.
+      return {
+        executablePath: candidate,
+        harnessPath: null,
+        source,
+        version,
+        managedVersionDirectory: null,
+      } satisfies AntigravityExecutable;
+    }
     const realVersions = yield* fs.realPath(versionsDirectory).pipe(Effect.option);
     if (
       Option.isSome(realVersions) &&
@@ -411,14 +487,19 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         const candidates =
           path.isAbsolute(override) || override.includes("/") || override.includes("\\")
             ? [path.resolve(override)]
-            : pathCandidates(override, processEnvironment);
+            : pathCandidates(override, processEnvironment).flatMap((candidate) =>
+                // Windows installs a bare `agy` under a launcher extension.
+                platform === "win32" && override.toLowerCase() === "agy"
+                  ? [".exe", ".cmd", ".bat"].map((extension) => `${candidate}${extension}`)
+                  : [candidate],
+              );
         for (const candidate of candidates) {
-          const selected = yield* fromExternal(candidate, "override");
+          const selected = yield* fromExternal(candidate, "override", processEnvironment);
           if (selected) return selected;
         }
         return yield* installationError(
           "resolve",
-          "The custom Antigravity executable or its localharness_external sibling is missing or not executable.",
+          "The custom Antigravity executable is missing or not executable, or it needs a localharness_external sibling. The agy CLI does not.",
         );
       }
       if (yield* fs.exists(activePath)) {
