@@ -105,6 +105,50 @@ function storageCleanupActivityAt(thread: OrchestrationThreadShell): number {
   );
 }
 
+// Stored paths may outlive their checkout. Resolve the existing prefix for identity checks.
+const canonicalPath = Effect.fn("StorageCleanup.canonicalPath")(function* (value: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let current = path.resolve(value);
+  const suffix: string[] = [];
+  while (true) {
+    const resolved = yield* fs.realPath(current).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (resolved !== null) return path.join(resolved, ...suffix.reverse());
+    const parent = path.dirname(current);
+    if (parent === current) return yield* fs.realPath(current);
+    suffix.push(path.basename(current));
+    current = parent;
+  }
+});
+
+// Accept aliases above the cleanup root, but never follow a link below it.
+export const resolveCleanupCandidate = Effect.fn("StorageCleanup.resolveCleanupCandidate")(
+  function* (root: string, realRoot: string, candidate: string) {
+    const path = yield* Path.Path;
+    const resolved = yield* canonicalPath(candidate);
+    const relative = path.relative(realRoot, resolved);
+    if (
+      !relative ||
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    )
+      return null;
+    const original = path.resolve(candidate);
+    if (original === resolved || original === path.resolve(root, relative)) return resolved;
+    // Other clients may have recorded a different alias for the same parent.
+    let prefix = original;
+    for (const _ of relative.split(path.sep)) prefix = path.dirname(prefix);
+    if (path.relative(prefix, original) !== relative) return null;
+    return (yield* canonicalPath(prefix)) === realRoot ? resolved : null;
+  },
+);
+
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const settingsService = yield* Settings.ServerSettingsService;
@@ -134,19 +178,21 @@ export const make = Effect.gen(function* () {
       !path.isAbsolute(relative)
     );
   };
-  const hasTerminal = (worktreePath: string) =>
-    [...liveTerminals.values()]
-      .flatMap((entries) => [...entries.values()])
-      .some((terminal) => {
-        if (terminal.status !== "starting" && terminal.status !== "running") return false;
-        const cwd = path.resolve(terminal.cwd);
-        return (
-          (terminal.worktreePath !== null &&
-            path.resolve(terminal.worktreePath) === worktreePath) ||
-          cwd === worktreePath ||
-          inside(worktreePath, cwd)
-        );
-      });
+  const hasTerminal = Effect.fn("StorageCleanup.hasTerminal")(function* (worktreePath: string) {
+    for (const entries of liveTerminals.values()) {
+      for (const terminal of entries.values()) {
+        if (terminal.status !== "starting" && terminal.status !== "running") continue;
+        if (
+          terminal.worktreePath !== null &&
+          (yield* canonicalPath(terminal.worktreePath)) === worktreePath
+        )
+          return true;
+        const cwd = yield* canonicalPath(terminal.cwd);
+        if (cwd === worktreePath || inside(worktreePath, cwd)) return true;
+      }
+    }
+    return false;
+  });
 
   const readThreads = Effect.fn("StorageCleanup.readThreads")(function* () {
     const active = yield* snapshots.getShellSnapshot();
@@ -160,11 +206,7 @@ export const make = Effect.gen(function* () {
     projects: ReadonlyArray<{ readonly workspaceRoot: string }>,
   ) {
     for (const project of projects) {
-      const projectPath = path.resolve(project.workspaceRoot);
-      if (projectPath === worktreePath || inside(worktreePath, projectPath)) return true;
-      const realPath = yield* fs
-        .realPath(projectPath)
-        .pipe(Effect.orElseSucceed(() => projectPath));
+      const realPath = yield* canonicalPath(project.workspaceRoot);
       if (realPath === worktreePath || inside(worktreePath, realPath)) return true;
     }
     return false;
@@ -207,16 +249,16 @@ export const make = Effect.gen(function* () {
       const project = deleted
         ? { workspaceRoot: thread.workspaceRoot }
         : snapshot.projects.find((entry) => entry.id === thread.projectId);
-      if (
-        project === undefined ||
-        (!deleted && !storageCleanupThreadIdle(thread, now)) ||
-        hasTerminal(worktreePath)
-      )
-        continue;
+      if (project === undefined || (!deleted && !storageCleanupThreadIdle(thread, now))) continue;
       yield* Effect.gen(function* () {
-        if (!inside(root, worktreePath) || !(yield* fs.exists(worktreePath))) return;
-        if ((yield* fs.realPath(worktreePath)) !== worktreePath) return;
-        if (yield* containsProjectRoot(worktreePath, [project, ...snapshot.projects])) return;
+        const realWorktree = yield* resolveCleanupCandidate(
+          config.worktreesDir,
+          root,
+          worktreePath,
+        );
+        if (realWorktree === null || !(yield* fs.exists(worktreePath))) return;
+        if (yield* hasTerminal(realWorktree)) return;
+        if (yield* containsProjectRoot(realWorktree, [project, ...snapshot.projects])) return;
         // A linked worktree has a .git file. Never remove a main checkout.
         if ((yield* fs.stat(path.join(worktreePath, ".git"))).type !== "File") return;
         const status = yield* git.statusDetailsLocal(worktreePath);
@@ -283,12 +325,16 @@ export const make = Effect.gen(function* () {
         // Re-read after Git/host calls so a queued turn, resumed session or new
         // thread sharing this path cancels the removal.
         const latestSnapshot = yield* readThreads();
-        if (yield* containsProjectRoot(worktreePath, [project, ...latestSnapshot.projects])) return;
-        const latest = latestSnapshot.threads.filter(
-          (entry) =>
-            entry.worktreePath !== null && path.resolve(entry.worktreePath) === worktreePath,
-        );
-        if (hasTerminal(worktreePath)) return;
+        if (yield* containsProjectRoot(realWorktree, [project, ...latestSnapshot.projects])) return;
+        const latest = [];
+        for (const entry of latestSnapshot.threads) {
+          if (
+            entry.worktreePath !== null &&
+            (yield* canonicalPath(entry.worktreePath)) === realWorktree
+          )
+            latest.push(entry);
+        }
+        if (yield* hasTerminal(realWorktree)) return;
         if (deleted) {
           if (
             latest.length > 0 ||
@@ -298,17 +344,14 @@ export const make = Effect.gen(function* () {
             return;
           // A failed session stop is logged by the deletion reactor. Its drain
           // alone is not proof that a provider released this checkout.
-          if (
-            (yield* providers.listSessions()).some(
-              (session) =>
-                session.status !== "closed" &&
-                (session.threadId === thread.id ||
-                  (session.cwd !== undefined &&
-                    (path.resolve(session.cwd) === worktreePath ||
-                      inside(worktreePath, path.resolve(session.cwd))))),
-            )
-          )
-            return;
+          for (const session of yield* providers.listSessions()) {
+            if (session.status === "closed") continue;
+            if (session.threadId === thread.id) return;
+            if (session.cwd !== undefined) {
+              const cwd = yield* canonicalPath(session.cwd);
+              if (cwd === realWorktree || inside(realWorktree, cwd)) return;
+            }
+          }
         } else if (
           latest.length !== 1 ||
           latest[0]!.id !== thread.id ||
@@ -352,6 +395,7 @@ export const make = Effect.gen(function* () {
           )
         )
           return;
+        if ((yield* fs.realPath(worktreePath)) !== realWorktree) return;
         yield* git.removeWorktree({ cwd: project.workspaceRoot, path: worktreePath, force: false });
         yield* gitManager.invalidateStatus(project.workspaceRoot);
         // Preserve branch and path: ProviderCommandReactor recreates the checkout
@@ -374,13 +418,18 @@ export const make = Effect.gen(function* () {
   ) {
     if (days === null || !(yield* fs.exists(root))) return;
     const realRoot = yield* fs.realPath(root);
-    if (realRoot !== path.resolve(root)) return;
+    if (realRoot !== path.join(yield* fs.realPath(path.dirname(root)), path.basename(root))) return;
     const visit = Effect.fn("StorageCleanup.visitFiles")(function* (
       directory: string,
-    ): Effect.fn.Return<void, PlatformError | ServerSettingsError> {
+    ): Effect.fn.Return<
+      void,
+      PlatformError | ServerSettingsError,
+      FileSystem.FileSystem | Path.Path
+    > {
       for (const name of yield* fs.readDirectory(directory)) {
         const target = path.join(directory, name);
-        if ((yield* fs.realPath(target)) !== target || !inside(realRoot, target)) continue;
+        const realTarget = yield* resolveCleanupCandidate(root, realRoot, target);
+        if (realTarget === null) continue;
         const stat = yield* fs.stat(target);
         if (stat.type === "Directory" && rotatedLogs) {
           yield* visit(target);
@@ -390,12 +439,12 @@ export const make = Effect.gen(function* () {
             const current = (yield* settingsService.getSettings).storageCleanup;
             if ((rotatedLogs ? current.logsAfterDays : current.browserArtifactsAfterDays) !== days)
               return;
-            yield* fs.remove(target);
+            if ((yield* fs.realPath(target)) === realTarget) yield* fs.remove(realTarget);
           }
         }
       }
     });
-    yield* visit(realRoot);
+    yield* visit(root);
   });
 
   const sweep = Effect.fn("StorageCleanup.sweep")(function* () {

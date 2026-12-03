@@ -137,6 +137,19 @@ describe("device setup guidance", () => {
     expect(platformSetupStatus(deviceState(), "android").message).toContain("Device Manager");
   });
 
+  it("explains how to create an iPhone on a ready remote Mac when the local host failed", () => {
+    const local = deviceState().hosts[0]!;
+    const state = deviceState({
+      hosts: [local, { ...local, kind: "ssh", id: "mac", label: "Remote Mac" }],
+      hostStatus: "failed",
+      hostStatuses: { local: { status: "failed" }, mac: { status: "ready" } },
+    });
+    expect(platformSetupStatus(state, "ios")).toMatchObject({
+      ready: false,
+      message: expect.stringContaining("create an iPhone"),
+    });
+  });
+
   it("preserves a specific missing-tool explanation from the server", () => {
     const state = deviceState({
       hosts: [

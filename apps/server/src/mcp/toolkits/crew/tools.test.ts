@@ -29,3 +29,15 @@ describe("crew tool schemas: size", () => {
     assert.throws(() => Schema.decodeUnknownSync(delegate)({ ...input, size: "tiny" }));
   });
 });
+
+describe("crew tool schemas: doNot", () => {
+  const delegate = CrewToolkit.tools.crew_delegate.parametersSchema;
+  const input = { role: "worker", task: "Do it" };
+
+  it("takes a list of strings, and leaves bounding to the server", () => {
+    const doNot = Array.from({ length: 12 }, () => "x".repeat(500));
+    assert.deepStrictEqual(Schema.decodeUnknownSync(delegate)({ ...input, doNot }).doNot, doNot);
+    assert.isUndefined(Schema.decodeUnknownSync(delegate)(input).doNot);
+    assert.throws(() => Schema.decodeUnknownSync(delegate)({ ...input, doNot: "no" }));
+  });
+});

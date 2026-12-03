@@ -19,6 +19,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -62,7 +64,11 @@ function shellQuote(value: string): string {
 }
 
 const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
-  options: { readonly config?: Partial<AntigravitySettings>; readonly enabled?: boolean } = {},
+  options: {
+    readonly config?: Partial<AntigravitySettings>;
+    readonly rejectLoginWrite?: boolean;
+    readonly enabled?: boolean;
+  } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -228,6 +234,21 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         environment,
         handle,
       });
+      if (options.rejectLoginWrite && command.args.includes("--login")) {
+        return {
+          ...handle,
+          stdin: Sink.forEach(() =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "ChildProcess",
+                method: "write",
+                description: "Closed stdin",
+              }),
+            ),
+          ),
+        };
+      }
       return handle;
     }),
   );
@@ -588,6 +609,34 @@ it.layer(testLayer)("AntigravityDriver", (it) => {
         );
         expect(yield* fs.exists(directories.runtimeTemp)).toBe(false);
         expect(yield* fs.exists(legacyRoot)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "fails sign-in and closes the CLI when stdin rejects the code",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ config: { binaryPath: "agy" }, rejectLoginWrite: true });
+        h.controls.selected = h.cli;
+        const auth = h.instance.auth!;
+        const owner = "driver-test-client";
+        const started = yield* auth.start(owner);
+        const phase = (name: string) =>
+          auth.subscribe(owner).pipe(
+            Stream.filter((state) => state.phase === name),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        yield* phase("waiting");
+        const error = yield* auth
+          .complete(owner, {
+            flowId: started.flowId!,
+            callbackUrl: "fixture-code",
+          })
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("ProviderSetupError");
+        yield* phase("failed");
+        yield* h.assertClosed;
       }).pipe(Effect.scoped),
   );
 

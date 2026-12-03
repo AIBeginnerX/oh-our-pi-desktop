@@ -13,6 +13,7 @@ import {
   type ProviderRuntimeEvent,
   type ProviderRuntimeTurnStatus,
   type ThreadTokenUsageSnapshot,
+  USAGE_LIMIT_ERROR_CODE,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -393,7 +394,11 @@ export const makeClaudeRuntimeEmitters = (deps: makeClaudeRuntimeEmittersDeps) =
     context: ClaudeSessionContext,
     message: string,
     cause?: unknown,
-    options?: { readonly target: ClaudeTurnState | undefined },
+    options?: {
+      readonly target: ClaudeTurnState | undefined;
+      /** Marks a turn a usage limit stopped; `resetsAt` is ISO and only with a known reset. */
+      readonly usageLimit?: { readonly resetsAt?: string };
+    },
   ) {
     if (cause !== undefined) {
       void cause;
@@ -412,6 +417,12 @@ export const makeClaudeRuntimeEmitters = (deps: makeClaudeRuntimeEmittersDeps) =
       payload: {
         message,
         class: "provider_error",
+        ...(options?.usageLimit
+          ? {
+              code: USAGE_LIMIT_ERROR_CODE,
+              ...(options.usageLimit.resetsAt ? { resetsAt: options.usageLimit.resetsAt } : {}),
+            }
+          : {}),
         ...(cause !== undefined ? { detail: cause } : {}),
       },
       providerRefs: nativeProviderRefs(context),

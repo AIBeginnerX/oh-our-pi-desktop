@@ -126,6 +126,7 @@ import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletion
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
 import * as ThreadGoalReactor from "./orchestration/ThreadGoalReactor.ts";
 import * as PullRequestAutoFixReactor from "./orchestration/PullRequestAutoFixReactor.ts";
+import * as ThreadLimitResumeReactor from "./orchestration/ThreadLimitResumeReactor.ts";
 import * as ThreadPlanContinuationReactor from "./orchestration/ThreadPlanContinuationReactor.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
@@ -334,6 +335,7 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ThreadGoalReactor.layer),
   Layer.provideMerge(PullRequestAutoFixReactor.layer),
   Layer.provideMerge(ThreadPlanContinuationReactor.layer),
+  Layer.provideMerge(ThreadLimitResumeReactor.layer),
   Layer.provideMerge(PullRequestSyncReactor.layer),
   Layer.provideMerge(ThreadPullRequestReactor.layer),
   Layer.provideMerge(AgentAwarenessRelay.layer.pipe(Layer.provide(ServerSecretStore.layer))),

@@ -12,6 +12,7 @@ import {
   ThreadId,
   TurnId,
   type CrewThreadOverride,
+  OrchestrationEvent,
   type OrchestrationCommand,
   type OrchestrationThreadActivity,
   ComposerContextId,
@@ -25,8 +26,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -58,8 +61,12 @@ import {
   CrewTaskRecoveryJson,
   CrewTaskRecoveryState,
 } from "./crewRecoveryState.ts";
-import { ORPHANED_PROVIDER_SESSION_ERROR } from "../orphanedProviderSession.ts";
-import { STOPPED_ON_REQUEST } from "./crewTaskRecord.ts";
+import {
+  INTERRUPTED_WORK_ERROR,
+  ORPHANED_PROVIDER_SESSION_ERROR,
+} from "../orphanedProviderSession.ts";
+import { STOPPED_ON_REQUEST, RESULT_TEXT_LIMIT } from "./crewTaskRecord.ts";
+import { auditVerdict, clipCrewReport } from "./crewLogic.ts";
 
 const NOW = IsoDateTime.make("2026-10-24T00:00:00.000Z");
 const LEAD = ThreadId.make("lead-1");
@@ -127,6 +134,34 @@ const finishedTask: typeof CrewTaskRecoveryState.Type = {
   auditState: "none",
 };
 
+const usageActivity = (turnId: TurnId): OrchestrationThreadActivity => ({
+  id: EventId.make("proof-usage"),
+  tone: "info",
+  kind: "owned-usage",
+  summary: "usage",
+  turnId,
+  createdAt: NOW,
+  payload: {
+    v: 1,
+    scope: "main-turn",
+    source: {
+      driver: "claudeAgent",
+      instanceId: "claudeAgent",
+      turnId,
+      runtimeEventId: "usage-event",
+      nativeConversationId: null,
+    },
+    terminal: "completed",
+    usage: {
+      usageScope: "main_agent",
+      hasSubagents: false,
+      usageStatus: "complete",
+      inputTokens: 1,
+      outputTokens: 1,
+    },
+  },
+});
+
 const decodeTaskRecovery = Schema.decodeEffect(CrewTaskRecoveryJson);
 
 const makeHarness = Effect.gen(function* () {
@@ -159,8 +194,12 @@ const makeHarness = Effect.gen(function* () {
   const leadMessage = yield* Ref.make<OrchestrationThread["messages"][number] | null>(null);
   const leadMemoryHold = yield* Ref.make(false);
   const dispatched = yield* Queue.unbounded<OrchestrationCommand>();
+  // Domain events a test feeds the service, such as a lead turn's finished diff.
+  const domainEvents = yield* Queue.unbounded<OrchestrationEvent>();
   const workerTurns = yield* Ref.make<ReadonlyArray<ProjectionTurn>>([]);
   const keepRunning = { current: false };
+  /** The workspace the lead thread reports; null leaves audits without a directory. */
+  const leadWorktree = { current: null as string | null };
   const slowCollection = yield* Ref.make(false);
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
   // Snapshots of crew member threads by id, for tests that need what a member's thread showed.
@@ -267,7 +306,7 @@ const makeHarness = Effect.gen(function* () {
                             assistantMessageId: null,
                           },
                         }
-                      : { ...lead, crew },
+                      : { ...lead, crew, worktreePath: leadWorktree.current },
                   ),
           ),
         ),
@@ -285,7 +324,7 @@ const makeHarness = Effect.gen(function* () {
             ),
     }),
     Layer.mock(OrchestrationEngineService)({
-      subscribeDomainEvents: Effect.succeed(Stream.never),
+      subscribeDomainEvents: Effect.succeed(Stream.fromQueue(domainEvents)),
       dispatch: (command) =>
         Effect.gen(function* () {
           yield* Ref.update(commands, (previous) => [...previous, command]);
@@ -378,6 +417,7 @@ const makeHarness = Effect.gen(function* () {
     });
   return {
     keepRunning,
+    leadWorktree,
     slowCollection,
     store,
     pendingReads,
@@ -394,6 +434,7 @@ const makeHarness = Effect.gen(function* () {
     leadMessage,
     leadMemoryHold,
     dispatched,
+    domainEvents,
     workerTurns,
     workerDetails,
     workerSessions,
@@ -584,6 +625,117 @@ describe("Crew service restart delivery", () => {
         yield* service.close;
       }).pipe(Effect.scoped, Effect.provide(testLayers)),
   );
+
+  describe("a review loop that ends on a limit", () => {
+    const followUpText = (round: number, fixes: number) =>
+      `<oop_crew_follow_up round="${round}" fixes="${fixes}">follow-up</oop_crew_follow_up>`;
+    const review = (blocking: boolean) =>
+      `Verdict: ${blocking ? "needs changes" : "approve"}\n\`\`\`json\n${JSON.stringify({
+        verdict: blocking ? "needs changes" : "approve",
+        summary: "x",
+        findings: blocking
+          ? [
+              {
+                severity: "P1",
+                confidence: 0.9,
+                title: "Breaks login",
+                proven: true,
+                level: "ran",
+                evidence: "login.test.ts fails",
+              },
+            ]
+          : [],
+      })}\n\`\`\``;
+    const cappedNotes = (commands: ReadonlyArray<OrchestrationCommand>) =>
+      commands.flatMap((command) =>
+        command.type === "thread.activity.append" && command.activity.kind === "crew.audit-capped"
+          ? [command.activity]
+          : [],
+      );
+
+    it.effect.each([
+      { name: "fix rounds", round: 2, fixes: 2, limit: "fix-rounds", count: 2, max: 2 },
+      { name: "follow-up turns", round: 4, fixes: 0, limit: "follow-ups", count: 4, max: 4 },
+    ])("is recorded once for the $name limit, and not again after a restart", (hit) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadMessage, {
+          id: MessageId.make("lead-follow-up"),
+          role: "user",
+          text: followUpText(hit.round, hit.fixes),
+          turnId: TurnId.make("lead-turn"),
+          streaming: false,
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+        yield* harness.seedTask({
+          ...finishedTask,
+          taskId: "audit-1",
+          role: "auditor",
+          ended: false,
+          auditState: "none",
+          report: { taskId: "audit-1", role: "auditor", status: "completed", result: review(true) },
+        });
+        const first = yield* harness.start;
+        yield* first.crew.wait({ threadId: LEAD, taskIds: ["audit-1"] });
+        const notes = cappedNotes(yield* Ref.get(harness.commands));
+        assert.equal(notes.length, 1);
+        assert.include(notes[0]!.summary, "stopped at its limit");
+        assert.include(notes[0]!.summary, `${hit.count} of ${hit.max}`);
+        assert.deepEqual(notes[0]!.payload, {
+          crewRole: "auditor",
+          limit: hit.limit,
+          count: hit.count,
+          max: hit.max,
+        });
+        const states = yield* Effect.forEach(yield* harness.store.readTasks, (row) =>
+          decodeTaskRecovery(row.record_json),
+        );
+        assert.equal(states.find((state) => state.taskId === "audit-1")?.auditState, "skipped");
+        yield* first.close;
+        const second = yield* harness.start;
+        assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 1);
+        yield* second.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    it.effect.each([
+      { name: "an approval at the limit", result: review(false), round: 2, fixes: 2 },
+      {
+        name: "a needs-changes review that still has a fix round",
+        result: review(true),
+        round: 1,
+        fixes: 1,
+      },
+    ])("is not recorded for $name", (input) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadMessage, {
+          id: MessageId.make("lead-follow-up"),
+          role: "user",
+          text: followUpText(input.round, input.fixes),
+          turnId: TurnId.make("lead-turn"),
+          streaming: false,
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+        yield* harness.seedTask({
+          ...finishedTask,
+          taskId: "audit-1",
+          role: "auditor",
+          ended: false,
+          auditState: "none",
+          report: { taskId: "audit-1", role: "auditor", status: "completed", result: input.result },
+        });
+        const service = yield* harness.start;
+        yield* service.crew.wait({ threadId: LEAD, taskIds: ["audit-1"] });
+        assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 0);
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  });
 
   it.effect("hands a result that finished after the crew went off on as plain information", () =>
     Effect.gen(function* () {
@@ -823,77 +975,111 @@ describe("Crew service restart delivery", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayers)),
   );
 
-  it.effect("recovers a member orphaned by the restart as failed, not stopped", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const workerId = ThreadId.make("worker-orphan");
-      yield* harness.seedTask({
-        ...finishedTask,
-        report: null,
-        ended: false,
-        attempts: [
+  for (const scenario of [
+    {
+      name: "an orphaned session",
+      sameTurn: true,
+      reason: ORPHANED_PROVIDER_SESSION_ERROR,
+      turnState: "interrupted",
+      outcome: "failed",
+      board: "failed",
+    },
+    {
+      name: "a tool interrupted by a restart",
+      sameTurn: true,
+      reason: INTERRUPTED_WORK_ERROR,
+      turnState: "error",
+      outcome: "interrupted",
+      board: "stopped",
+    },
+    {
+      name: "a failed turn followed by a later restart",
+      sameTurn: false,
+      reason: INTERRUPTED_WORK_ERROR,
+      turnState: "error",
+      outcome: "failed",
+      board: "failed",
+    },
+  ] as const) {
+    it.effect(`recovers ${scenario.name} as ${scenario.outcome}`, () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const workerId = ThreadId.make("worker-orphan");
+        const turnId = scenario.sameTurn ? lead.latestTurn!.turnId : TurnId.make("older-turn");
+        yield* harness.seedTask({
+          ...finishedTask,
+          report: null,
+          ended: false,
+          attempts: [
+            {
+              model: "worker-model",
+              threadId: workerId,
+              messageId: MessageId.make("orphan-request"),
+            },
+          ],
+        });
+        yield* Ref.set(harness.workerTurns, [
           {
-            model: "worker-model",
             threadId: workerId,
-            messageId: MessageId.make("orphan-request"),
+            turnId,
+            pendingMessageId: MessageId.make("orphan-request"),
+            sourceProposedPlanThreadId: null,
+            sourceProposedPlanId: null,
+            assistantMessageId: null,
+            state: scenario.turnState,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointTurnCount: null,
+            checkpointRef: null,
+            checkpointStatus: null,
+            checkpointFiles: [],
           },
-        ],
-      });
-      yield* Ref.set(harness.workerTurns, [
-        {
+        ]);
+        // Startup reconciliation recorded the reason on the member session.
+        harness.workerSessions.set(workerId, {
           threadId: workerId,
-          turnId: TurnId.make("orphan-turn"),
-          pendingMessageId: MessageId.make("orphan-request"),
-          sourceProposedPlanThreadId: null,
-          sourceProposedPlanId: null,
-          assistantMessageId: null,
-          state: "interrupted",
-          requestedAt: NOW,
-          startedAt: NOW,
-          completedAt: null,
-          checkpointTurnCount: null,
-          checkpointRef: null,
-          checkpointStatus: null,
-          checkpointFiles: [],
-        },
-      ]);
-      // The startup reconcile settled the member's session with the restart-orphan error.
-      harness.workerSessions.set(workerId, {
-        threadId: workerId,
-        status: "interrupted",
-        providerName: null,
-        runtimeMode: "full-access",
-        activeTurnId: null,
-        lastError: ORPHANED_PROVIDER_SESSION_ERROR,
-        updatedAt: NOW,
-      });
-      const service = yield* harness.start;
-      const result = yield* service.crew.wait({ threadId: LEAD, taskIds: ["task-1"] });
-      assert.equal(result[0]!.status, "failed");
-      const [row] = yield* harness.store.readTasks;
-      const stored = yield* decodeTaskRecovery(row!.record_json);
-      assert.include(stored.attempts.at(-1), {
-        error: "The server restarted while the attempt was running.",
-        kind: "restart",
-      });
-      // Recovery is forked and `done` resolves before the board row, so poll on the clock.
-      let completed;
-      // completionEvidence waits on a 1-second stream timeout the recovery needs clock for.
-      for (let i = 0; i < 60 && completed === undefined; i += 1) {
-        yield* TestClock.adjust("50 millis");
-        completed = (yield* Ref.get(harness.commands)).find(
-          (command) =>
-            command.type === "thread.activity.append" && command.activity.kind === "task.completed",
+          status: scenario.turnState,
+          providerName: null,
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: scenario.reason,
+          updatedAt: NOW,
+        });
+        // Usage is already persisted for the recovered turn.
+        harness.workerDetails.set(workerId, {
+          ...detail,
+          id: workerId,
+          latestTurn: null,
+          messages: [],
+          activities: [usageActivity(turnId)],
+        });
+        const service = yield* harness.start;
+        const result = yield* service.crew.wait({ threadId: LEAD, taskIds: ["task-1"] });
+        assert.equal(result[0]!.status, scenario.outcome);
+        if (scenario.outcome === "interrupted")
+          assert.include(result[0]!.result ?? "", scenario.reason);
+        const [row] = yield* harness.store.readTasks;
+        const stored = yield* decodeTaskRecovery(row!.record_json);
+        if (scenario.sameTurn)
+          assert.include(stored.attempts.at(-1), {
+            error: "The server restarted while the attempt was running.",
+            kind: "restart",
+          });
+        else assert.isUndefined(stored.attempts.at(-1)?.kind);
+        const completed = yield* Stream.fromQueue(harness.dispatched).pipe(
+          Stream.filter((command) => command.type === "thread.activity.append"),
+          Stream.filter(
+            (command) => command.threadId === LEAD && command.activity.kind === "task.completed",
+          ),
+          Stream.runHead,
         );
-      }
-      assert.exists(completed);
-      if (completed?.type === "thread.activity.append") {
-        const payload = completed.activity.payload as { status?: string };
-        assert.equal(payload.status, "failed");
-      }
-      yield* service.close;
-    }).pipe(Effect.scoped, Effect.provide(testLayers)),
-  );
+        const payload = Option.getOrThrow(completed).activity.payload as { status?: string };
+        assert.equal(payload.status, scenario.board);
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  }
 
   it.effect("still ends a member the user stopped as stopped", () =>
     Effect.gen(function* () {
@@ -1197,33 +1383,7 @@ describe("Crew service restart delivery", () => {
                     },
                   ]
                 : []),
-              {
-                id: EventId.make("proof-usage"),
-                tone: "info",
-                kind: "owned-usage",
-                summary: "usage",
-                turnId,
-                createdAt: NOW,
-                payload: {
-                  v: 1,
-                  scope: "main-turn",
-                  source: {
-                    driver: "claudeAgent",
-                    instanceId: "claudeAgent",
-                    turnId,
-                    runtimeEventId: "usage-event",
-                    nativeConversationId: null,
-                  },
-                  terminal: "completed",
-                  usage: {
-                    usageScope: "main_agent",
-                    hasSubagents: false,
-                    usageStatus: "complete",
-                    inputTokens: 1,
-                    outputTokens: 1,
-                  },
-                },
-              },
+              usageActivity(turnId),
             ],
           } as OrchestrationThread);
           const service = yield* harness.start;
@@ -2035,4 +2195,417 @@ describe("Crew fallback switch", () => {
         yield* service.close;
       }).pipe(Effect.scoped, Effect.provide(testLayers)),
   );
+});
+
+describe("Crew review loop and independence", () => {
+  const provider = (instanceId: string, driver: string, slugs: ReadonlyArray<string>) =>
+    ({
+      instanceId,
+      driver,
+      displayName: instanceId,
+      enabled: true,
+      installed: true,
+      availability: "available",
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+    }) as unknown as ServerProvider;
+  // The lead runs worker-model on provider-1; its family is the provider's driver (codex), since
+  // the slug names none. other-model on the same instance is therefore the lead's own family, and
+  // claude-opus-5 on provider-2 is another one.
+  const team = [
+    provider("provider-1", "codex", ["worker-model", "other-model"]),
+    provider("provider-2", "claudeAgent", ["claude-opus-5"]),
+  ];
+  const pinAuditor = (instanceId: string, slug: string) => ({
+    pinned: {
+      auditor: { instanceId: ProviderInstanceId.make(instanceId), model: slug },
+    },
+  });
+  const followUpText = (round: number, fixes: number, body = "follow-up") =>
+    `<oop_crew_follow_up round="${round}" fixes="${fixes}">${body}</oop_crew_follow_up>`;
+  const userMessage = (text: string): OrchestrationThread["messages"][number] => ({
+    id: MessageId.make("lead-follow-up"),
+    role: "user",
+    text,
+    turnId: TurnId.make("lead-turn"),
+    streaming: false,
+    createdAt: NOW,
+    updatedAt: NOW,
+  });
+  const review = (title: string, blocking = true) =>
+    `Verdict: ${blocking ? "needs changes" : "approve"}\n\`\`\`json\n${JSON.stringify({
+      verdict: blocking ? "needs changes" : "approve",
+      summary: "x",
+      findings: blocking
+        ? [
+            {
+              severity: "P1",
+              confidence: 0.9,
+              title,
+              proven: true,
+              level: "ran",
+              evidence: `${title} fails`,
+            },
+          ]
+        : [],
+    })}\n\`\`\``;
+  const audit = (
+    taskId: string,
+    result: string,
+    auditState: "none" | "pending" | "delivered" | "skipped",
+  ): typeof CrewTaskRecoveryState.Type => ({
+    ...finishedTask,
+    taskId,
+    role: "auditor",
+    ended: auditState === "delivered" || auditState === "skipped",
+    collected: true,
+    auditState,
+    report: { taskId, role: "auditor", status: "completed", result },
+  });
+  // A needs-changes review longer than the stored clip, whose verdict lives only in its JSON block:
+  // the clip cuts the block, so the stored text no longer shows the verdict.
+  const clippedReview = () => {
+    const full = `Breaks login: the login test fails after this change.\n\`\`\`json\n${JSON.stringify(
+      {
+        verdict: "needs changes",
+        summary: "x".repeat(RESULT_TEXT_LIMIT),
+        findings: [
+          {
+            severity: "P1",
+            confidence: 0.9,
+            title: "Breaks login",
+            proven: true,
+            level: "ran",
+            evidence: "login.test.ts fails",
+          },
+        ],
+      },
+    )}\n\`\`\``;
+    const stored = clipCrewReport(full, RESULT_TEXT_LIMIT);
+    assert.equal(auditVerdict(full), "needs-changes");
+    assert.isNull(auditVerdict(stored));
+    return stored;
+  };
+  const cappedNotes = (commands: ReadonlyArray<OrchestrationCommand>) =>
+    commands.flatMap((command) =>
+      command.type === "thread.activity.append" && command.activity.kind === "crew.audit-capped"
+        ? [command.activity]
+        : [],
+    );
+
+  describe("a fix request the follow-up cap drops", () => {
+    it.effect.each([
+      { name: "the follow-up limit", round: 4, fixes: 0, limit: "follow-ups", count: 4, max: 4 },
+      { name: "the fix limit", round: 2, fixes: 2, limit: "fix-rounds", count: 2, max: 2 },
+    ])("is recorded once for $name, and not again after a restart", (hit) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadMessage, userMessage(followUpText(hit.round, hit.fixes)));
+        yield* harness.seedTask(audit("audit-1", review("Breaks login"), "pending"));
+        const first = yield* harness.start;
+        const notes = cappedNotes(yield* Ref.get(harness.commands));
+        assert.equal(notes.length, 1);
+        assert.deepEqual(notes[0]!.payload, {
+          crewRole: "auditor",
+          limit: hit.limit,
+          count: hit.count,
+          max: hit.max,
+        });
+        const states = yield* Effect.forEach(yield* harness.store.readTasks, (row) =>
+          decodeTaskRecovery(row.record_json),
+        );
+        assert.equal(states[0]!.auditState, "skipped");
+        yield* first.close;
+        const second = yield* harness.start;
+        assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 1);
+        yield* second.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    it.effect(
+      "is recorded when the fix cap removes it from a follow-up that still carries another result",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          yield* Ref.set(harness.crewOn, true);
+          yield* Ref.set(harness.leadMessage, userMessage(followUpText(2, 2)));
+          const report = review("Breaks login");
+          yield* harness.seedTask(audit("audit-1", report, "pending"));
+          yield* harness.seedTask(finishedTask);
+          const leadStarts = (commands: ReadonlyArray<OrchestrationCommand>) =>
+            commands.flatMap((command) =>
+              command.type === "thread.turn.start" && command.threadId === LEAD
+                ? [command.message.text]
+                : [],
+            );
+          const first = yield* harness.start;
+          const starts = leadStarts(yield* Ref.get(harness.commands));
+          assert.equal(starts.length, 1);
+          assert.include(starts[0]!, "worker result");
+          assert.notInclude(starts[0]!, "Auditor report");
+          assert.notInclude(starts[0]!, "Breaks login");
+          assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 1);
+          const states = yield* Effect.forEach(yield* harness.store.readTasks, (row) =>
+            decodeTaskRecovery(row.record_json),
+          );
+          assert.equal(states.find((state) => state.taskId === "audit-1")?.auditState, "skipped");
+          yield* first.close;
+          yield* Ref.set(harness.busy, false);
+          const second = yield* harness.start;
+          const commands = yield* Ref.get(harness.commands);
+          assert.equal(cappedNotes(commands).length, 1);
+          assert.equal(leadStarts(commands).length, 1);
+          yield* second.close;
+        }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    it.effect("is recorded for a report the stored clip cut the verdict out of", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadMessage, userMessage(followUpText(2, 2)));
+        yield* harness.seedTask(audit("audit-1", clippedReview(), "pending"));
+        yield* harness.seedTask(finishedTask);
+        const service = yield* harness.start;
+        assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 1);
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    it.effect("is not recorded once the crew is off", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.leadMessage, userMessage(followUpText(4, 0)));
+        yield* harness.seedTask(audit("audit-off", review("Breaks login"), "pending"));
+        const service = yield* harness.start;
+        assert.equal(cappedNotes(yield* Ref.get(harness.commands)).length, 0);
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  });
+
+  describe("the findings an audit is started with", () => {
+    const diffCompleted = (turnId: string) =>
+      Schema.decodeUnknownSync(OrchestrationEvent)({
+        sequence: 1,
+        eventId: `event-${turnId}`,
+        aggregateKind: "thread",
+        aggregateId: LEAD,
+        type: "thread.turn-diff-completed",
+        occurredAt: NOW,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        payload: {
+          threadId: LEAD,
+          turnId,
+          checkpointTurnCount: 2,
+          checkpointRef: "refs/oop/checkpoints/test",
+          status: "ready",
+          // A diff too long for the prompt keeps the test off the checkpoint diff query.
+          files: [{ path: "a.ts", kind: "modified", additions: 25_000, deletions: 0 }],
+          assistantMessageId: null,
+          completedAt: NOW,
+        },
+      });
+    const auditPromptFor = (harness: Effect.Success<typeof makeHarness>) =>
+      Stream.fromQueue(harness.dispatched).pipe(
+        Stream.filter(
+          (command) => command.type === "thread.turn.start" && command.threadId !== LEAD,
+        ),
+        Stream.runHead,
+        Effect.map((command) =>
+          Option.isSome(command) && command.value.type === "thread.turn.start"
+            ? command.value.message.text
+            : "",
+        ),
+      );
+    const setup = (harness: Effect.Success<typeof makeHarness>, auditor: string) =>
+      Effect.gen(function* () {
+        yield* Ref.set(harness.providers, team);
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadCrew, pinAuditor("provider-1", auditor));
+      });
+
+    it.effect(
+      "carry the earlier findings into a fix turn's audit, whatever order tasks restore in",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          yield* setup(harness, "other-model");
+          const answered = review("Breaks login");
+          // Restored sorted by id: the older audit sorts after the one the lead's fix answers.
+          yield* harness.seedTask(audit("z-older", review("Stale finding"), "delivered"));
+          yield* harness.seedTask(audit("a-newest", answered, "delivered"));
+          yield* Ref.set(
+            harness.leadMessage,
+            userMessage(followUpText(1, 1, `Auditor report:\n${answered}`)),
+          );
+          const service = yield* harness.start;
+          yield* Queue.offer(harness.domainEvents, diffCompleted("fix-turn"));
+          const prompt = yield* auditPromptFor(harness);
+          assert.include(prompt, "This is a re-review.");
+          assert.include(prompt, "Breaks login");
+          assert.notInclude(prompt, "Stale finding");
+          yield* service.close;
+        }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    it.effect("come from the prose of a clipped report, bounded, in a fix turn's audit", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* setup(harness, "other-model");
+        const stored = clippedReview();
+        yield* harness.seedTask(audit("audit-1", stored, "delivered"));
+        yield* Ref.set(
+          harness.leadMessage,
+          userMessage(followUpText(1, 1, `Auditor report:\n${stored}`)),
+        );
+        const service = yield* harness.start;
+        yield* Queue.offer(harness.domainEvents, diffCompleted("fix-turn"));
+        const prompt = yield* auditPromptFor(harness);
+        assert.include(prompt, "This is a re-review.");
+        assert.include(prompt, "Breaks login: the login test fails");
+        assert.notInclude(prompt, "x".repeat(200));
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+
+    describe("review checks", () => {
+      const withWorkspace = (files: Record<string, string>) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "crew-checks-" });
+          for (const [name, text] of Object.entries(files)) {
+            yield* fs.makeDirectory(path.dirname(path.join(dir, name)), { recursive: true });
+            yield* fs.writeFileString(path.join(dir, name), text);
+          }
+          return dir;
+        });
+
+      it.effect("reach the audit prompt from the lead's workspace", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          yield* setup(harness, "other-model");
+          harness.leadWorktree.current = yield* withWorkspace({
+            ".agents/checks/changelog.md": "Public API changes need a changelog entry.",
+            ".agents/checks/_off.md": "A switched-off check.",
+          });
+          const service = yield* harness.start;
+          yield* Queue.offer(harness.domainEvents, diffCompleted("checks-turn"));
+          const prompt = yield* auditPromptFor(harness);
+          assert.include(prompt, 'Check "changelog":');
+          assert.include(prompt, "Public API changes need a changelog entry.");
+          assert.notInclude(prompt, "switched-off");
+          yield* service.close;
+        }).pipe(Effect.scoped, Effect.provide(testLayers)),
+      );
+
+      it.effect("leave the prompt as it was when the workspace has no checks folder", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          yield* setup(harness, "other-model");
+          harness.leadWorktree.current = yield* withWorkspace({ "a.ts": "export {};" });
+          const service = yield* harness.start;
+          yield* Queue.offer(harness.domainEvents, diffCompleted("no-checks-turn"));
+          const prompt = yield* auditPromptFor(harness);
+          assert.include(prompt, "You are the auditor on an OOP crew");
+          assert.notInclude(prompt, "review checks");
+          yield* service.close;
+        }).pipe(Effect.scoped, Effect.provide(testLayers)),
+      );
+    });
+
+    it.effect("are left out of the audit of a turn the user asked for", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* setup(harness, "other-model");
+        yield* harness.seedTask(audit("audit-1", review("Breaks login"), "delivered"));
+        yield* Ref.set(harness.leadMessage, userMessage("Now also add a logout button."));
+        const service = yield* harness.start;
+        yield* Queue.offer(harness.domainEvents, diffCompleted("user-turn"));
+        const prompt = yield* auditPromptFor(harness);
+        assert.include(prompt, "You are the auditor on an OOP crew");
+        assert.notInclude(prompt, "re-review");
+        assert.notInclude(prompt, "Breaks login");
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  });
+
+  describe("an auditor of the lead's own model family", () => {
+    it.effect("is flagged in crew_roster, and an auditor of another family is not", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.providers, team);
+        yield* Ref.set(harness.crewOn, true);
+        const service = yield* harness.start;
+        yield* Ref.set(harness.leadCrew, pinAuditor("provider-1", "other-model"));
+        const same = yield* service.crew.roster(LEAD);
+        assert.include(same.warning ?? "", "same model family as you");
+        assert.include(same.warning ?? "", "other-model");
+        yield* Ref.set(harness.leadCrew, pinAuditor("provider-2", "claude-opus-5"));
+        assert.isUndefined((yield* service.crew.roster(LEAD)).warning);
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  });
+
+  describe("doNot on a delegation", () => {
+    it.effect("is bounded, written into the member's brief, and kept for the fallback model", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        yield* Ref.set(harness.providers, [
+          provider("provider-1", "claudeAgent", ["worker-model", "claude-opus-5"]),
+          provider("codex", "codex", ["gpt-5.4-mini"]),
+        ]);
+        yield* Ref.set(harness.crewOn, true);
+        yield* Ref.set(harness.leadCrew, {
+          pinned: {
+            worker: {
+              instanceId: ProviderInstanceId.make("provider-1"),
+              model: "claude-opus-5",
+            },
+          },
+          fallbacks: {
+            worker: [{ instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" }],
+          },
+        });
+        yield* Ref.set(harness.memberTurnError, "Error: limit reached");
+        const service = yield* harness.start;
+        yield* service.crew.delegate({
+          threadId: LEAD,
+          role: "worker",
+          task: "change the thing",
+          doNot: [
+            "do not change the public API",
+            "  ",
+            ...Array.from({ length: 9 }, (_, index) => `rule ${index} ${"x".repeat(300)}`),
+          ],
+        });
+        // Wait for the first model to fail and the fallback to get its own brief.
+        const starts = yield* Stream.fromQueue(harness.dispatched).pipe(
+          Stream.filter(
+            (command) => command.type === "thread.turn.start" && command.threadId !== LEAD,
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+        );
+        for (const start of starts) {
+          const text = start.type === "thread.turn.start" ? start.message.text : "";
+          assert.include(text, "DO NOT");
+          assert.include(text, "- do not change the public API");
+          // 8 items at most: the blank one is dropped, then seven of the long ones fit.
+          assert.include(text, "- rule 6 ");
+          assert.notInclude(text, "- rule 7 ");
+          assert.notInclude(text, "x".repeat(201));
+        }
+        yield* service.close;
+      }).pipe(Effect.scoped, Effect.provide(testLayers)),
+    );
+  });
 });

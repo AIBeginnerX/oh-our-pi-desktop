@@ -8,7 +8,7 @@
  *   changing data must never change their height.
  * - Workflow expansion is presentation state. A live run stays expanded when
  *   it settles; older collapsed runs can still be opened at run granularity.
- * - Role and work rows share status marks. Only live rows move their activity light.
+ * - Role and work rows share status marks. Live rows animate the state label’s initial.
  */
 import { useAtomValue } from "@effect/atom-react";
 import type {
@@ -36,6 +36,7 @@ import { cn } from "~/lib/utils";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Button } from "~/components/ui/button";
+import { LiveGlyph } from "./agents/LiveGlyph.tsx";
 import { doingText, modelText, toolSummaryText, type Translate } from "./workflows/workflowText";
 
 /** Settled agents listed before "Show all"; agents still working always show. */
@@ -612,20 +613,6 @@ function isLive(state: AgentFlowState): boolean {
   return state === "working" || state === "thinking";
 }
 
-function LiveWorkLight({ color }: { color: string }) {
-  return (
-    <span
-      aria-hidden
-      className="pointer-events-none absolute inset-x-0 bottom-0 h-1 overflow-hidden"
-    >
-      <span
-        className="block h-0.5 w-1/3 rounded-full bg-linear-to-r from-transparent via-current to-transparent shadow-xs shadow-current motion-safe:wf-task-underline"
-        style={{ color: color === FALLBACK_AGENT_COLOR ? "var(--info)" : color }}
-      />
-    </span>
-  );
-}
-
 /**
  * The roster's summary line. The lead says what it is doing and has done in plain words; the
  * others keep the summary the flow built.
@@ -668,14 +655,6 @@ function AgentRosterRow({
       <span className="flex min-w-0 items-center gap-1.5">
         <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
           <FlowTaskBox state={agent.state} />
-          {isLive(agent.state) ? (
-            <span
-              aria-hidden
-              className="pointer-events-none absolute inset-[3px] overflow-hidden rounded-xs text-info"
-            >
-              <span className="block h-full w-1/3 rounded-full bg-current shadow-xs shadow-current motion-safe:wf-task-underline" />
-            </span>
-          ) : null}
         </span>
         <span className="shrink-0 text-xs font-medium">{agent.name}</span>
         {model ? (
@@ -706,10 +685,19 @@ function AgentRosterRow({
 }
 
 /**
- * The step's checkbox: empty while open, a drawn check when done, a cross when failed, a dash
- * when stopped.
+ * The step's mark: the state label's initial dissolving into a ring while live, a drawn check
+ * when done, a cross when failed, a dash when stopped, and an empty box otherwise.
  */
 function FlowTaskBox({ state }: { state: AgentFlowState }) {
+  if (isLive(state)) {
+    const { label, boxClass } = FLOW_STATE[state];
+    return (
+      <LiveGlyph
+        letter={label.charAt(0).toUpperCase()}
+        className={cn("mt-px size-3.5 shrink-0", boxClass)}
+      />
+    );
+  }
   const mark =
     state === "done"
       ? "M 3.5 7.5 L 6 10 L 10.5 4.5"
@@ -793,7 +781,6 @@ function AgentFlowLane({
       </div>
       <ol className="flex flex-col" aria-label="Work flow">
         {boxes.map((box) => {
-          const live = isLive(box.state);
           const color = colorOf(box.agentId);
           const dimmed = highlighted !== null && highlighted !== box.agentId;
           const text = boxText(box, t);
@@ -817,7 +804,6 @@ function AgentFlowLane({
               <span className="shrink-0 text-2xs text-muted-foreground">
                 {FLOW_STATE[box.state].label}
               </span>
-              {live ? <LiveWorkLight color={color} /> : null}
             </li>
           );
         })}

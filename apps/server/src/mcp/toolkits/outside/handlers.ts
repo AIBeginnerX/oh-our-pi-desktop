@@ -8,18 +8,25 @@ import {
   ProviderApprovalOption,
   ThreadId,
   UserInputRequestedPayload,
+  type ModelSelection,
   type OrchestrationThread,
+  type OrchestrationThreadShell,
   type RuntimeMode,
+  type ServerProvider,
   type UserInputQuestion,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 
+import { waitBounds } from "../../../crew/crewTaskRecord.ts";
 import {
   hasQueuedTurnStartForThread,
   isThreadRunning,
@@ -27,6 +34,7 @@ import {
   THREAD_MESSAGE_BUSY_DETAIL,
   THREAD_MESSAGE_COMMAND_PREFIX,
 } from "../../../orchestration/decider.ts";
+import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
@@ -45,11 +53,17 @@ import {
   readThreadDetail,
   THREAD_READ_MAX_MESSAGES,
 } from "../threads/readThreadMessages.ts";
-import { OutsideApprovalDecision, OutsideToolkit, OutsideToolRejected } from "./tools.ts";
+import {
+  OutsideApprovalDecision,
+  OutsideToolkit,
+  OutsideToolRejected,
+  type OutsideWaitOutcome,
+} from "./tools.ts";
 
 const DEFAULT_THREAD_LIST_LIMIT = 50;
 const MAX_MESSAGE_CHARS = 20_000;
 const MAX_TITLE_CHARS = 120;
+const MAX_LISTED_MODELS = 8;
 const MAX_APPROVAL_DETAIL_CHARS = 2_000;
 const TRUNCATED = "… [truncated]";
 const OUTSIDE_ID_PREFIX = "server:outside:";
@@ -251,6 +265,80 @@ const resolveThreadTitle = (messageBody: string, rawTitle: string | undefined): 
   return firstLine.slice(0, MAX_TITLE_CHARS).trim() || "New thread";
 };
 
+// Events after which a thread's wait outcome may differ; message and token traffic never changes it.
+const WAIT_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "thread.turn-start-requested",
+  "thread.turn-interrupt-requested",
+  "thread.session-set",
+  "thread.turn-diff-completed",
+  "thread.activity-appended",
+  "thread.reverted",
+  "thread.deleted",
+  "thread.archived",
+]);
+
+const QUEUED_START_GRACE_MS = 2 * 60 * 1_000;
+
+// A message accepted after everything the session and latest turn last wrote, and recent enough
+// that its turn may simply not have started yet. threadHasQueuedTurnStart ignores this whenever
+// the session is in error, so right after a send to a thread whose last turn failed it would
+// report that old failure; here the session's status does not matter, only its timestamps.
+const hasFreshMessageAfterLastWrite = (thread: OrchestrationThreadShell, now: string): boolean => {
+  if (thread.latestUserMessageAt === null) return false;
+  const messageAt = Date.parse(thread.latestUserMessageAt);
+  const age = Date.parse(now) - messageAt;
+  if (Number.isNaN(age) || Math.abs(age) > QUEUED_START_GRACE_MS) return false;
+  return [
+    thread.session?.updatedAt,
+    thread.latestTurn?.requestedAt,
+    thread.latestTurn?.startedAt,
+    thread.latestTurn?.completedAt,
+  ].every((value) => value == null || Date.parse(value) < messageAt);
+};
+
+// undefined while the thread is still working or about to start a turn.
+const settledOutcome = (
+  thread: OrchestrationThreadShell,
+  now: string,
+): OutsideWaitOutcome | undefined => {
+  if (thread.hasPendingApprovals) return "needs approval";
+  if (thread.hasPendingUserInput) return "needs answer";
+  if (
+    isThreadRunning(thread) ||
+    threadHasQueuedTurnStart(thread, now) ||
+    hasFreshMessageAfterLastWrite(thread, now)
+  ) {
+    return undefined;
+  }
+  switch (thread.latestTurn?.state) {
+    case "completed":
+      return "completed";
+    case "interrupted":
+      return "interrupted";
+    case "error":
+      return "failed";
+    default:
+      return thread.latestTurn === null && thread.session?.lastError != null ? "failed" : "idle";
+  }
+};
+
+const describeModelChoices = (providers: ReadonlyArray<ServerProvider>): string =>
+  providers.length === 0
+    ? "No provider instance is usable on this server."
+    : `Valid choices: ${providers
+        .map((provider) => {
+          const slugs = provider.models.map((model) => model.slug);
+          const listed = slugs.slice(0, MAX_LISTED_MODELS).join(", ");
+          const more =
+            slugs.length > MAX_LISTED_MODELS ? `, +${slugs.length - MAX_LISTED_MODELS} more` : "";
+          return `${provider.instanceId} (${listed}${more})`;
+        })
+        .join("; ")}.`;
+
+// A provider instance can host a new thread when the web's new-thread picker would offer it.
+const isUsableProvider = (provider: ServerProvider): boolean =>
+  provider.enabled && provider.availability !== "unavailable" && provider.status !== "error";
+
 const reject = (message: string) => new OutsideToolRejected({ message });
 const busy = () =>
   reject(
@@ -269,6 +357,45 @@ const mapDispatchError = (
   USER_FACING_INVARIANT_DETAILS.has(error.detail)
     ? reject(error.detail)
     : reject(fallback);
+
+// The caller's own choice of provider instance and model, or why it is refused. Either half may
+// be left out: the instance falls back to the project's default, the model to that instance's.
+const chooseModelSelection = (
+  defaultSelection: ModelSelection,
+  providers: ReadonlyArray<ServerProvider>,
+  requestedInstance: string | undefined,
+  requestedModel: string | undefined,
+): Effect.Effect<ModelSelection, OutsideToolRejected> => {
+  const usable = providers.filter(isUsableProvider);
+  const choices = describeModelChoices(usable);
+  const instance = requestedInstance?.trim() || defaultSelection.instanceId;
+  const provider = usable.find((candidate) => candidate.instanceId === instance);
+  if (provider === undefined) {
+    return Effect.fail(reject(`Provider instance "${instance}" is not available. ${choices}`));
+  }
+  const wanted = requestedModel?.trim();
+  if (!wanted) {
+    return Effect.succeed(
+      provider.instanceId === defaultSelection.instanceId
+        ? defaultSelection
+        : // Only this one is usable, so it is the one picked, with its own default model.
+          resolveModelSelection(null, [provider]),
+    );
+  }
+  const match =
+    provider.models.find((candidate) => candidate.slug === wanted) ??
+    provider.models.find((candidate) => candidate.aliases?.includes(wanted));
+  return match === undefined
+    ? Effect.fail(
+        reject(`Model "${wanted}" is not available on "${provider.instanceId}". ${choices}`),
+      )
+    : Effect.succeed(
+        // Naming the default keeps its options, such as reasoning effort.
+        provider.instanceId === defaultSelection.instanceId && match.slug === defaultSelection.model
+          ? defaultSelection
+          : { instanceId: provider.instanceId, model: match.slug },
+      );
+};
 
 const requireClient = McpInvocationContext.pipe(
   Effect.filterOrFail(isMcpClientInvocationScope, () =>
@@ -385,7 +512,7 @@ const make = Effect.gen(function* () {
         };
       }),
 
-    oop_thread_list: ({ projectId, allProjects, limit }) =>
+    oop_thread_list: ({ projectId, allProjects, query, limit }) =>
       Effect.gen(function* () {
         yield* requireClient;
         const hasProjectId = projectId !== undefined;
@@ -394,6 +521,7 @@ const make = Effect.gen(function* () {
           return yield* reject("Pass projectId, or allProjects: true for every project.");
         }
         const maxResults = limit ?? DEFAULT_THREAD_LIST_LIMIT;
+        const needle = query?.trim().toLowerCase() ?? "";
         const { projects, threads } = yield* snapshots
           .getShellSnapshot()
           .pipe(Effect.mapError(unavailable));
@@ -406,7 +534,8 @@ const make = Effect.gen(function* () {
               (thread) =>
                 (projectId === undefined || thread.projectId === projectId) &&
                 thread.archivedAt === null &&
-                !isCrewMember(thread),
+                !isCrewMember(thread) &&
+                (needle.length === 0 || thread.title.toLowerCase().includes(needle)),
             )
             .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
             .slice(0, maxResults)
@@ -449,7 +578,55 @@ const make = Effect.gen(function* () {
         };
       }),
 
-    oop_thread_start: ({ projectId, message, title: rawTitle }) =>
+    oop_thread_wait: ({ threadId, timeoutSeconds }) =>
+      Effect.gen(function* () {
+        yield* requireClient;
+        // The same bound crew_wait uses; an outside client's tool-call timeout is not known.
+        const { capSeconds, defaultSeconds } = waitBounds(undefined);
+        const seconds = Math.min(Math.max(timeoutSeconds ?? defaultSeconds, 1), capSeconds);
+        const settled = yield* Effect.scoped(
+          Effect.gen(function* () {
+            // Subscribe before reading. A single pending notification covers any number of updates.
+            const events = yield* engine.subscribeDomainEvents;
+            const changes = yield* events.pipe(
+              Stream.filter(
+                (event) => event.aggregateId === threadId && WAIT_EVENT_TYPES.has(event.type),
+              ),
+              Stream.toQueue({ capacity: 1, strategy: "sliding" }),
+            );
+            const nextChange = Queue.take(changes).pipe(
+              Effect.as(true),
+              Effect.catchTag("Done", () => Effect.succeed(false)),
+            );
+            while (true) {
+              const target = yield* shell(threadId);
+              if (target.archivedAt !== null) return yield* missingThread();
+              const current = yield* now;
+              const outcome = settledOutcome(target, current);
+              if (outcome !== undefined) return Option.some(outcome);
+
+              // Message freshness includes the last millisecond of the grace period.
+              const remaining =
+                target.latestUserMessageAt === null
+                  ? 0
+                  : Date.parse(target.latestUserMessageAt) +
+                    QUEUED_START_GRACE_MS +
+                    1 -
+                    Date.parse(current);
+              const changed = yield* remaining > 0 && !isThreadRunning(target)
+                ? Effect.raceFirst(nextChange, Effect.sleep(remaining).pipe(Effect.as(true)))
+                : nextChange;
+              if (!changed) return Option.none<OutsideWaitOutcome>();
+            }
+          }),
+        ).pipe(Effect.timeoutOption(Duration.seconds(seconds)));
+        const outcome = Option.flatten(settled);
+        return Option.isSome(outcome)
+          ? { outcome: outcome.value, timedOut: false }
+          : { outcome: "running" as const, timedOut: true };
+      }),
+
+    oop_thread_start: ({ projectId, message, title: rawTitle, providerInstanceId, model }) =>
       writeLock.withPermits(1)(
         Effect.gen(function* () {
           const scope = yield* requireWritableClient;
@@ -467,7 +644,11 @@ const make = Effect.gen(function* () {
           const settings = yield* settingsService.getSettings.pipe(Effect.mapError(unavailable));
           const providers = yield* registry.getProviders;
           const defaults = resolveProjectSettings(settings, projectId, project.value).settings;
-          const modelSelection = resolveModelSelection(defaults.defaultModelSelection, providers);
+          const defaultSelection = resolveModelSelection(defaults.defaultModelSelection, providers);
+          const modelSelection =
+            providerInstanceId === undefined && model === undefined
+              ? defaultSelection
+              : yield* chooseModelSelection(defaultSelection, providers, providerInstanceId, model);
           const runtimeMode = capRuntimeMode(
             defaults.defaultRuntimeMode,
             clientRuntimeModeCeiling(scope.client),

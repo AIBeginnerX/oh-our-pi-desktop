@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
+  CircleStopIcon,
   ClockIcon,
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
@@ -214,7 +215,7 @@ function EnvironmentNotifications({
       if (status === "ready" && thread.latestTurn?.state === "error") status = "failed";
       const prior = previous.current.get(thread.id);
       const attention =
-        status === "input" || status === "approval" || status === "failed"
+        status === "input" || status === "approval" || status === "failed" || status === "stopped"
           ? `${thread.latestTurn?.turnId ?? ""}:${status}`
           : null;
       const completedAt = Date.parse(thread.latestTurn?.completedAt ?? "");
@@ -241,7 +242,9 @@ function EnvironmentNotifications({
               ? "Approval needed"
               : status === "failed"
                 ? "Thread failed"
-                : "Input needed",
+                : status === "stopped"
+                  ? "Stopped"
+                  : "Input needed",
         ),
         description: thread.title,
         toastType: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
@@ -250,6 +253,8 @@ function EnvironmentNotifications({
             <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
           ) : status === "approval" ? (
             <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
+          ) : status === "stopped" ? (
+            <CircleStopIcon aria-hidden className="size-4 text-muted-foreground" />
           ) : status === "failed" ? (
             <CircleAlertIcon aria-hidden className="size-4 text-destructive-foreground" />
           ) : (

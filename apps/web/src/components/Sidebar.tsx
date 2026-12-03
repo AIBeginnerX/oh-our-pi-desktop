@@ -47,7 +47,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { useParams, useRouter } from "@tanstack/react-router";
+import { Link, useParams, useRouter } from "@tanstack/react-router";
 import { t as tr, useT } from "../i18n";
 import {
   isAtomCommandInterrupted,
@@ -75,6 +75,7 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
 import {
   buildSidebarProjectSnapshots,
+  sidebarEnvironmentProjectKeys,
   projectGroupsSpanEnvironments,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
@@ -403,15 +404,27 @@ export default function Sidebar() {
   const setProjectScopeKey = useUiStateStore((store) => store.setSidebarProjectScopeKey);
   // {value, label} items let Base UI drive the combobox selection contract
   // while the popup search filters the same collection.
+  const enabledScopeEnvironments = useMemo(
+    () => environments.filter((environment) => environment.entry.enabled),
+    [environments],
+  );
+  const scopedEnvironment =
+    enabledScopeEnvironments.find(
+      (environment) => projectScopeKey === `environment:${environment.environmentId}`,
+    ) ?? null;
   const projectScopeItems = useMemo(
     () => [
-      { value: "all", label: "All projects" },
+      { value: "all", label: t("All projects") },
+      ...enabledScopeEnvironments.map((environment) => ({
+        value: `environment:${environment.environmentId}`,
+        label: t("Environment: {name}", { name: environment.label }),
+      })),
       ...projectGroups.map((project) => ({
         value: project.projectKey,
         label: project.displayName,
       })),
     ],
-    [projectGroups],
+    [projectGroups, enabledScopeEnvironments, t],
   );
   // Same-named projects on two machines are only told apart by where they
   // live, so rows on another machine carry its icon once the catalog spans
@@ -460,24 +473,37 @@ export default function Sidebar() {
   );
   const scopedProjectKeys = useMemo(
     () =>
-      scopedProjectGroup === null
-        ? null
-        : new Set(
-            scopedProjectGroup.memberProjectRefs.map(
-              (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
+      scopedEnvironment !== null
+        ? sidebarEnvironmentProjectKeys(projectGroups, scopedEnvironment.environmentId)
+        : scopedProjectGroup === null
+          ? null
+          : new Set(
+              scopedProjectGroup.memberProjectRefs.map(
+                (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
+              ),
             ),
-          ),
-    [scopedProjectGroup],
+    [scopedProjectGroup, scopedEnvironment, projectGroups],
   );
   // A persisted scope whose project is gone falls back to all projects, but
   // only after every catalog environment has a live project snapshot. Cached
   // or disconnected environments cannot establish that the project is gone.
   const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
   useEffect(() => {
-    if (projectScopeKey !== null && allProjectSnapshotsReady && scopedProjectGroup === null) {
+    if (
+      projectScopeKey !== null &&
+      allProjectSnapshotsReady &&
+      scopedProjectGroup === null &&
+      scopedEnvironment === null
+    ) {
       setProjectScopeKey(null);
     }
-  }, [allProjectSnapshotsReady, projectScopeKey, scopedProjectGroup, setProjectScopeKey]);
+  }, [
+    allProjectSnapshotsReady,
+    projectScopeKey,
+    scopedProjectGroup,
+    scopedEnvironment,
+    setProjectScopeKey,
+  ]);
   // Count-only subscription: the parent needs "are there draft rows" for the
   // empty state, while SidebarDraftBlock owns the per-keystroke content
   // subscription. Selecting a number keeps typing in a draft composer from
@@ -2632,6 +2658,7 @@ export default function Sidebar() {
                   selectedItem={selectedProjectScopeItem}
                   setProjectScopeKey={setProjectScopeKey}
                   scopedProjectGroup={scopedProjectGroup}
+                  scopedEnvironmentLabel={scopedEnvironment?.label ?? null}
                   headerSearchRef={headerSearchRef}
                   projectGroupByScopeKey={projectGroupByScopeKey}
                   showProjectEnvironments={showProjectEnvironments}
@@ -3022,12 +3049,26 @@ export default function Sidebar() {
                     {t("Add project")}
                   </button>
                 </>
+              ) : scopedEnvironment ? (
+                t("No threads in {name} yet", { name: scopedEnvironment.label })
               ) : scopedProjectGroup ? (
                 t("No threads in {name} yet", { name: scopedProjectGroup.displayName })
               ) : (
                 t("No threads yet")
               )}
             </div>
+          ) : null}
+          {!isSearchingThreads && scopedEnvironment ? (
+            <Link
+              to="/settings/archived"
+              search={{ machine: scopedEnvironment.environmentId }}
+              onClick={() => {
+                if (isMobile) setOpenMobile(false);
+              }}
+              className="block px-3 py-2 text-xs text-sidebar-muted-foreground hover:text-sidebar-foreground"
+            >
+              {t("View archived threads")}
+            </Link>
           ) : null}
         </SidebarGroup>
       </SidebarContent>

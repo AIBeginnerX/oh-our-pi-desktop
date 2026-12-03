@@ -815,6 +815,17 @@ fn note_text(kind: CrewNoteKind, detail: &Value) -> String {
                 }),
             )],
         ),
+        CrewNoteKind::AuditCapped => text_with(
+            if detail["limit"].as_str() == Some("follow-ups") {
+                "render.crew.auditCappedFollowUp"
+            } else {
+                "render.crew.auditCappedFix"
+            },
+            &[
+                ("count", detail["count"].as_u64().unwrap_or(0).to_string()),
+                ("max", detail["max"].as_u64().unwrap_or(0).to_string()),
+            ],
+        ),
         CrewNoteKind::FollowUp => text(if detail.as_str() == Some("audit") {
             "render.crew.followUpAudit"
         } else {
@@ -1965,6 +1976,54 @@ fn payload_str(payload: &Value, key: &str) -> String {
     payload[key].as_str().unwrap_or("").trim().to_string()
 }
 
+/// The audit row's note on the repository's review checks, e.g. "team checks: 3 applied, 1 failed
+/// (changelog)". Kept in English like the rest of the decision log (mirrors `teamChecksClause`
+/// in packages/client-runtime/src/crewDecisionLog.ts); nothing when the payload has none.
+fn team_checks_clause(value: &Value) -> String {
+    if !value.is_object() {
+        return String::new();
+    }
+    let names = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (applied, failed) = (names("applied"), names("failed"));
+    let skipped: Vec<String> = value["skipped"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(format!(
+                        "{}: {}",
+                        item["reason"].as_str()?,
+                        item["name"].as_str()?
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut parts = vec![format!("team checks: {} applied", applied.len())];
+    if !failed.is_empty() {
+        parts.push(format!("{} failed ({})", failed.len(), failed.join(", ")));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "{} skipped ({})",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
+    parts.join(", ")
+}
+
 fn join_words(parts: &[String]) -> String {
     parts
         .iter()
@@ -2043,10 +2102,23 @@ fn log_row(activity: &Activity) -> Option<LogRow> {
                 .filter(|verdict| !verdict.is_empty())
                 .or_else(|| Some(payload_str(payload, "status")).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| "unknown".to_string());
+            // An approval from the lead's own model family is weaker evidence; the row says so.
+            let why = [
+                if payload["sameFamilyAsLead"].as_bool() == Some(true) {
+                    "same model family as the lead, so not an independent review".to_string()
+                } else {
+                    String::new()
+                },
+                team_checks_clause(&payload["teamChecks"]),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
             row(
                 "audit".into(),
                 format!("auditor {verdict}"),
-                String::new(),
+                why,
                 format!("task:{task_id}"),
                 &verdict,
             )
@@ -2086,6 +2158,23 @@ fn log_row(activity: &Activity) -> Option<LogRow> {
                 result,
             )
         }
+        "crew.audit-capped" => row(
+            "audit".into(),
+            "review loop stopped at its limit with changes still requested".into(),
+            match (payload["count"].as_u64(), payload["max"].as_u64()) {
+                (Some(count), Some(max)) => format!(
+                    "{count} of {max} {} used",
+                    if payload["limit"].as_str() == Some("follow-ups") {
+                        "follow-up turns"
+                    } else {
+                        "fix rounds"
+                    }
+                ),
+                _ => String::new(),
+            },
+            String::new(),
+            "capped",
+        ),
         "crew.follow-up" => row(
             "follow-up".into(),
             "lead got a follow-up turn".into(),

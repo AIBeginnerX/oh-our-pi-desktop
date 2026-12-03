@@ -657,9 +657,9 @@ describe("ProviderCommandReactor preparation cancellation", () => {
 
   type Harness = Effect.Success<ReturnType<typeof buildReactorHarness>>;
 
-  const withReactorHarness = (
+  const withReactorHarness = <E>(
     input: ReactorHarnessInput | undefined,
-    body: (harness: Harness) => Effect.Effect<void, unknown>,
+    body: (harness: Harness) => Effect.Effect<void, E>,
   ) =>
     Effect.gen(function* () {
       const harness = yield* buildReactorHarness(input);
@@ -700,6 +700,65 @@ describe("ProviderCommandReactor preparation cancellation", () => {
     Effect.map(harness.readModel, (snapshot) =>
       snapshot.threads.find((thread) => thread.id === THREAD_ID),
     );
+
+  effectIt.live.each([false, true])(
+    "settles stop for a removed provider only when no adapter holds the session (live=%s)",
+    (live) =>
+      withReactorHarness(undefined, (harness) =>
+        Effect.gen(function* () {
+          const instanceId = ProviderInstanceId.make("removed-provider");
+          const turnId = asTurnId("orphaned-turn");
+          yield* harness.live(
+            harness.sessionDirectory.upsert({
+              threadId: THREAD_ID,
+              provider: CODEX_DRIVER,
+              providerInstanceId: instanceId,
+              status: "running",
+              resumeCursor: { opaque: "resume-removed" },
+              runtimePayload: { activeTurnId: turnId },
+            }),
+          );
+          yield* harness.live(
+            harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-orphaned-session"),
+              threadId: THREAD_ID,
+              session: {
+                threadId: THREAD_ID,
+                providerName: CODEX_DRIVER,
+                providerInstanceId: instanceId,
+                status: "running",
+                runtimeMode: "approval-required",
+                activeTurnId: turnId,
+                lastError: null,
+                updatedAt: memoryNow,
+              },
+              createdAt: memoryNow,
+            }),
+          );
+          harness.codexA.adapter.hasSession.mockReturnValue(Effect.succeed(live));
+          yield* harness.live(
+            harness.engine.dispatch({
+              type: "thread.session.stop",
+              commandId: CommandId.make("cmd-orphaned-stop"),
+              threadId: THREAD_ID,
+              createdAt: memoryNow,
+            }),
+          );
+          yield* harness.drain;
+
+          const thread = yield* threadOf(harness);
+          expect(thread?.session?.status).toBe(live ? "running" : "stopped");
+          expect(thread?.latestTurn?.state).toBe(live ? "running" : "interrupted");
+          expect(harness.codexA.adapter.stopSession).not.toHaveBeenCalled();
+          const binding = yield* harness.live(harness.sessionDirectory.getBinding(THREAD_ID));
+          expect(Option.getOrUndefined(binding)).toMatchObject({
+            status: live ? "running" : "stopped",
+            resumeCursor: { opaque: "resume-removed" },
+          });
+        }),
+      ),
+  );
 
   effectIt.live(
     "stop joins a parked send-side preparation before provider cleanup and settles the anchored session to stopped",

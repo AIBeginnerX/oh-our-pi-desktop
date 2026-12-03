@@ -1,9 +1,10 @@
-import type { TurnTokenUsage } from "@t3tools/contracts";
+import type { ProviderRuntimeEvent, TurnTokenUsage } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   PROMPT_CACHE_REWRITE_SHARE_THRESHOLD,
   promptCacheWriteShare,
+  runtimeEventToActivities,
 } from "./ProviderRuntimeIngestion.helpers.ts";
 
 const completeUsage = (
@@ -74,5 +75,35 @@ describe("promptCacheWriteShare", () => {
     );
     expect(share).toBe(0.049);
     expect(share! >= PROMPT_CACHE_REWRITE_SHARE_THRESHOLD).toBe(false);
+  });
+});
+
+describe("runtimeEventToActivities for a runtime error", () => {
+  const errorEvent = (payload: Record<string, unknown>) =>
+    ({
+      eventId: "event-1",
+      provider: "claudeAgent",
+      createdAt: "2026-11-30T09:00:00.000Z",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      type: "runtime.error",
+      payload: { message: "Claude usage limit reached.", class: "provider_error", ...payload },
+    }) as unknown as ProviderRuntimeEvent;
+
+  it("keeps the usage-limit marker and its reset on the activity", () => {
+    const [activity] = runtimeEventToActivities(
+      errorEvent({ code: "usage_limit", resetsAt: "2026-11-30T12:00:00.000Z" }),
+    );
+    expect(activity?.kind).toBe("runtime.error");
+    expect(activity?.payload).toEqual({
+      message: "Claude usage limit reached.",
+      code: "usage_limit",
+      resetsAt: "2026-11-30T12:00:00.000Z",
+    });
+  });
+
+  it("adds neither field to an error that carries none", () => {
+    const [activity] = runtimeEventToActivities(errorEvent({}));
+    expect(activity?.payload).toEqual({ message: "Claude usage limit reached." });
   });
 });

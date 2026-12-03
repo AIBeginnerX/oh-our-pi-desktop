@@ -7,7 +7,12 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import type { ContextMenuItem, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  INTERRUPTED_WORK_ERROR,
+  type ContextMenuItem,
+  type EnvironmentId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/unstable/reactivity";
 import {
@@ -604,6 +609,7 @@ export interface ThreadStatusPill {
     | "Working"
     | "Monitoring"
     | "Connecting"
+    | "Stopped"
     | "Completed"
     | "Pending Approval"
     | "Awaiting Input"
@@ -623,6 +629,7 @@ const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
   Connecting: 4,
   "Plan Ready": 3,
   Monitoring: 2,
+  Stopped: 3,
   Completed: 1,
 };
 
@@ -873,6 +880,7 @@ export type SidebarThreadStatus =
   | "working"
   | "monitoring"
   | "failed"
+  | "stopped"
   | "ready";
 
 export function shouldRecedeSidebarThread(input: {
@@ -895,6 +903,13 @@ type SidebarThreadStatusInput = Pick<
   "hasPendingApprovals" | "hasPendingUserInput" | "session" | "backgroundLiveness"
 >;
 
+export function stoppedByRestart(session: SidebarThreadSummary["session"]): boolean {
+  return (
+    session?.lastError === INTERRUPTED_WORK_ERROR &&
+    (session.status === "error" || session.status === "stopped" || session.status === "interrupted")
+  );
+}
+
 export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): SidebarThreadStatus {
   if (thread.hasPendingApprovals) {
     return "approval";
@@ -905,6 +920,7 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   if (thread.session?.status === "running" || thread.session?.status === "starting") {
     return "working";
   }
+  if (stoppedByRestart(thread.session)) return "stopped";
   // A failed session outranks lingering background liveness: the user must
   // see the failure, not a stale Working (review finding).
   if (thread.session?.status === "error") {
@@ -1119,6 +1135,15 @@ export function resolveThreadStatusPill(input: {
       colorClass: "text-sky-600 dark:text-sky-300/80",
       dotClass: "bg-sky-500 dark:bg-sky-300/80",
       pulse: true,
+    };
+  }
+
+  if (stoppedByRestart(thread.session)) {
+    return {
+      label: "Stopped",
+      colorClass: "text-muted-foreground",
+      dotClass: "bg-muted-foreground",
+      pulse: false,
     };
   }
 

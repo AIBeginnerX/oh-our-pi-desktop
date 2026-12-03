@@ -21,6 +21,7 @@ mod cmd_crew;
 mod cmd_goal;
 mod cmd_history;
 mod cmd_implement;
+mod cmd_limit_resume;
 mod cmd_memory;
 mod cmd_misc;
 mod cmd_provider;

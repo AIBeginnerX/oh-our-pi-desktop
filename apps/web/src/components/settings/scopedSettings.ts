@@ -1,4 +1,5 @@
 import {
+  clearScheduledPromptFields,
   ClientSettingsSchema,
   type ClientSettingsPatch,
   type EnvironmentId,
@@ -7,6 +8,7 @@ import {
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectId,
   type ProjectScript,
+  type RuntimeMode,
   type ScheduledPrompt,
   type ScheduledPromptOperation,
   type ProjectScopedServerSettingKey,
@@ -21,10 +23,13 @@ import {
   resolveWorktreeCleanup,
   type ProjectSettingSource,
 } from "@t3tools/shared/projectSettings";
+import { scheduledPromptDays } from "@t3tools/shared/scheduledPrompts";
 import {
   applyScheduledPromptOperations,
   projectOverrideOperationsPatch,
 } from "@t3tools/shared/serverSettings";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Equal from "effect/Equal";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
@@ -175,10 +180,145 @@ export function scheduledPromptWrite(
   operation: ScheduledPromptOperation,
 ): ServerSettingsPatch | null {
   const scheduledPromptOperations = [operation];
-  const scheduledPrompts = applyScheduledPromptOperations(current, scheduledPromptOperations);
+  const scheduledPrompts = clearScheduledPromptFields(
+    applyScheduledPromptOperations(current, scheduledPromptOperations),
+    operation,
+  );
   return scheduledPrompts.length > MAX_SCHEDULED_PROMPTS
     ? null
     : { scheduledPromptOperations, scheduledPrompts };
+}
+
+export type ScheduledPromptRepeat = "daily" | "days" | "once";
+
+/** How a schedule is edited: the cadence, its weekdays or date, and an optional own permission mode. */
+export interface ScheduledPromptSchedule {
+  readonly repeat: ScheduledPromptRepeat;
+  readonly days: readonly number[];
+  readonly date: string;
+  readonly runtimeMode: RuntimeMode | null;
+}
+
+export function scheduledPromptSchedule(entry: ScheduledPrompt): ScheduledPromptSchedule {
+  const days = scheduledPromptDays(entry);
+  return {
+    repeat: entry.date !== undefined ? "once" : days ? "days" : "daily",
+    days: days ? [...days].sort((a, b) => a - b) : [],
+    date: entry.date ?? "",
+    runtimeMode: entry.runtimeMode ?? null,
+  };
+}
+
+/** The entry with this schedule; fields the cadence does not use are left off, not set to undefined. */
+export function withScheduledPromptSchedule(
+  entry: ScheduledPrompt,
+  schedule: ScheduledPromptSchedule,
+): ScheduledPrompt {
+  const { id, projectId, title, prompt, enabled, hour, minute } = entry;
+  return {
+    id,
+    projectId,
+    title,
+    prompt,
+    enabled,
+    hour,
+    minute,
+    ...(schedule.repeat === "days"
+      ? { days: [...new Set(schedule.days)].sort((a, b) => a - b) }
+      : {}),
+    ...(schedule.repeat === "once" ? { date: schedule.date } : {}),
+    ...(schedule.runtimeMode ? { runtimeMode: schedule.runtimeMode } : {}),
+  };
+}
+
+/** Why a draft cannot be saved (the schedule is passed apart, since an empty day list reads back as daily): no weekday chosen, or a one-time moment that is not in the future. */
+export function scheduledPromptDraftError(
+  entry: ScheduledPrompt,
+  schedule: ScheduledPromptSchedule,
+  nowMillis: number,
+  timeZone: string | undefined,
+): "no-days" | "past" | null {
+  if (schedule.repeat === "days" && schedule.days.length === 0) return "no-days";
+  if (
+    schedule.repeat === "once" &&
+    (!entry.date || isScheduledPromptPast(entry, nowMillis, timeZone))
+  )
+    return "past";
+  return null;
+}
+
+/** A one-time entry whose moment has passed, whether it ran, was missed or was never future. */
+export function isScheduledPromptPast(
+  entry: ScheduledPrompt,
+  nowMillis: number,
+  timeZone: string | undefined,
+): boolean {
+  if (entry.date === undefined) return false;
+  const wallTime = new Date(`${entry.date}T00:00:00Z`);
+  if (!Number.isFinite(wallTime.getTime()) || wallTime.toISOString().slice(0, 10) !== entry.date)
+    return true;
+  if (!timeZone) return false;
+  wallTime.setUTCHours(entry.hour, entry.minute);
+  const at = DateTime.makeZoned(wallTime, {
+    timeZone,
+    adjustForTimeZone: true,
+    disambiguation: "compatible",
+  });
+  return (
+    Option.isSome(at) &&
+    (DateTime.formatIsoDate(at.value) !== entry.date || at.value.epochMilliseconds <= nowMillis)
+  );
+}
+
+type ScheduledPromptWrite = Exclude<ScheduledPromptOperation, { type: "removeProject" }>;
+
+export function scheduledPromptSaveOperation(
+  initial: ScheduledPrompt,
+  next: ScheduledPrompt,
+  adding: boolean,
+): ScheduledPromptWrite {
+  if (adding) return { type: "upsert", entry: next };
+  const unset = (["days", "date", "runtimeMode"] as const).filter(
+    (key) => initial[key] !== undefined && next[key] === undefined,
+  );
+  return {
+    type: "update",
+    id: next.id,
+    ...(unset.length ? { unset } : {}),
+    changes: {
+      ...(next.days && next.days.join() !== initial.days?.join() ? { days: next.days } : {}),
+      ...(next.date && next.date !== initial.date ? { date: next.date } : {}),
+      ...(next.runtimeMode && next.runtimeMode !== initial.runtimeMode
+        ? { runtimeMode: next.runtimeMode }
+        : {}),
+      ...(next.title !== initial.title ? { title: next.title } : {}),
+      ...(next.prompt !== initial.prompt ? { prompt: next.prompt } : {}),
+      ...(next.enabled !== initial.enabled ? { enabled: next.enabled } : {}),
+      ...(next.hour !== initial.hour ? { hour: next.hour } : {}),
+      ...(next.minute !== initial.minute ? { minute: next.minute } : {}),
+    },
+  };
+}
+
+/** Whether the saved entry carries what the operation asked for, including cleared fields. */
+export function scheduledPromptWasApplied(
+  saved: ScheduledPrompt | undefined,
+  operation: ScheduledPromptWrite,
+): boolean {
+  if (operation.type === "remove") return saved === undefined;
+  if (
+    !saved ||
+    (operation.type === "update" && operation.unset?.some((key) => saved[key] !== undefined))
+  )
+    return false;
+  const expected: Readonly<Record<string, unknown>> =
+    operation.type === "upsert" ? operation.entry : operation.changes;
+  const actual: Readonly<Record<string, unknown>> = saved;
+  const keys =
+    operation.type === "upsert"
+      ? new Set([...Object.keys(actual), ...Object.keys(expected)])
+      : new Set(Object.keys(expected));
+  return [...keys].every((key) => JSON.stringify(actual[key]) === JSON.stringify(expected[key]));
 }
 
 export function projectScriptsOverridePatch(

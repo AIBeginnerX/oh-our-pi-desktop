@@ -23,6 +23,8 @@ import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawne
 import * as AcpErrors from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/schema";
 
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+
 import { ServerConfig } from "../../config.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../antigravityAuthSupport.ts";
 import type { AcpSessionRuntimeEvent } from "../acp/AcpSessionRuntime.ts";
@@ -1443,6 +1445,42 @@ it.layer(layer)("AntigravityAdapter", (it) => {
       expect(h.controls.closed).toBe(1);
       expect(yield* h.adapter.hasSession(threadId)).toBe(false);
     }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "resolves new nested files inside a symlinked workspace and rejects escapes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.makeTempDirectoryScoped();
+        const workspace = path.join(base, "workspace");
+        const cwd = path.join(base, "alias");
+        yield* fs.makeDirectory(workspace);
+        yield* fs.symlink(workspace, cwd);
+        const h = yield* makeHarness();
+        yield* h.adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+        const write = h.fileHandlers.write!;
+        const request = (target: string) =>
+          write({
+            sessionId: nativeSessionId,
+            path: target,
+            content: "created",
+          });
+        yield* request(path.join(cwd, "new", "nested", "file"));
+        expect(yield* fs.readFileString(path.join(workspace, "new", "nested", "file"))).toBe(
+          "created",
+        );
+        yield* fs.symlink(base, path.join(cwd, "link"));
+        yield* fs.symlink(path.join(base, "absent"), path.join(cwd, "dangling"));
+        for (const target of ["link/missing/file", "../missing/file", "dangling"]) {
+          expect((yield* request(cwd + "/" + target).pipe(Effect.flip))._tag).toBe(
+            "AcpRequestError",
+          );
+        }
+        expect(yield* fs.exists(path.join(base, "missing"))).toBe(false);
+        expect(yield* fs.exists(path.join(base, "absent"))).toBe(false);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("serves client file reads and writes only inside the session roots", () =>

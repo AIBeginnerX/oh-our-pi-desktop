@@ -20,9 +20,16 @@ export const agentDeviceDescription =
   "Allow new agent sessions in this environment to start and control local and remote devices, with required tools set up automatically.";
 
 export function platformSetupStatus(state: DeviceServiceState, platform: DevicePlatform) {
-  const availability = state.hosts
+  const readyHosts = state.hosts.filter(
+    (host) =>
+      (state.hostStatuses[host.id]?.status ??
+        (host.kind === "local" ? state.hostStatus : undefined)) === "ready",
+  );
+  const hosts = readyHosts.length ? readyHosts : state.hosts;
+  const candidates = hosts
     .flatMap((host) => host.platforms)
-    .find((candidate) => candidate.platform === platform);
+    .filter((candidate) => candidate.platform === platform);
+  const availability = candidates.find((candidate) => candidate.available) ?? candidates[0];
   if (!availability?.available) {
     return {
       ready: false,
@@ -30,14 +37,17 @@ export function platformSetupStatus(state: DeviceServiceState, platform: DeviceP
     };
   }
   if (
-    state.hostStatus === "ready" &&
-    !state.devices.some((device) => device.platform === platform)
+    readyHosts.length > 0 &&
+    !state.devices.some(
+      (device) =>
+        device.platform === platform && readyHosts.some((host) => host.id === device.hostId),
+    )
   ) {
     return {
       ready: false,
       message:
         platform === "ios"
-          ? "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components."
+          ? "No iOS simulator found. On the Mac hosting the simulator, install an iOS runtime in Xcode Settings → Components, then create an iPhone in Devices and Simulators."
           : "The Android SDK is installed, but no virtual device exists. Create one in Android Studio → Device Manager.",
     };
   }

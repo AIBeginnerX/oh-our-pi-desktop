@@ -2236,10 +2236,7 @@ code {
   margin: 0;
 }
 
-/*
- * Workflow board motion. Nothing here repeats: running work is marked by a still ring and dot,
- * and a card or edge plays its settle animation once.
- */
+/* Workflow cards, edges, and settled task marks animate once. */
 @utility wf-edge-draw {
   stroke-dasharray: var(--wf-length);
   stroke-dashoffset: var(--wf-length);
@@ -2259,23 +2256,9 @@ code {
   animation: wf-task-draw 200ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* The light occupies a third of the row, so two of its widths reach the far edge. */
-@utility wf-task-underline {
-  animation: wf-task-sweep 1.6s ease-in-out infinite alternate;
-}
-
 @keyframes wf-task-draw {
   from {
     stroke-dashoffset: 1;
-  }
-}
-
-@keyframes wf-task-sweep {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(200%);
   }
 }
 

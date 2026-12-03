@@ -105,7 +105,8 @@ export interface ClaudeTurnState {
   readonly heldResults: Array<SDKResultMessage>;
   nextSyntheticAssistantBlockIndex: number;
   authenticationFailureMessage: string | undefined;
-  rejectedRateLimitTypes: Set<string>;
+  /** Rejected window types, each with the epoch seconds its limit resets at when the event named one. */
+  rejectedRateLimitTypes: Map<string, number | undefined>;
   latestAssistantRateLimited: boolean;
   emittedThinkingText: boolean;
   readonly thinkingSnapshotIds: Set<string>;

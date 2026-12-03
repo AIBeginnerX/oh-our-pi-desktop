@@ -6,6 +6,7 @@ import {
 import { ComposerFooterModeControls } from "./ChatComposer.footer";
 import { CrewChip } from "./CrewChip";
 import { GoalChip } from "./GoalChip";
+import { LimitResumeChip } from "./LimitResumeChip";
 import type { EnvironmentId, ModelSelection } from "@t3tools/contracts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
@@ -969,7 +970,14 @@ export function useComposerRestingChrome(args: {
         disabled={providerCatalogPending || isSendBusy}
       />
       {typeof composerDraftTarget === "string" ? null : (
-        <GoalChip environmentId={environmentId} threadId={composerDraftTarget.threadId} />
+        <>
+          <GoalChip environmentId={environmentId} threadId={composerDraftTarget.threadId} />
+          <LimitResumeChip
+            environmentId={environmentId}
+            threadId={composerDraftTarget.threadId}
+            providers={providerInstanceEntries.map((entry) => entry.snapshot)}
+          />
+        </>
       )}
 
       <>

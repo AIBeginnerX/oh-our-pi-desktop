@@ -31,6 +31,7 @@ import {
   ProviderApprovalDecision,
   ThreadId,
   ProviderSendTurnInput,
+  USAGE_LIMIT_ERROR_CODE,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "node:crypto";
@@ -75,6 +76,7 @@ import {
   type CodexRateLimitSnapshot,
   codexRateLimitsToUpdate,
   codexUsageLimitMessage,
+  codexUsageLimitResetsAt,
   mergeCodexRateLimits,
 } from "./codexUsageLimits.ts";
 const isCodexAppServerProcessExitedError = Schema.is(CodexErrors.CodexAppServerProcessExitedError);
@@ -2455,11 +2457,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 };
               } else if (turnError?.codexErrorInfo === "usageLimitExceeded") {
                 usageLimitMessage = codexUsageLimitMessage(rateLimits, event.createdAt);
+                const usageLimitResetsAt = codexUsageLimitResetsAt(rateLimits, event.createdAt);
                 usageLimitError = {
                   ...runtimeEventBase(event, event.threadId),
                   type: "runtime.error",
                   payload: {
                     message: usageLimitMessage,
+                    code: USAGE_LIMIT_ERROR_CODE,
+                    ...(usageLimitResetsAt ? { resetsAt: usageLimitResetsAt } : {}),
                     class: "provider_error",
                     ...(turnError.message ? { detail: turnError.message } : {}),
                   },

@@ -5,6 +5,8 @@ import { PanelRightIcon, PictureInPicture2, XIcon } from "lucide-react";
 import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  lazy,
+  Suspense,
   useCallback,
   useLayoutEffect,
   useRef,
@@ -34,7 +36,6 @@ import {
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useDeviceState } from "~/state/device";
 
-import { DeviceStreamView } from "../device/DeviceStreamView";
 import type { DeviceScreenSize } from "@t3tools/client-runtime/device/stream";
 import { previewBridge } from "./previewBridge";
 import {
@@ -50,6 +51,10 @@ import {
   resolvePreviewMiniPlayerFrame,
   resolvePreviewMiniPlayerSourceSize,
 } from "./previewMiniPlayerLayout";
+
+const DeviceStreamView = lazy(() =>
+  import("../device/DeviceStreamView").then((module) => ({ default: module.DeviceStreamView })),
+);
 
 interface PointerGesture {
   readonly pointerId: number;
@@ -294,16 +299,18 @@ function DeviceMiniPlayer({
           className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]"
           style={{ zIndex: PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX }}
         >
-          <DeviceStreamView
-            environmentId={threadRef.environmentId}
-            platform={source.platform}
-            deviceId={source.deviceId}
-            hostId={source.hostId}
-            deviceName={device?.name ?? source.name}
-            deviceDescription={`${hostLabel} · ${device?.version ?? source.platform}`}
-            visible
-            onScreen={setScreen}
-          />
+          <Suspense fallback={null}>
+            <DeviceStreamView
+              environmentId={threadRef.environmentId}
+              platform={source.platform}
+              deviceId={source.deviceId}
+              hostId={source.hostId}
+              deviceName={device?.name ?? source.name}
+              deviceDescription={`${hostLabel} · ${device?.version ?? source.platform}`}
+              visible
+              onScreen={setScreen}
+            />
+          </Suspense>
         </div>
       )}
     </MiniPlayerShell>

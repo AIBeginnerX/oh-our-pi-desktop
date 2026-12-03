@@ -15,6 +15,7 @@ import { type TimestampFormat } from "@t3tools/contracts/settings";
 import {
   ChevronDownIcon,
   CircleAlertIcon,
+  CircleStopIcon,
   ClockIcon,
   GitBranchIcon,
   TerminalIcon,
@@ -27,6 +28,7 @@ import {
   formatWorkingDurationLabel,
   resolveSidebarDropTarget,
   sidebarMarkerId,
+  stoppedByRestart,
   type SidebarListMarker,
 } from "./Sidebar.logic";
 import { ThreadPullRequestsMiniList, type TerminalStatusIndicator } from "./ThreadStatusIndicators";
@@ -202,7 +204,12 @@ export function SidebarThreadTooltip({
               </div>
             </div>
           ) : null}
-          {thread.session?.status === "error" && thread.session.lastError ? (
+          {stoppedByRestart(thread.session) ? (
+            <div className="flex items-center gap-2 text-muted-foreground">
+              <CircleStopIcon className="size-3 shrink-0" />
+              <span>{t("Stopped")}</span>
+            </div>
+          ) : thread.session?.status === "error" && thread.session.lastError ? (
             <div className="flex min-w-0 items-center gap-2 text-destructive-foreground">
               <CircleAlertIcon className="size-3 shrink-0 stroke-current" />
               <div className="min-w-0 truncate">{t("Error occurred")}</div>

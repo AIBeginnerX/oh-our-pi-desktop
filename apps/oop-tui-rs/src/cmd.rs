@@ -18,6 +18,7 @@ pub fn run(app: &mut App, name: &str, argument: &str) -> bool {
         "computers" => crate::lists::open_computers(app),
         "goal" => crate::cmd_goal::run(app, argument),
         "autofix" => crate::cmd_autofix::run(app, argument),
+        "limit-resume" => crate::cmd_limit_resume::run(app, argument),
         "crew" => crate::cmd_crew::run(app, argument),
         "provider" => crate::cmd_provider::run(app, argument),
         "mobile" => crate::mobile::command(app),

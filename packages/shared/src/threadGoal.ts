@@ -90,6 +90,12 @@ export const CREW_AUDIT_SKIPPED_ACTIVITY = "crew.audit-skipped";
 /** Crew activity kind the lead thread gets when the follow-up cap dropped unfinished crew results. */
 export const CREW_RESULTS_DROPPED_ACTIVITY = "crew.results-dropped";
 
+/**
+ * Crew activity kind the lead thread gets once when the audit fix loop ends on a limit
+ * (`CREW_MAX_FIX_ROUNDS` or `CREW_MAX_FOLLOW_UPS`) while the auditor still asks for changes.
+ */
+export const CREW_AUDIT_CAPPED_ACTIVITY = "crew.audit-capped";
+
 /** Crew and diff-capture activity kinds the goal reads from the lead thread. */
 export const THREAD_GOAL_CREW_ACTIVITY_KINDS = [
   "task.started",

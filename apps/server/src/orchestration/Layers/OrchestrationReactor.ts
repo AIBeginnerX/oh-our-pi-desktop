@@ -13,6 +13,7 @@ import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeInge
 import { ThreadDeletionReactor } from "../Services/ThreadDeletionReactor.ts";
 import * as ThreadGoalReactor from "../ThreadGoalReactor.ts";
 import * as PullRequestAutoFixReactor from "../PullRequestAutoFixReactor.ts";
+import * as ThreadLimitResumeReactor from "../ThreadLimitResumeReactor.ts";
 import * as ThreadPlanContinuationReactor from "../ThreadPlanContinuationReactor.ts";
 import * as ThreadSettlementReactor from "../ThreadSettlementReactor.ts";
 import * as PullRequestSyncReactor from "../PullRequestSyncReactor.ts";
@@ -36,6 +37,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   );
   const threadPlanContinuationReactor =
     yield* ThreadPlanContinuationReactor.ThreadPlanContinuationReactor;
+  const threadLimitResumeReactor = yield* ThreadLimitResumeReactor.ThreadLimitResumeReactor;
   const pullRequestSyncReactor = yield* PullRequestSyncReactor.PullRequestSyncReactor;
   const threadPullRequestReactor = yield* ThreadPullRequestReactor.ThreadPullRequestReactor;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
@@ -64,6 +66,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     yield* threadGoalReactor.start();
     if (Option.isSome(pullRequestAutoFixReactor)) yield* pullRequestAutoFixReactor.value.start();
     yield* threadPlanContinuationReactor.start();
+    yield* threadLimitResumeReactor.start();
     yield* pullRequestSyncReactor.start();
     yield* agentAwarenessRelay.start();
     yield* storageCleanup.start();

@@ -129,6 +129,13 @@ pub const COMMANDS: &[Command] = &[
         "프로바이더 관리",
     ),
     cmd(
+        "limit-resume",
+        &[],
+        Some("[on|off]"),
+        "Continue by itself after a usage limit",
+        "사용 한도 후 자동으로 이어가기",
+    ),
+    cmd(
         "dag-workflow",
         &["workflow"],
         Some("[on|off|n]"),

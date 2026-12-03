@@ -23,7 +23,7 @@ const diagnose = (
   environment: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = "darwin",
 ) =>
-  LocalDeviceHost.__testing.platformReason("android").pipe(
+  LocalDeviceHost.__testing.androidPlatformReason.pipe(
     Effect.provideService(HostProcessEnvironment, environment),
     Effect.provideService(HostProcessPlatform, platform),
     Effect.provideService(
@@ -34,6 +34,33 @@ const diagnose = (
     ),
     Effect.provide(platform === "win32" ? NodePath.layerWin32 : NodePath.layerPosix),
   );
+
+it.effect("requires simctl from the selected Xcode installation for iPhone simulators", () =>
+  Effect.gen(function* () {
+    for (const installed of [false, true]) {
+      const reason = yield* LocalDeviceHost.__testing.iosPlatformReason.pipe(
+        Effect.provideService(HostProcessPlatform, "darwin"),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: ({ command, args }) => {
+            expect([command, ...args]).toEqual(["xcrun", "--find", "simctl"]);
+            return Effect.succeed({
+              code: ChildProcessSpawner.ExitCode(installed ? 0 : 1),
+              stdout: installed ? "/Developer/usr/bin/simctl" : "",
+              stderr: "",
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            });
+          },
+        }),
+      );
+      if (installed) expect(reason).toBeNull();
+      else expect(reason).toContain("Xcode");
+    }
+  }),
+);
 
 describe("Android SDK availability", () => {
   it.effect("explains that adb alone is insufficient to launch an emulator", () =>

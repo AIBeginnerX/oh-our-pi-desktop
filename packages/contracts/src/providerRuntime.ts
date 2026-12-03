@@ -94,6 +94,9 @@ export type RuntimeContentStreamKind = typeof RuntimeContentStreamKind.Type;
 const RuntimeSessionExitKind = Schema.Literals(["graceful", "error"]);
 export type RuntimeSessionExitKind = typeof RuntimeSessionExitKind.Type;
 
+/** `RuntimeErrorPayload.code` of a turn that a provider usage limit stopped. */
+export const USAGE_LIMIT_ERROR_CODE = "usage_limit";
+
 const RuntimeErrorClass = Schema.Literals([
   "provider_error",
   "transport_error",
@@ -813,6 +816,8 @@ const RuntimeErrorPayload = Schema.Struct({
   code: Schema.optional(TrimmedNonEmptyStringSchema),
   class: Schema.optional(RuntimeErrorClass),
   detail: Schema.optional(Schema.Unknown),
+  /** When the usage limit that stopped the turn resets; only with `code: "usage_limit"`. */
+  resetsAt: Schema.optional(IsoDateTime),
 });
 export type RuntimeErrorPayload = typeof RuntimeErrorPayload.Type;
 

@@ -15,6 +15,7 @@ import {
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   nextScheduledPromptAt,
+  scheduledPromptDays,
   scheduledPromptOccurrence,
   SCHEDULED_PROMPT_LATE_LIMIT_MS,
 } from "@t3tools/shared/scheduledPrompts";
@@ -79,7 +80,7 @@ export const runOccurrence = Effect.fn("ScheduledPrompts.runOccurrence")(functio
     defaults.defaultModelSelection,
     yield* registry.getProviders,
   );
-  const runtimeMode = defaults.defaultRuntimeMode;
+  const runtimeMode = entry.runtimeMode ?? defaults.defaultRuntimeMode;
   const interactionMode = DEFAULT_PROVIDER_INTERACTION_MODE;
   const occurrence = `scheduled-prompt:${entry.id}:${scheduledPromptOccurrence(targetMillis)}`;
   const threadId = ThreadId.make(occurrence);
@@ -137,10 +138,41 @@ export const runOccurrence = Effect.fn("ScheduledPrompts.runOccurrence")(functio
   });
 });
 
+// What decides when and how an entry runs; a change to any of it between planning and running
+// means the plan is stale.
+export function isSameSchedule(a: ScheduledPrompt, b: ScheduledPrompt): boolean {
+  const aDays = [...(scheduledPromptDays(a) ?? [])].sort((x, y) => x - y);
+  const bDays = [...(scheduledPromptDays(b) ?? [])].sort((x, y) => x - y);
+  return (
+    a.hour === b.hour &&
+    a.minute === b.minute &&
+    a.date === b.date &&
+    a.runtimeMode === b.runtimeMode &&
+    aDays.length === bDays.length &&
+    aDays.every((day, index) => day === bDays[index])
+  );
+}
+
 /** @public Layer construction is part of the canonical Effect module API. */
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const settingsService = yield* ServerSettingsService;
+    const disableIfUnchanged = (entry: ScheduledPrompt) =>
+      settingsService.updateSettings(
+        {
+          scheduledPromptOperations: [
+            { type: "update", id: entry.id, changes: { enabled: false } },
+          ],
+        },
+        (latest) =>
+          latest.scheduledPrompts.some(
+            (stored) =>
+              stored.id === entry.id &&
+              stored.projectId === entry.projectId &&
+              stored.enabled &&
+              isSameSchedule(stored, entry),
+          ),
+      );
     const changes = yield* settingsService.subscribeChanges;
     const waitForChange = Stream.runDrain(Stream.take(Stream.concat(changes, Stream.never), 1));
 
@@ -150,13 +182,33 @@ export const layer = Layer.effectDiscard(
         while (true) {
           const settings = yield* settingsService.getSettings.pipe(Effect.option);
           const now = yield* Clock.currentTimeMillis;
-          const pending =
-            Option.getOrUndefined(settings)
-              ?.scheduledPrompts.filter((entry) => entry.enabled)
-              .map((entry) => ({
-                entry,
-                target: nextScheduledPromptAt(plannedAfter ?? now, entry.hour, entry.minute),
-              })) ?? [];
+          const planFrom = plannedAfter ?? now;
+          const enabled = Option.getOrUndefined(settings)?.scheduledPrompts.filter(
+            (entry) => entry.enabled,
+          );
+          const pending: Array<{ entry: ScheduledPrompt; target: number }> = [];
+          for (const entry of enabled ?? []) {
+            const target = nextScheduledPromptAt(planFrom, entry);
+            if (target !== undefined) {
+              pending.push({ entry, target });
+              continue;
+            }
+            // A one-time entry whose moment passed without a run: the server was down or the
+            // date was already past. It does not run late, and stays off so the list shows it.
+            yield* Effect.logWarning("One-time scheduled prompt missed, disabling it", {
+              scheduleId: entry.id,
+            });
+            yield* disableIfUnchanged(entry).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning("Could not disable a missed scheduled prompt", {
+                    scheduleId: entry.id,
+                    cause,
+                  }),
+              ),
+            );
+          }
           if (pending.length === 0) {
             plannedAfter = undefined;
             yield* waitForChange;
@@ -180,9 +232,11 @@ export const layer = Layer.effectDiscard(
             yield* Effect.gen(function* () {
               const latest = yield* settingsService.getSettings;
               const current = latest.scheduledPrompts.find(({ id }) => id === entry.id);
-              if (!current || current.hour !== entry.hour || current.minute !== entry.minute)
-                return;
+              if (!current?.enabled || !isSameSchedule(current, entry)) return;
               const outcome = yield* runOccurrence(current, latest, target);
+              if (current.date !== undefined && outcome !== "project-missing") {
+                yield* disableIfUnchanged(current);
+              }
               // A deleted project never comes back, and nothing in the settings shows its
               // entries, so they would otherwise count against the limit for good.
               if (outcome === "project-missing") {

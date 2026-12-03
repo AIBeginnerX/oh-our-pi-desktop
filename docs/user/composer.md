@@ -17,8 +17,9 @@ attachment instead, so the agent can inspect it without filling the model
 context. A smaller paste also becomes an attachment when inserting it would
 exceed the message limit. On a hardware keyboard, use `Cmd+Shift+V` on Apple
 devices or `Ctrl+Shift+V` elsewhere to keep a long paste as editable text in the
-composer instead. While the agent is asking you a question, a paste stays as
-plain text.
+composer instead. When you answer a question from the agent, pasted text stays
+editable in your answer. A large paste can still become a text-file attachment
+when the question accepts files.
 
 After Claude finishes a turn, the empty composer may show a suggested next prompt.
 Press Tab or tap the suggestion on your phone to add it to your draft. Suggestions
@@ -114,6 +115,18 @@ as blocked, and it turns done once they pass. The control shows how many
 continuations were used and whether the goal is done, blocked, or stopped. Stopping or interrupting
 a turn does not start another one; select **Stop goal** to end the goal. Saving a changed goal
 restarts the count.
+
+## Continue after a usage limit
+
+When a usage limit stops a chat, OOP can send "continue" for you once the limit resets, so the
+work picks up while you are away. It is off by default and set per chat, for Claude and Codex
+chats only. Turn it on with the switch in the clock button's menu in the composer, or with the
+switch that appears under the error when the limit hits. The button then shows the time the chat
+will continue, or that the reset time is unknown; open it to turn the setting off.
+
+OOP sends one "continue" for each message you wrote, and the chat keeps its permission mode. It
+does nothing when the reset time is unknown, when more than 24 hours have passed since the
+reset, when the chat is archived, or when you have replied in the meantime.
 
 ## Continue unfinished plans
 

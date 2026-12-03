@@ -45,6 +45,7 @@ const make = Effect.gen(function* () {
               task: input.task,
               title: input.title,
               writeScope: input.writeScope,
+              doNot: input.doNot,
               verify: input.verify,
               doneWhen: input.doneWhen,
               isolation: input.isolation,

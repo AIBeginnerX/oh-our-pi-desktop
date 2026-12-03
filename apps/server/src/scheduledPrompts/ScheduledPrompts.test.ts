@@ -40,11 +40,12 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import * as RestartContinuations from "../restartContinuations.ts";
-import { ServerSettingsService } from "../serverSettings.ts";
-import { layer, runOccurrence } from "./ScheduledPrompts.ts";
+import { layerTest as settingsTestLayer, ServerSettingsService } from "../serverSettings.ts";
+import { isSameSchedule, layer, runOccurrence } from "./ScheduledPrompts.ts";
 
 const base = new Date(2026, 10, 16, 9, 0).getTime();
 const target = new Date(2026, 10, 16, 9, 15).getTime();
+const nextDayTarget = new Date(2026, 10, 17, 9, 15).getTime();
 const schedules: ScheduledPrompt = {
   id: "daily",
   projectId: ProjectId.make("project"),
@@ -107,6 +108,7 @@ const setupScheduler = Effect.fnUntraced(function* (
   options?: {
     readonly start?: number;
     readonly wakeLateBy?: number;
+    readonly rescheduleAtWrite?: ScheduledPrompt;
     readonly beforeCleanupWrite?: Effect.Effect<void>;
   },
 ) {
@@ -135,10 +137,18 @@ const setupScheduler = Effect.fnUntraced(function* (
   };
   const settingsLayer = Layer.mock(ServerSettingsService, {
     getSettings: Effect.sync(() => current),
-    updateSettings: (patch) =>
+    updateSettings: (patch, when) =>
       Effect.gen(function* () {
         yield* options?.beforeCleanupWrite ?? Effect.void;
-        current = applyServerSettingsPatch(current, patch);
+        if (options?.rescheduleAtWrite) {
+          current = {
+            ...current,
+            scheduledPrompts: current.scheduledPrompts.map((entry) =>
+              entry.id === options.rescheduleAtWrite?.id ? options.rescheduleAtWrite : entry,
+            ),
+          };
+        }
+        if (!when || when(current)) current = applyServerSettingsPatch(current, patch);
         yield* Deferred.succeed(removed, current.scheduledPrompts);
         return current;
       }),
@@ -180,6 +190,32 @@ const awaitRun = Effect.gen(function* () {
 });
 
 it.layer(Layer.empty)("Scheduled prompts", (it) => {
+  it.effect("clears optional fields without reviving a stopped or removed entry", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsService;
+      const edit = {
+        type: "update",
+        id: schedules.id,
+        changes: { minute: 45 },
+        unset: ["date", "days", "runtimeMode"],
+      } as const;
+      const result = yield* service.updateSettings({ scheduledPromptOperations: [edit] });
+      assert.deepEqual(result.scheduledPrompts, [{ ...schedules, enabled: false, minute: 45 }]);
+      const deleted = yield* service.updateSettings({
+        scheduledPromptOperations: [{ type: "remove", id: schedules.id }, edit],
+      });
+      assert.deepEqual(deleted.scheduledPrompts, []);
+    }).pipe(
+      Effect.provide(
+        settingsTestLayer({
+          scheduledPrompts: [
+            { ...schedules, enabled: false, date: "2026-11-16", days: [1], runtimeMode: "auto" },
+          ],
+        }),
+      ),
+    ),
+  );
+
   it.effect("creates a thread and starts the saved prompt at the configured minute", () =>
     Effect.gen(function* () {
       yield* createProject;
@@ -338,4 +374,131 @@ it.layer(Layer.empty)("Scheduled prompts", (it) => {
       assert.equal(yield* engine.latestSequence, deleted);
     }).pipe(Effect.provide(testLayer)),
   );
+
+  const withEntry = (entry: ScheduledPrompt): ServerSettings => ({
+    ...settings,
+    scheduledPrompts: [entry],
+  });
+
+  for (const date of ["2026-11-15", "2026-11-16"]) {
+    it.effect(`keeps the new date when the schedule for ${date} moves before cleanup`, () =>
+      Effect.gen(function* () {
+        yield* createProject;
+        const moved = { ...schedules, date: "2026-12-01" };
+        const later = { ...schedules, id: "later", hour: 13 };
+        const { removed } = yield* setupScheduler(
+          { ...settings, scheduledPrompts: [{ ...schedules, date }, later] },
+          { start: near, rescheduleAtWrite: moved },
+        );
+        yield* TestClock.setTime(target);
+        assert.deepEqual(yield* removed, [moved, later]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  }
+
+  it.effect("runs a one-time entry once and then saves it disabled", () =>
+    Effect.gen(function* () {
+      yield* createProject;
+      const { completed } = yield* awaitRun;
+      const once = { ...schedules, date: "2026-11-16" };
+      const { removed } = yield* setupScheduler(withEntry(once), { start: near });
+      yield* TestClock.setTime(target);
+      yield* completed;
+      const saved = yield* removed;
+      assert.deepEqual(saved, [{ ...once, enabled: false }]);
+      const snapshots = yield* ProjectionSnapshotQuery;
+      assert.isTrue(Option.isSome(yield* snapshots.getThreadShellById(threadId)));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("disables a one-time entry whose date passed while the server was down", () =>
+    Effect.gen(function* () {
+      yield* createProject;
+      const missed = { ...schedules, date: "2026-11-15" };
+      // A later daily entry keeps a timer set, which the scheduler setup waits for.
+      const daily = { ...schedules, id: "later", hour: 13 };
+      const { removed } = yield* setupScheduler(
+        { ...settings, scheduledPrompts: [missed, daily] },
+        { start: near },
+      );
+      assert.deepEqual(yield* removed, [{ ...missed, enabled: false }, daily]);
+      const snapshots = yield* ProjectionSnapshotQuery;
+      assert.isTrue(
+        Option.isNone(
+          yield* snapshots.getThreadShellById(
+            ThreadId.make("scheduled-prompt:daily:2026-11-15T09:15"),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("disables a one-time entry the machine slept through by more than an hour", () =>
+    Effect.gen(function* () {
+      yield* createProject;
+      const once = { ...schedules, date: "2026-11-16" };
+      const { removed } = yield* setupScheduler(withEntry(once), {
+        wakeLateBy: sleptToTheLimit + 1,
+      });
+      yield* TestClock.adjust(60_000);
+      assert.deepEqual(yield* removed, [{ ...once, enabled: false }]);
+      const snapshots = yield* ProjectionSnapshotQuery;
+      assert.isTrue(Option.isNone(yield* snapshots.getThreadShellById(threadId)));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("waits for a chosen weekday and skips the days in between", () =>
+    Effect.gen(function* () {
+      yield* createProject;
+      const { completed } = yield* awaitRun;
+      // 2026-11-16 is a Monday; only Tuesday is chosen.
+      const tuesdays = { ...schedules, days: [2] };
+      const { timerSet } = yield* setupScheduler(withEntry(tuesdays), { start: near });
+      // The first one-minute timer, set 30 seconds before the target, ends here.
+      yield* TestClock.setTime(target + 30_000);
+      yield* timerSet(60_000);
+      const snapshots = yield* ProjectionSnapshotQuery;
+      assert.isTrue(Option.isNone(yield* snapshots.getThreadShellById(threadId)));
+      yield* TestClock.setTime(nextDayTarget);
+      yield* completed;
+      assert.isTrue(
+        Option.isSome(
+          yield* snapshots.getThreadShellById(
+            ThreadId.make("scheduled-prompt:daily:2026-11-17T09:15"),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("uses the entry's runtime mode, and the project default when it has none", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(target);
+      yield* createProject;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      yield* runOccurrence({ ...schedules, runtimeMode: "full-access" }, settings, target);
+      const own = Option.getOrThrow(yield* snapshots.getThreadDetailById(threadId));
+      assert.equal(own.runtimeMode, "full-access");
+      const later = target + 15 * 60_000;
+      yield* runOccurrence({ ...schedules, minute: 30 }, settings, later);
+      const inherited = Option.getOrThrow(
+        yield* snapshots.getThreadDetailById(
+          ThreadId.make("scheduled-prompt:daily:2026-11-16T09:30"),
+        ),
+      );
+      assert.equal(inherited.runtimeMode, "approval-required");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it("notices a changed day list, date or mode but not an equivalent day list", () => {
+    assert.isTrue(isSameSchedule(schedules, { ...schedules, title: "Renamed" }));
+    assert.isTrue(
+      isSameSchedule({ ...schedules, days: [1, 3] }, { ...schedules, days: [3, 1, 3] }),
+    );
+    assert.isTrue(isSameSchedule(schedules, { ...schedules, days: [] }));
+    assert.isFalse(isSameSchedule(schedules, { ...schedules, days: [1] }));
+    assert.isFalse(isSameSchedule(schedules, { ...schedules, date: "2026-11-16" }));
+    assert.isFalse(isSameSchedule(schedules, { ...schedules, runtimeMode: "auto" }));
+    assert.isFalse(isSameSchedule(schedules, { ...schedules, minute: 16 }));
+  });
 });

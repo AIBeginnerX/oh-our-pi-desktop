@@ -1,6 +1,44 @@
 {
   "versions": [
     {
+      "version": "0.0.168",
+      "date": "2026-12-03",
+      "highlights": [
+        {
+          "en": "A chat stopped by a usage limit can continue by itself. Turn it on per chat with the switch in the composer's clock button menu, or the switch under the limit error. Once the limit resets, OOP sends \"continue\" for you, once per message you wrote. It is off by default and works for Claude and Codex chats. It does nothing when the reset time is unknown, more than 24 hours after the reset, or after you have replied yourself; a message you send always wins over the automatic one.",
+          "ko": "사용 한도로 멈춘 채팅이 한도가 풀리면 스스로 이어서 작업할 수 있습니다. 입력창의 시계 버튼 메뉴나 한도 오류 아래에 나오는 스위치로 채팅마다 켭니다. 한도가 풀리면 OOP가 대신 \"continue\"를 보내며, 직접 쓴 메시지 하나당 한 번만 보냅니다. 기본값은 꺼짐이고 Claude와 Codex 채팅에서 동작합니다. 풀리는 시각을 모르거나, 풀린 지 24시간이 지났거나, 그사이 직접 답장했으면 보내지 않습니다. 직접 보낸 메시지가 항상 자동 메시지보다 먼저입니다."
+        },
+        {
+          "en": "Scheduled prompts can repeat on chosen weekdays or run once on a date, and each can have its own permission mode. A once-only prompt turns itself off after it runs, and one whose time passed while the server was down is marked as passed instead of running late. Times follow the server's time zone, and an edit from one device no longer undoes a newer change or brings back a prompt stopped or deleted on another.",
+          "ko": "예약 프롬프트를 원하는 요일에만 반복하거나 특정 날짜에 한 번만 실행할 수 있고, 예약마다 권한 모드를 따로 정할 수 있습니다. 한 번만 실행하는 예약은 실행 후 스스로 꺼지며, 서버가 꺼져 있는 동안 시각이 지나면 늦게 실행하지 않고 지난 예약으로 표시됩니다. 시각은 서버의 시간대를 따르고, 한 기기에서 고친 내용이 다른 기기의 더 최신 변경을 덮거나 멈추거나 지운 예약을 되살리지 않습니다."
+        },
+        {
+          "en": "The crew's auditor can judge a change against your own rules. Put plain-language Markdown files in .agents/checks/ at the project root, one check per file; the auditor reports which checks it applied and which it skipped. A re-review after a fix now receives the earlier findings and says which were fixed, and a review that hit its limit says so.",
+          "ko": "크루 감사가 팀이 정한 규칙으로 변경을 검토할 수 있습니다. 프로젝트 루트의 .agents/checks/ 폴더에 평범한 문장으로 쓴 Markdown 파일을 두면 파일 하나가 검토 기준 하나가 되고, 감사는 어떤 기준을 적용했고 어떤 기준을 건너뛰었는지 알려 줍니다. 수정 뒤 재검토는 이전 지적 사항을 이어받아 고쳐졌는지 표시하고, 검토 횟수 한도에 닿으면 그렇다고 알려 줍니다."
+        },
+        {
+          "en": "Outside agents connected over MCP can search thread titles, wait for a thread to finish or need a person, and pick the provider and model when they start a thread. Waiting changes nothing, so Read only agents can use it.",
+          "ko": "MCP로 연결한 외부 에이전트가 스레드 제목을 검색하고, 스레드가 끝나거나 사람의 응답이 필요해질 때까지 기다리고, 스레드를 시작할 때 공급자와 모델을 고를 수 있습니다. 기다리기는 아무것도 바꾸지 않으므로 읽기 전용 에이전트도 쓸 수 있습니다."
+        },
+        {
+          "en": "A chat stopped by a usage limit no longer keeps showing Working. Work cut off by a server restart now shows as Stopped instead of Failed in the sidebar, notifications, and the terminal app.",
+          "ko": "사용 한도로 멈춘 채팅이 더 이상 계속 Working으로 표시되지 않습니다. 서버 재시작으로 끊긴 작업은 사이드바, 알림, 터미널 앱에서 Failed 대신 Stopped로 표시됩니다."
+        },
+        {
+          "en": "To see the work of one machine, open the sidebar's project filter and choose its environment. View archived threads below the list opens older work from the same machine.",
+          "ko": "한 컴퓨터의 작업만 보려면 사이드바의 프로젝트 필터에서 그 환경을 고릅니다. 목록 아래의 보관된 스레드 보기를 누르면 같은 컴퓨터의 지난 작업을 볼 수 있습니다."
+        },
+        {
+          "en": "In the Agents panel, a working agent no longer shows a light sweeping across its row. The first letter of its state, such as W for Working or T for Thinking, scatters into a ring of particles and gathers back.",
+          "ko": "Agents 패널에서 일하는 에이전트 줄에 좌우로 움직이던 불빛이 사라졌습니다. 대신 상태의 첫 글자(Working은 W, Thinking은 T)가 입자 고리로 흩어졌다가 다시 모입니다."
+        },
+        {
+          "en": "Fixes: Antigravity keeps an agy program you chose as its Binary path and reports a failed sign-in at once. Pasting over selected text counts the message length correctly. Device setup points to the machine that can actually run the device. Storage cleanup works for projects under symlinked folders.",
+          "ko": "수정 사항: Antigravity가 Binary path로 고른 agy 프로그램을 그대로 쓰고, 로그인 실패를 바로 알려 줍니다. 선택한 글자 위에 붙여넣을 때 메시지 길이를 맞게 계산합니다. 기기 설정 화면이 실제로 기기를 돌릴 수 있는 컴퓨터를 안내합니다. 바로가기(심볼릭 링크) 폴더 아래의 프로젝트에서도 저장 공간 정리가 동작합니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.167",
       "date": "2026-11-30",
       "highlights": [

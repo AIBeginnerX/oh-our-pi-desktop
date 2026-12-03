@@ -378,6 +378,8 @@ export function applyServerSettingsPatch(
     crew: crewPatch,
     // Whole replacement for the same reason: a cleared thread goal must not survive a merge.
     threadGoals: threadGoalsPatch,
+    // One thread toggled against the stored list; see below.
+    limitResumeThread: limitResumeThreadPatch,
     scheduledPrompts: scheduledPromptsPatch,
     scheduledPromptOperations,
     // Already translated into `projectSettingsOverrides` above; the legacy
@@ -485,6 +487,15 @@ export function applyServerSettingsPatch(
         ? { scheduledPrompts: scheduledPromptsPatch }
         : {}),
     ...(threadGoalsPatch !== undefined ? { threadGoals: threadGoalsPatch } : {}),
+    ...(limitResumeThreadPatch !== undefined
+      ? {
+          limitResumeThreads: limitResumeThreadPatch.enabled
+            ? current.limitResumeThreads.includes(limitResumeThreadPatch.threadId)
+              ? current.limitResumeThreads
+              : [...current.limitResumeThreads, limitResumeThreadPatch.threadId]
+            : current.limitResumeThreads.filter((id) => id !== limitResumeThreadPatch.threadId),
+        }
+      : {}),
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
       : {}),

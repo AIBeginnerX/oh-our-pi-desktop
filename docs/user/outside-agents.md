@@ -47,8 +47,8 @@ that browser session already holds.
 
 Choose what the agent may do. **Read only** is selected by default:
 
-- **Read only** lets the agent list projects and threads and read messages. It
-  cannot start, message, or change anything.
+- **Read only** lets the agent list projects and threads, read messages, and
+  wait for a thread to finish. It cannot start, message, or change anything.
 - **Supervised**, **Auto-accept edits**, **Auto**, and **Full access** also let
   the agent start and message threads in every project. No thread it starts or
   messages can run with more permissions than the level you pick. See
@@ -66,12 +66,21 @@ Outside agents can call these tools:
 
 - `oop_project_list` — list active projects in the environment.
 - `oop_thread_list` — list active threads in one project (pass `projectId`) or
-  across every project (pass `allProjects: true`).
+  across every project (pass `allProjects: true`). Pass `query` to keep threads
+  whose title contains that text, so an agent can check whether a thread for the
+  work already exists. It matches titles only, not message text.
 - `oop_thread_read` — read recent user and assistant messages from a thread.
   It also shows what the thread is waiting for: pending approval requests and
   pending questions, each with a request id.
-- `oop_thread_start` — create a new thread in a project and start a turn
-  (requires more than **Read only**).
+- `oop_thread_wait` — wait until a thread's turn finishes or the thread needs
+  a person (an approval or a question), then say which happened. It returns at
+  once for a thread that is already idle or already waiting, and gives up after
+  at most 50 seconds with `timedOut: true`, so call it again to keep waiting.
+  It changes nothing, so **Read only** agents can use it.
+- `oop_thread_start` — create a new thread in a project and start a turn. Pass
+  `providerInstanceId` and `model` to choose them instead of the project's
+  default; a choice that is not available is refused with the list of valid
+  ones (requires more than **Read only**).
 - `oop_thread_send` — send a message to an idle thread (requires more than
   **Read only**).
 - `oop_thread_approve` — answer one pending approval request by its request

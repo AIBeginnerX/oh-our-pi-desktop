@@ -2,6 +2,55 @@ import type { MessageCatalog } from "./types";
 
 /** The thread sidebar and the new-thread headline. */
 export const SIDEBAR_MESSAGES: MessageCatalog = {
+  "View archived threads": {
+    ko: "보관된 스레드 보기",
+    ja: "アーカイブ済みのスレッドを表示",
+    "zh-CN": "查看已归档的会话",
+    es: "Ver hilos archivados",
+  },
+  "All projects": {
+    ko: "모든 프로젝트",
+    ja: "すべてのプロジェクト",
+    "zh-CN": "所有项目",
+    es: "Todos los proyectos",
+  },
+  "Environment: {name}": {
+    ko: "환경: {name}",
+    ja: "環境: {name}",
+    "zh-CN": "环境：{name}",
+    es: "Entorno: {name}",
+  },
+  "Filter threads by environment: {name}": {
+    ko: "환경별 스레드 보기: {name}",
+    ja: "環境でスレッドを絞り込む: {name}",
+    "zh-CN": "按环境筛选会话：{name}",
+    es: "Filtrar hilos por entorno: {name}",
+  },
+  "Filter threads by project or environment": {
+    ko: "프로젝트 또는 환경별 스레드 보기",
+    ja: "プロジェクトまたは環境でスレッドを絞り込む",
+    "zh-CN": "按项目或环境筛选会话",
+    es: "Filtrar hilos por proyecto o entorno",
+  },
+  "Search projects or environments": {
+    ko: "프로젝트 또는 환경 검색",
+    ja: "プロジェクトまたは環境を検索",
+    "zh-CN": "搜索项目或环境",
+    es: "Buscar proyectos o entornos",
+  },
+  "Search projects or environments...": {
+    ko: "프로젝트 또는 환경 검색...",
+    ja: "プロジェクトまたは環境を検索...",
+    "zh-CN": "搜索项目或环境...",
+    es: "Buscar proyectos o entornos...",
+  },
+  "No matching projects or environments.": {
+    ko: "일치하는 프로젝트 또는 환경이 없습니다.",
+    ja: "一致するプロジェクトまたは環境はありません。",
+    "zh-CN": "没有匹配的项目或环境。",
+    es: "No hay proyectos ni entornos que coincidan.",
+  },
+
   Active: { ko: "활성", ja: "アクティブ", "zh-CN": "活跃", es: "Activos" },
   "Add a project": {
     ko: "프로젝트 추가",

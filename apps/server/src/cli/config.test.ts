@@ -29,20 +29,6 @@ const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
 const encodeDesktopBootstrap = Schema.encodeEffect(Schema.fromJsonString(DesktopBackendBootstrap));
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
-const makeDesktopBootstrap = (
-  overrides: Partial<DesktopBackendBootstrapValue> = {},
-): DesktopBackendBootstrapValue => ({
-  mode: "desktop",
-  noBrowser: true,
-  port: 4888,
-  t3Home: "/tmp/t3-bootstrap-home",
-  host: "127.0.0.1",
-  desktopBootstrapToken: "desktop-bootstrap-token",
-  tailscaleServeEnabled: false,
-  tailscaleServePort: 443,
-  ...overrides,
-});
-
 it.layer(NodeServices.layer)("cli config resolution", (it) => {
   const defaultObservabilityConfig = {
     traceMinLevel: "Info",
@@ -60,10 +46,24 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     devAllowedOrigins: [],
   } as const;
 
-  const openBootstrapFd = Effect.fn(function* (payload: DesktopBackendBootstrapValue) {
+  const openBootstrapFd = Effect.fn(function* (
+    overrides: Partial<DesktopBackendBootstrapValue> = {},
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const filePath = yield* fs.makeTempFileScoped({ prefix: "t3-bootstrap-", suffix: ".ndjson" });
-    const encoded = yield* encodeDesktopBootstrap(payload);
+    const t3Home =
+      overrides.t3Home ?? (yield* fs.makeTempDirectoryScoped({ prefix: "t3-bootstrap-home-" }));
+    const encoded = yield* encodeDesktopBootstrap({
+      mode: "desktop",
+      noBrowser: true,
+      port: 4888,
+      host: "127.0.0.1",
+      desktopBootstrapToken: "desktop-bootstrap-token",
+      tailscaleServeEnabled: false,
+      tailscaleServePort: 443,
+      ...overrides,
+      t3Home,
+    });
     yield* fs.writeFileString(filePath, `${encoded}\n`);
     return yield* Effect.acquireRelease(
       Effect.sync(() => NodeFS.openSync(filePath, "r")),
@@ -206,7 +206,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         Effect.flip,
       );
       const fromBootstrap = yield* Effect.gen(function* () {
-        const fd = yield* openBootstrapFd(makeDesktopBootstrap({ host: "::" }));
+        const fd = yield* openBootstrapFd({ host: "::" });
         return yield* resolveServerConfig(flags, Option.none()).pipe(
           withEnv({ T3CODE_BOOTSTRAP_FD: String(fd) }),
           Effect.flip,
@@ -239,7 +239,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         tailscaleServeEnabled: Option.none<boolean>(),
         tailscaleServePort: Option.none<number>(),
       };
-      const resolveWith = (bootstrap: DesktopBackendBootstrapValue) =>
+      const resolveWith = (bootstrap?: Partial<DesktopBackendBootstrapValue>) =>
         Effect.gen(function* () {
           const fd = yield* openBootstrapFd(bootstrap);
           return yield* resolveServerConfig(flags, Option.none()).pipe(
@@ -254,8 +254,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           );
         });
 
-      const locked = yield* resolveWith(makeDesktopBootstrap({ instanceLock: true }));
-      const unlocked = yield* resolveWith(makeDesktopBootstrap());
+      const locked = yield* resolveWith({ instanceLock: true });
+      const unlocked = yield* resolveWith();
 
       expect(locked.instanceLock).toBe(true);
       expect(locked.daemon).toBeUndefined();
@@ -454,13 +454,11 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
       const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-false-flags");
-      const fd = yield* openBootstrapFd(
-        makeDesktopBootstrap({
-          noBrowser: true,
-          tailscaleServeEnabled: false,
-          tailscaleServePort: 443,
-        }),
-      );
+      const fd = yield* openBootstrapFd({
+        noBrowser: true,
+        tailscaleServeEnabled: false,
+        tailscaleServePort: 443,
+      });
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:4173"),
@@ -524,27 +522,24 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("uses bootstrap envelope values as fallbacks when flags and env are absent", () =>
     Effect.gen(function* () {
-      const { join, resolve } = yield* Path.Path;
-      // The resolver absolutises the configured home, so the expectation must
-      // carry the host's drive on Windows.
-      const baseDir = resolve("/tmp/t3-bootstrap-home");
-      const fd = yield* openBootstrapFd(
-        makeDesktopBootstrap({
-          port: 4888,
-          host: "127.0.0.2",
-          t3Home: "/tmp/t3-bootstrap-home",
-          noBrowser: true,
-          desktopBootstrapToken: "desktop-token",
-          desktopAppVersion: "9.8.7",
-          desktopTelemetryFd: 4,
-          desktopTelemetryControlFd: 5,
-          tailscaleServeEnabled: false,
-          tailscaleServePort: 443,
-          otlpTracesUrl: "http://localhost:4318/v1/traces",
-          otlpMetricsUrl: "http://localhost:4318/v1/metrics",
-          otlpLogsUrl: "http://localhost:4318/v1/logs",
-        }),
-      );
+      const { join } = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bootstrap-home-" });
+      const fd = yield* openBootstrapFd({
+        port: 4888,
+        host: "127.0.0.2",
+        t3Home: baseDir,
+        noBrowser: true,
+        desktopBootstrapToken: "desktop-token",
+        desktopAppVersion: "9.8.7",
+        desktopTelemetryFd: 4,
+        desktopTelemetryControlFd: 5,
+        tailscaleServeEnabled: false,
+        tailscaleServePort: 443,
+        otlpTracesUrl: "http://localhost:4318/v1/traces",
+        otlpMetricsUrl: "http://localhost:4318/v1/metrics",
+        otlpLogsUrl: "http://localhost:4318/v1/logs",
+      });
       const derivedPaths = yield* deriveServerPaths(baseDir, undefined);
 
       const resolved = yield* resolveServerConfig(
@@ -662,17 +657,14 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
       const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-env-wins");
-      const fd = yield* openBootstrapFd(
-        makeDesktopBootstrap({
-          port: 4888,
-          host: "127.0.0.2",
-          t3Home: "/tmp/t3-bootstrap-home",
-          noBrowser: false,
-          desktopBootstrapToken: "desktop-token",
-          tailscaleServeEnabled: false,
-          tailscaleServePort: 443,
-        }),
-      );
+      const fd = yield* openBootstrapFd({
+        port: 4888,
+        host: "127.0.0.2",
+        noBrowser: false,
+        desktopBootstrapToken: "desktop-token",
+        tailscaleServeEnabled: false,
+        tailscaleServePort: 443,
+      });
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:4173"),
@@ -1172,13 +1164,11 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           `${JSON.stringify({ observability: { otlpLogsUrl: "http://settings:4318/v1/logs" } })}\n`,
         );
 
-        const fd = yield* openBootstrapFd(
-          makeDesktopBootstrap({
-            otlpMetricsUrl: "http://bootstrap:4318/v1/metrics",
-            // Blank, not an endpoint: it must not stand in front of Settings.
-            otlpLogsUrl: "",
-          }),
-        );
+        const fd = yield* openBootstrapFd({
+          otlpMetricsUrl: "http://bootstrap:4318/v1/metrics",
+          // Blank, not an endpoint: it must not stand in front of Settings.
+          otlpLogsUrl: "",
+        });
 
         const resolved = yield* resolveServerConfig(
           {
@@ -1244,9 +1234,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           `${JSON.stringify({ observability: { otlpLogsUrl: "http://settings:4318/v1/logs" } })}\n`,
         );
 
-        const fd = yield* openBootstrapFd(
-          makeDesktopBootstrap({ otlpMetricsUrl: "http://bootstrap:4318/v1/metrics" }),
-        );
+        const fd = yield* openBootstrapFd({ otlpMetricsUrl: "http://bootstrap:4318/v1/metrics" });
 
         const resolved = yield* resolveServerConfig(
           {

@@ -71,15 +71,22 @@ applies when the project and environment are both on **Inherit**.
 ## Scheduled prompts
 
 In **Settings → Project → Scheduled prompts** (**Projects & threads → Overview** on mobile),
-choose a project and one environment. Add a prompt with a title and a time of day. The schedule
-uses the server's local time and runs daily while that OOP server is running. If the machine
+choose a project and one environment. Add a prompt with a title and a time of day, then pick
+when it repeats: every day, on the days of the week you choose, or once on a date. Times use the
+server's local time, and a prompt runs only while that OOP server is running. If the machine
 was asleep at that time, the prompt runs when it wakes, unless that is more than an hour late.
 Restarting the server does not replay missed runs. Changing an entry to a later time the same
 day runs it again that day.
 
+A once-only prompt turns itself off after it runs. If its time passes while the server is down
+or asleep for more than an hour, it does not run late; it is turned off and marked as passed.
+To use it again, edit it, pick a new date, and turn it back on.
+
 Each run opens a new thread in the project's own checkout and sends the saved prompt. It uses
-the project's default model and permission mode, so the agent can act within those permissions
-while you're away.
+the project's default model. Its permission mode is the project's default unless you choose one
+for the prompt, and that choice can be broader or narrower than the default. A prompt that
+needs approval waits for you in its thread, so use a supervised mode only for prompts you
+expect to check on.
 
 ## Selected checks
 

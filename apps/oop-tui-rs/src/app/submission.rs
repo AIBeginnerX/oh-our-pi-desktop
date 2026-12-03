@@ -192,6 +192,7 @@ impl App {
             "btw" => crate::cmd_btw::question_target(self, argument).is_ok(),
             "goal" => !matches!(self.active, Active::None) && !argument.is_empty(),
             "autofix" => in_thread && matches!(argument, "on" | "off"),
+            "limit-resume" => in_thread && matches!(argument, "on" | "off"),
             "mode" => in_thread && commands::parse_runtime_mode(argument).is_some(),
             "plan" | "default" | "implement" | "continue" | "diff" | "undo" | "history" => {
                 in_thread

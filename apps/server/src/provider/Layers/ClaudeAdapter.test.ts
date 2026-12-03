@@ -278,7 +278,7 @@ function makeHarness(config?: {
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: ClaudeAdapterLiveOptions["nativeEventLogger"];
   readonly cwd?: string;
-  readonly baseDir?: string;
+  readonly baseDir?: string | { readonly prefix: string };
   readonly claudeConfig?: Partial<ClaudeSettings>;
   readonly instanceId?: ProviderInstanceId;
   readonly scopedLimitNames?: ClaudeAdapterLiveOptions["scopedLimitNames"];
@@ -345,7 +345,7 @@ function makeHarness(config?: {
       Layer.provideMerge(
         ServerConfig.layerTest(
           config?.cwd ?? "/tmp/claude-adapter-test",
-          config?.baseDir ?? "/tmp",
+          config?.baseDir ?? { prefix: "claude-adapter-test-" },
         ),
       ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
@@ -2048,7 +2048,9 @@ describe("ClaudeAdapterLive", () => {
         });
       }),
     ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(
+        ServerConfig.layerTest("/tmp/claude-adapter-test", { prefix: "claude-adapter-test-" }),
+      ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
     );
@@ -2099,11 +2101,7 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect("appends the user's standing instructions from server settings", () => {
-    // A fresh state dir: the shared /tmp default is not writable for all users.
-    const harness = makeHarness({
-      readAgentInstructions: true,
-      baseDir: NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-agent-instructions-")),
-    });
+    const harness = makeHarness({ readAgentInstructions: true });
     return Effect.gen(function* () {
       const settings = yield* ServerSettingsService;
       const text = "Always reply in Korean.\n\n- Prefer focused tests.";
@@ -5228,56 +5226,74 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
-  it.effect("fails a usage-limited turn with the limit it parked on", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
+  it.effect.each(["a result", "stream EOF", "stream failure"])(
+    "fails a usage-limited turn with the limit it parked on after %s",
+    (terminal) => {
+      const harness = makeHarness({ baseDir: { prefix: "claude-limit-terminal-" } });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
-        Stream.takeUntil((event) => event.type === "turn.completed"),
-        Stream.runCollect,
-        Effect.forkChild,
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "hello", attachments: [] });
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        harness.query.emit({
+          type: "rate_limit_event",
+          rate_limit_info: {
+            status: "rejected",
+            rateLimitType: "five_hour",
+            resetsAt: Math.floor(nowMs / 1000) + 2 * 60 * 60,
+          },
+          session_id: "sdk-session-limit",
+          uuid: "rate-limit-rejected",
+        } as unknown as SDKMessage);
+        if (terminal === "stream EOF") {
+          harness.query.finish();
+        } else if (terminal === "stream failure") {
+          harness.query.fail(new Error("SDK exited without a result"));
+        } else {
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            terminal_reason: "api_error",
+            errors: [],
+            session_id: "sdk-session-limit",
+            uuid: "result-limit",
+          } as unknown as SDKMessage);
+        }
+
+        const events = Array.from(yield* Fiber.join(runtimeEventsFiber));
+        const payload = completedTurn(events);
+        assert.equal(payload.state, "failed");
+        assert.equal(
+          payload.errorMessage,
+          "Claude usage limit reached. Send the message again once the limit resets.",
+        );
+        // The stop carries the marker the thread's auto-resume reads, with the window's reset.
+        const marked = events.filter((event) => event.type === "runtime.error");
+        assert.equal(marked.length, 1);
+        assert.equal(marked[0]?.payload.code, "usage_limit");
+        assert.equal(
+          marked[0]?.payload.resetsAt,
+          DateTime.formatIso(DateTime.makeUnsafe((Math.floor(nowMs / 1000) + 2 * 60 * 60) * 1000)),
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: ProviderDriverKind.make("claudeAgent"),
-        runtimeMode: "full-access",
-      });
-      yield* adapter.sendTurn({ threadId: session.threadId, input: "hello", attachments: [] });
-
-      const nowMs = yield* Clock.currentTimeMillis;
-      harness.query.emit({
-        type: "rate_limit_event",
-        rate_limit_info: {
-          status: "rejected",
-          rateLimitType: "five_hour",
-          resetsAt: Math.floor(nowMs / 1000) + 2 * 60 * 60,
-        },
-        session_id: "sdk-session-limit",
-        uuid: "rate-limit-rejected",
-      } as unknown as SDKMessage);
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        terminal_reason: "api_error",
-        errors: [],
-        session_id: "sdk-session-limit",
-        uuid: "result-limit",
-      } as unknown as SDKMessage);
-
-      const payload = completedTurn(Array.from(yield* Fiber.join(runtimeEventsFiber)));
-      assert.equal(payload.state, "failed");
-      assert.equal(
-        payload.errorMessage,
-        "Claude usage limit reached. Send the message again once the limit resets.",
-      );
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
+    },
+  );
 
   const usageLimitMessage =
     "Claude usage limit reached. Send the message again once the limit resets.";
@@ -5356,6 +5372,12 @@ describe("ClaudeAdapterLive", () => {
       const errors = events.filter((event) => event.type === "runtime.error");
       assert.equal(errors.length, 1);
       assert.equal(errors[0]?.payload.message, expected);
+      // Only the usage-limit failure is marked, and with no rejected window it names no reset.
+      assert.equal(
+        errors[0]?.payload.code,
+        expected === usageLimitMessage ? "usage_limit" : undefined,
+      );
+      assert.equal(errors[0]?.payload.resetsAt, undefined);
       assert.equal(completedTurn(events).state, "failed");
       assert.equal(completedTurn(events).errorMessage, expected);
     }).pipe(
@@ -6048,7 +6070,9 @@ describe("ClaudeAdapterLive", () => {
         });
       }),
     ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(
+        ServerConfig.layerTest("/tmp/claude-adapter-test", { prefix: "claude-adapter-test-" }),
+      ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
     );
@@ -7031,7 +7055,9 @@ describe("ClaudeAdapterLive", () => {
         });
       }),
     ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(
+        ServerConfig.layerTest("/tmp/claude-adapter-test", { prefix: "claude-adapter-test-" }),
+      ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
     );
@@ -7122,7 +7148,9 @@ describe("ClaudeAdapterLive", () => {
         });
       }),
     ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(
+        ServerConfig.layerTest("/tmp/claude-adapter-test", { prefix: "claude-adapter-test-" }),
+      ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
     );

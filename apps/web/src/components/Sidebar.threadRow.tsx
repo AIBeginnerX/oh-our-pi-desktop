@@ -15,6 +15,7 @@ import {
   CircleDashedIcon,
   EyeIcon,
   MessageCircleQuestionIcon,
+  CircleStopIcon,
   PinIcon,
   ShieldQuestionIcon,
   SquarePenIcon,
@@ -303,19 +304,25 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                   icon: "failed" as const,
                   className: "text-red-700 dark:text-red-300",
                 }
-              : isWoke
+              : status === "stopped"
                 ? {
-                    label: t("Woke"),
-                    icon: "woke" as const,
-                    className: "text-warning-foreground",
+                    label: t("Stopped"),
+                    icon: "stopped" as const,
+                    className: "text-muted-foreground",
                   }
-                : isUnread
+                : isWoke
                   ? {
-                      label: t("Response finished"),
-                      icon: "done" as const,
-                      className: "text-muted-foreground",
+                      label: t("Woke"),
+                      icon: "woke" as const,
+                      className: "text-warning-foreground",
                     }
-                  : null;
+                  : isUnread
+                    ? {
+                        label: t("Response finished"),
+                        icon: "done" as const,
+                        className: "text-muted-foreground",
+                      }
+                    : null;
   const isWokeStatus = topStatus?.icon === "woke";
 
   const branchMismatch = resolveLocalCheckoutBranchMismatch({
@@ -1007,6 +1014,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                             <ShieldQuestionIcon aria-hidden className="size-4 shrink-0" />
                           ) : topStatus.icon === "failed" ? (
                             <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
+                          ) : topStatus.icon === "stopped" ? (
+                            <CircleStopIcon aria-hidden className="size-4 shrink-0" />
                           ) : topStatus.icon === "monitoring" ? (
                             <EyeIcon aria-hidden className="size-4 shrink-0" />
                           ) : topStatus.icon === "done" ? (

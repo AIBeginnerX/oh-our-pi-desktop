@@ -1,4 +1,6 @@
 import {
+  CREW_DO_NOT_MAX_ITEMS,
+  CREW_DO_NOT_MAX_LENGTH,
   CREW_WHY_MAX_LENGTH,
   CrewProof,
   CrewTodoStatus,
@@ -61,6 +63,12 @@ const CrewRosterResult = Schema.Struct({
     description:
       "Providers and single models cooling down after failures right now, so you know which crew members are temporarily unavailable; empty when none.",
   }),
+  warning: Schema.optional(
+    Schema.String.annotate({
+      description:
+        "Present when the auditor is from your own model family, so its approval is not independent.",
+    }),
+  ),
 });
 
 const CrewTodoCheckSpec = Schema.Struct({
@@ -105,6 +113,11 @@ const CrewDelegateInput = Schema.Struct({
     Schema.Array(TrimmedNonEmptyString).annotate({
       description:
         'Repo-relative files or directories this task may modify; end a directory with "/". A trailing "*" or "**" glob is allowed. Crew warns when the scope overlaps a task that is still running.',
+    }),
+  ),
+  doNot: Schema.optional(
+    Schema.Array(Schema.String).annotate({
+      description: `Short prohibitions that are not file paths, for example "do not change the public API" or "do not start a server". An instruction to the member, written into its brief; OOP does not enforce it. File limits belong in writeScope. At most ${CREW_DO_NOT_MAX_ITEMS} items, each cut to ${CREW_DO_NOT_MAX_LENGTH} characters.`,
     }),
   ),
   verify: Schema.optional(

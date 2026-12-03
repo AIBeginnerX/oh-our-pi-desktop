@@ -13,6 +13,7 @@ import {
   EnvironmentId,
   OmittedWhenNull,
   ProjectId,
+  ThreadId,
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
@@ -1299,6 +1300,8 @@ export const AgentInstructions = TrimmedString.check(
 );
 
 export const ServerSettings = Schema.Struct({
+  /** Runtime time zone reported by this environment for server-local schedules. */
+  serverTimeZone: Schema.optionalKey(Schema.String),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   storageCleanup: StorageCleanupSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(StorageCleanupSettings)({}))),
@@ -1550,6 +1553,11 @@ export const ServerSettings = Schema.Struct({
   crew: CrewSettings.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_CREW_SETTINGS))),
   scheduledPrompts: ScheduledPrompts.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   threadGoals: ThreadGoals.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /**
+   * Threads that continue by themselves once the usage limit that failed their latest turn has
+   * reset; see `limitResume.ts` in the shared package. Off for every thread not listed.
+   */
+  limitResumeThreads: Schema.Array(ThreadId).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   threadPullRequestAutoFix: ThreadPullRequestAutoFixSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -1901,6 +1909,11 @@ export const ServerSettingsPatch = Schema.Struct({
   /** When present, apply to the current list and ignore the scheduledPrompts compatibility fallback. */
   scheduledPromptOperations: Schema.optionalKey(Schema.Array(ScheduledPromptOperation)),
   threadGoals: Schema.optionalKey(ThreadGoals),
+  /** Replaces the whole list; clients send the complete next value. */
+  // One thread per request, so concurrent clients cannot undo each other's toggles.
+  limitResumeThread: Schema.optionalKey(
+    Schema.Struct({ threadId: ThreadId, enabled: Schema.Boolean }),
+  ),
   threadPullRequestAutoFix: Schema.optionalKey(ThreadPullRequestAutoFixSettings),
   continueUnfinishedPlans: Schema.optionalKey(Schema.Boolean),
   claudePromptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),

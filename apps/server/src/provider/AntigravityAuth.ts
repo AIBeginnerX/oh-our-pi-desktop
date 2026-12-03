@@ -53,7 +53,7 @@ interface AuthFlow {
   pending: AntigravityAuthorizationUrl | undefined;
   callbackSent: boolean;
   codeLogin: boolean;
-  submitCode: ((response: string) => Effect.Effect<void>) | undefined;
+  submitCode: AntigravityCodeLogin["submit"] | undefined;
   fiber: Fiber.Fiber<void> | undefined;
   forwarding: Fiber.Fiber<void, ProviderSetupError> | undefined;
 }
@@ -74,7 +74,7 @@ export interface AntigravityAuth {
 
 /** `agy acp --login`: it prints a Google link and reads the code the Antigravity page shows. */
 export interface AntigravityCodeLogin {
-  readonly submit: (response: string) => Effect.Effect<void>;
+  readonly submit: (response: string) => Effect.Effect<void, ProviderSetupError>;
   /** Succeeds once the CLI has stored the sign-in. */
   readonly completed: Effect.Effect<void, ProviderSetupError>;
 }

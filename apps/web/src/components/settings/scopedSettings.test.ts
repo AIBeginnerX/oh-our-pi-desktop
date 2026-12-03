@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  type ScheduledPrompt,
   EnvironmentId,
   ProjectId,
   type ServerSettings,
@@ -12,6 +13,7 @@ import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
+  isScheduledPromptPast,
   listProjectOverrides,
   persistScopedSettingsPatch,
   planProjectOverridesClear,
@@ -19,10 +21,14 @@ import {
   planScopedSettingsPatch,
   projectScriptsOverridePatch,
   resolveScopedSettingsTargets,
+  scheduledPromptDraftError,
+  scheduledPromptSaveOperation,
+  scheduledPromptWasApplied,
   scheduledPromptWrite,
   scopedSettingsAreMixed,
   scopedSettingsSource,
   selectScopedSettingsEnvironments,
+  withScheduledPromptSchedule,
 } from "./scopedSettings";
 import { resolveSettingsScope } from "./settingsScope";
 
@@ -691,4 +697,121 @@ it("keeps scheduled prompt changes on servers that ignore operation fields", () 
   expect(
     applyServerSettingsPatch(snapshot, decodeLegacySettingsPatch(patch)).scheduledPrompts,
   ).toEqual([{ ...entry, enabled: false }]);
+});
+
+describe("scheduled prompt schedule editing", () => {
+  const daily: ScheduledPrompt = {
+    id: "daily",
+    projectId,
+    title: "Daily check",
+    prompt: "Review open issues.",
+    enabled: true,
+    hour: 9,
+    minute: 30,
+  };
+  const weekdays = { repeat: "days", days: [5, 1, 3, 1], date: "", runtimeMode: null } as const;
+
+  it("patches individual fields when the cadence, days, date or mode changes", () => {
+    const withDays = withScheduledPromptSchedule(daily, weekdays);
+    expect(withDays.days).toEqual([1, 3, 5]);
+    expect(scheduledPromptSaveOperation(daily, withDays, false)).toEqual({
+      type: "update",
+      id: daily.id,
+      changes: { days: [1, 3, 5] },
+    });
+    const withMode = withScheduledPromptSchedule(withDays, { ...weekdays, runtimeMode: "auto" });
+    expect(scheduledPromptSaveOperation(withDays, withMode, false)).toMatchObject({
+      type: "update",
+      changes: { runtimeMode: "auto" },
+    });
+    const once = withScheduledPromptSchedule(withDays, {
+      repeat: "once",
+      days: [],
+      date: "2026-12-05",
+      runtimeMode: null,
+    });
+    expect(scheduledPromptSaveOperation(withDays, once, false)).toMatchObject({
+      type: "update",
+      changes: { date: once.date },
+      unset: ["days"],
+    });
+  });
+
+  it("clears fields the new cadence does not use", () => {
+    const withDays = withScheduledPromptSchedule(daily, { ...weekdays, runtimeMode: "auto" });
+    const back = withScheduledPromptSchedule(withDays, {
+      repeat: "daily",
+      days: [1],
+      date: "",
+      runtimeMode: null,
+    });
+    expect(back).toEqual(daily);
+    expect(Object.keys(back)).toEqual(Object.keys(daily));
+    expect(scheduledPromptSaveOperation(withDays, back, false)).toEqual({
+      type: "update",
+      id: daily.id,
+      changes: {},
+      unset: ["days", "runtimeMode"],
+    });
+  });
+
+  it("sends only the changes for edits that leave the schedule alone", () => {
+    const withDays = withScheduledPromptSchedule(daily, weekdays);
+    expect(
+      scheduledPromptSaveOperation(
+        withDays,
+        { ...withDays, hour: 7, minute: 0, enabled: false },
+        false,
+      ),
+    ).toEqual({
+      type: "update",
+      id: "daily",
+      changes: { enabled: false, hour: 7, minute: 0 },
+    });
+    expect(scheduledPromptSaveOperation(daily, daily, true).type).toBe("upsert");
+  });
+
+  it("verifies a saved entry including arrays and cleared fields", () => {
+    const withDays = withScheduledPromptSchedule(daily, weekdays);
+    const upsert = { type: "upsert", entry: withDays } as const;
+    expect(scheduledPromptWasApplied({ ...withDays, days: [1, 3, 5] }, upsert)).toBe(true);
+    expect(scheduledPromptWasApplied({ ...withDays, days: [1, 3] }, upsert)).toBe(false);
+    // Saved still has the mode the entry cleared.
+    expect(
+      scheduledPromptWasApplied(
+        { ...daily, runtimeMode: "auto" },
+        { type: "upsert", entry: daily },
+      ),
+    ).toBe(false);
+    expect(scheduledPromptWasApplied(undefined, { type: "remove", id: "daily" })).toBe(true);
+  });
+
+  it("evaluates the same wall time in the selected environment's zone", () => {
+    const now = Date.parse("2026-12-05T12:00:00Z");
+    const schedule = { repeat: "once", days: [], date: "2026-12-05", runtimeMode: null } as const;
+    const entry = withScheduledPromptSchedule(daily, schedule);
+    expect(isScheduledPromptPast(entry, now, "Asia/Seoul")).toBe(true);
+    expect(isScheduledPromptPast(entry, now, "America/New_York")).toBe(false);
+    expect(scheduledPromptDraftError(entry, schedule, now, "America/New_York")).toBeNull();
+  });
+
+  it("refuses no weekday and a one-time moment that has passed", () => {
+    const now = Date.parse("2026-12-05T09:31:00Z");
+    const error = (schedule: Parameters<typeof withScheduledPromptSchedule>[1]) =>
+      scheduledPromptDraftError(withScheduledPromptSchedule(daily, schedule), schedule, now, "UTC");
+    expect(error({ repeat: "daily", days: [], date: "", runtimeMode: null })).toBeNull();
+    expect(error({ ...weekdays, days: [] })).toBe("no-days");
+    expect(error(weekdays)).toBeNull();
+    const once = (date: string) => ({ repeat: "once", days: [], date, runtimeMode: null }) as const;
+    expect(error(once("2026-12-05"))).toBe("past");
+    expect(error(once("2026-12-06"))).toBeNull();
+    expect(error(once(""))).toBe("past");
+    expect(
+      isScheduledPromptPast(withScheduledPromptSchedule(daily, once("2026-12-05")), now, "UTC"),
+    ).toBe(true);
+    expect(
+      isScheduledPromptPast(withScheduledPromptSchedule(daily, once("2026-12-06")), now, "UTC"),
+    ).toBe(false);
+    expect(isScheduledPromptPast(daily, now, "UTC")).toBe(false);
+  });
 });

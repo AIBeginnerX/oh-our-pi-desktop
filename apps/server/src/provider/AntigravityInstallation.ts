@@ -429,9 +429,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     const executablePath = yield* fs.realPath(candidate);
     const directory = path.dirname(executablePath);
     const harnessPath = path.join(directory, names.harness);
-    if (!(yield* executableFile(harnessPath))) {
-      // Only a chosen Binary path selects the CLI. PATH discovery keeps finding the server alone.
-      if (source !== "override" || !isAntigravityCli(candidate, executablePath)) return null;
+    if (source === "override" && isAntigravityCli(candidate, executablePath)) {
       const version = yield* cliVersion(candidate, executablePath, processEnvironment);
       if (version !== null && compareSemverVersions(version, MINIMUM_CLI_VERSION) < 0) {
         return yield* installationError(
@@ -448,6 +446,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         managedVersionDirectory: null,
       } satisfies AntigravityExecutable;
     }
+    if (!(yield* executableFile(harnessPath))) return null;
     const realVersions = yield* fs.realPath(versionsDirectory).pipe(Effect.option);
     if (
       Option.isSome(realVersions) &&

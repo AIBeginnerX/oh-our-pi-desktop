@@ -281,4 +281,78 @@ export const CHAT_MESSAGES: MessageCatalog = {
     "zh-CN": "正在停止…",
     es: "Deteniendo…",
   },
+  "Could not save the auto-continue setting.": {
+    ko: "자동 이어가기 설정을 저장하지 못했습니다.",
+    ja: "自動続行の設定を保存できませんでした。",
+    "zh-CN": "无法保存自动继续设置。",
+    es: "No se pudo guardar la configuración de continuación automática.",
+  },
+  "Auto-continue": {
+    ko: "자동 이어가기",
+    ja: "自動で続行",
+    "zh-CN": "自动继续",
+    es: "Continuar automáticamente",
+  },
+  "Auto-continue on": {
+    ko: "자동 이어가기 켜짐",
+    ja: "自動続行オン",
+    "zh-CN": "自动继续已开启",
+    es: "Continuación automática activada",
+  },
+  "Auto-continue after a usage limit": {
+    ko: "사용 한도 후 자동 이어가기",
+    ja: "使用上限の後に自動で続行",
+    "zh-CN": "达到用量上限后自动继续",
+    es: "Continuar automáticamente tras un límite de uso",
+  },
+  "When a usage limit stops this chat, OOP sends “continue” once the limit resets. Off unless you turn it on here.":
+    {
+      ko: "사용 한도로 이 채팅이 멈추면 한도가 풀린 뒤 OOP가 “continue”를 한 번 보냅니다. 여기서 켜지 않으면 동작하지 않습니다.",
+      ja: "使用上限でこのチャットが止まった場合、上限が解除されると OOP が「continue」を一度送信します。ここでオンにしない限り動作しません。",
+      "zh-CN":
+        "当用量上限使此对话中断时，上限重置后 OOP 会发送一次“continue”。在此开启前不会生效。",
+      es: "Cuando un límite de uso detiene este chat, OOP envía «continue» una vez que el límite se restablece. Está desactivado salvo que lo actives aquí.",
+    },
+  "Continue automatically when the limit resets": {
+    ko: "한도가 풀리면 자동으로 이어가기",
+    ja: "上限が解除されたら自動で続行",
+    "zh-CN": "上限重置后自动继续",
+    es: "Continuar automáticamente cuando se restablezca el límite",
+  },
+  "Continues at {time}": {
+    ko: "{time}에 이어서 진행",
+    ja: "{time} に続行",
+    "zh-CN": "将于 {time} 继续",
+    es: "Continúa a las {time}",
+  },
+  "The limit resets around {time}": {
+    ko: "한도가 {time}쯤 풀립니다",
+    ja: "上限は {time} ごろに解除されます",
+    "zh-CN": "上限约在 {time} 重置",
+    es: "El límite se restablece alrededor de las {time}",
+  },
+  "The limit has reset": {
+    ko: "한도가 풀렸습니다",
+    ja: "上限が解除されました",
+    "zh-CN": "上限已重置",
+    es: "El límite ya se restableció",
+  },
+  "Limit reset time unknown": {
+    ko: "한도가 언제 풀리는지 알 수 없음",
+    ja: "上限の解除時刻が不明",
+    "zh-CN": "不知道上限何时重置",
+    es: "Se desconoce cuándo se restablece el límite",
+  },
+  "Continuing now": {
+    ko: "지금 이어서 진행 중",
+    ja: "まもなく続行します",
+    "zh-CN": "即将继续",
+    es: "Continuando ahora",
+  },
+  "Not continued: the limit reset too long ago": {
+    ko: "한도가 풀린 지 너무 오래되어 이어가지 않음",
+    ja: "上限の解除から時間が経ちすぎたため続行しませんでした",
+    "zh-CN": "上限重置已过去太久，未继续",
+    es: "No se continuó: el límite se restableció hace demasiado tiempo",
+  },
 };

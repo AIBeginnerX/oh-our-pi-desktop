@@ -16,6 +16,8 @@ use std::collections::HashMap;
 pub const SETTLED_INITIAL: usize = 10;
 pub const SETTLED_PAGE: usize = 25;
 
+const INTERRUPTED_WORK_ERROR: &str = "The server restarted while a tool was running or waiting for you, so its result is unknown. Check the workspace, then send a message to continue.";
+
 /// What the reader changed in the list: which shelves are open and how much of the settled one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -50,6 +52,7 @@ pub enum Status {
     Working,
     Monitoring,
     Failed,
+    Stopped,
     Woke,
     Unread,
     Ready,
@@ -333,6 +336,13 @@ fn status_of(thread: &ThreadShell, woke: bool, unread: bool) -> Status {
     }
     if thread.has_pending_user_input {
         return Status::Input;
+    }
+    // This persisted session reason is shared with the server's orchestration contract.
+    if let Some(session) = &thread.session
+        && matches!(session.status.as_str(), "error" | "interrupted" | "stopped")
+        && session.last_error.as_deref() == Some(INTERRUPTED_WORK_ERROR)
+    {
+        return Status::Stopped;
     }
     match thread.session.as_ref().map(|s| s.status.as_str()) {
         Some("running" | "starting") => return Status::Working,
@@ -671,6 +681,23 @@ mod tests {
             (waiting.title.as_str(), waiting.status),
             ("crew Worker · ask", Status::Approval)
         );
+    }
+
+    #[test]
+    fn restart_during_a_tool_is_stopped_and_a_provider_error_is_failed() {
+        for (reason, expected) in [
+            (INTERRUPTED_WORK_ERROR, Status::Stopped),
+            ("provider error", Status::Failed),
+        ] {
+            let row = thread("worker", |t| {
+                t.session = Some(Session {
+                    status: "error".into(),
+                    last_error: Some(reason.into()),
+                    ..Default::default()
+                });
+            });
+            assert_eq!(status_of(&row, false, false), expected);
+        }
     }
 
     #[test]

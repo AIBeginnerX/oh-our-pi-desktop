@@ -2307,6 +2307,8 @@ pub struct CrewTask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrewNoteKind {
     AuditSkipped,
+    /// The audit fix loop ended on a limit while the auditor still asked for changes.
+    AuditCapped,
     FollowUp,
     ResultsDropped,
 }
@@ -2314,7 +2316,8 @@ pub enum CrewNoteKind {
 #[derive(Clone, Debug)]
 pub struct CrewNote {
     pub kind: CrewNoteKind,
-    /// `changedFiles` of an audit left out, or the reason of a follow-up.
+    /// `changedFiles` of an audit left out, the reason of a follow-up, or the whole payload
+    /// (`limit`, `count`, `max`) of a capped review loop.
     pub detail: Value,
 }
 
@@ -2424,6 +2427,10 @@ pub fn crew_board(thread: &Thread, running: bool) -> Option<CrewBoard> {
             "crew.audit-skipped" => Some(CrewNote {
                 kind: CrewNoteKind::AuditSkipped,
                 detail: a.payload["changedFiles"].clone(),
+            }),
+            "crew.audit-capped" => Some(CrewNote {
+                kind: CrewNoteKind::AuditCapped,
+                detail: a.payload.clone(),
             }),
             "crew.follow-up" => Some(CrewNote {
                 kind: CrewNoteKind::FollowUp,

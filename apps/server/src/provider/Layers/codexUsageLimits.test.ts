@@ -7,6 +7,7 @@ import {
   codexRateLimitsToUpdate,
   codexResetCreditsToContract,
   codexUsageLimitMessage,
+  codexUsageLimitResetsAt,
   mergeCodexRateLimits,
 } from "./codexUsageLimits.ts";
 
@@ -295,5 +296,37 @@ describe("mergeCodexRateLimits", () => {
         primary: { usedPercent: 3, resetsAt: 1_800_000_000, windowDurationMins: 300 },
       }),
     ).toBe(main);
+  });
+});
+
+describe("codexUsageLimitResetsAt", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const atSeconds = Date.parse(at) / 1000;
+
+  it("is the latest reset among the exhausted windows ahead of the stop", () => {
+    expect(
+      codexUsageLimitResetsAt(
+        {
+          limitId: "codex",
+          primary: { usedPercent: 100, resetsAt: atSeconds + 3_600, windowDurationMins: 300 },
+          secondary: { usedPercent: 100, resetsAt: atSeconds + 86_400, windowDurationMins: 10_080 },
+        },
+        at,
+      ),
+    ).toBe("2026-01-02T00:00:00.000Z");
+  });
+
+  it("names nothing when no exhausted window has a reset ahead", () => {
+    expect(codexUsageLimitResetsAt(undefined, at)).toBeUndefined();
+    expect(
+      codexUsageLimitResetsAt(
+        {
+          limitId: "codex",
+          primary: { usedPercent: 40, resetsAt: atSeconds + 3_600, windowDurationMins: 300 },
+          secondary: { usedPercent: 100, resetsAt: atSeconds - 60, windowDurationMins: 10_080 },
+        },
+        at,
+      ),
+    ).toBeUndefined();
   });
 });

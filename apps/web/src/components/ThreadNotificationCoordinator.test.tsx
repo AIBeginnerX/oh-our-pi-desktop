@@ -1,3 +1,4 @@
+import { INTERRUPTED_WORK_ERROR } from "@t3tools/contracts";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import { act } from "react";
@@ -17,6 +18,7 @@ const state = vi.hoisted(() => ({
   approval: false,
   sessionError: false,
   turnError: false,
+  restarted: false,
   add: vi.fn(
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
       "toast-1",
@@ -40,7 +42,11 @@ vi.mock("@effect/atom-react", () => ({
           archivedAt: state.archivedAt,
           hasPendingUserInput: state.input,
           hasPendingApprovals: state.approval,
-          session: state.sessionError ? { status: "error" } : null,
+          session: state.restarted
+            ? { status: "error", lastError: INTERRUPTED_WORK_ERROR }
+            : state.sessionError
+              ? { status: "error" }
+              : null,
           latestTurn: {
             turnId: "turn-1",
             state: state.turnError ? "error" : state.completedAt ? "completed" : "running",
@@ -109,6 +115,7 @@ beforeEach(() => {
     approval: false,
     sessionError: false,
     turnError: false,
+    restarted: false,
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", new EventTarget());
@@ -195,6 +202,7 @@ describe("thread notifications", () => {
     ["input", "Input needed"],
     ["approval", "Approval needed"],
     ["sessionError", "Thread failed"],
+    ["restarted", "Stopped"],
     ["turnError", "Thread failed"],
   ] as const)("uses the same %s event for in-app and desktop alerts", async (event, title) => {
     state.mode = "notifications-and-sound";

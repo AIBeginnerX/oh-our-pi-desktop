@@ -6,7 +6,7 @@ import type {
   ScopedThreadRef,
 } from "@t3tools/contracts";
 import { Smartphone, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 
 import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
 import { useRightPanelStore, type RightPanelSurface } from "~/rightPanelStore";
@@ -15,14 +15,16 @@ import { DiscoveryList, DiscoveryListRow } from "~/components/ui/discovery-list"
 import { Dialog } from "~/components/ui/dialog";
 import { WizardPopup } from "~/components/ui/wizard";
 import { Spinner } from "~/components/ui/spinner";
-import { cn } from "~/lib/utils";
 import { deviceEnvironment, useDeviceState } from "~/state/device";
 import { formatEnvironmentQueryError } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { DeviceLoadingView } from "./DeviceLoadingView";
-import { DeviceSetup } from "./DeviceSetup";
-import { DeviceWorkspace } from "./DeviceWorkspace";
+import { DeviceSetup, platformSetupStatus } from "./DeviceSetup";
 import { PreviewPanelShell, type PreviewPanelMode } from "../preview/PreviewPanelShell";
+
+const DeviceWorkspace = lazy(() =>
+  import("./DeviceWorkspace").then((module) => ({ default: module.DeviceWorkspace })),
+);
 
 const platformLabel = (platform: DevicePlatform) =>
   platform === "ios" ? "iOS Simulators" : "Android Emulators";
@@ -145,12 +147,6 @@ export function DevicePanel(props: {
     Object.values(state.hostStatuses).some(
       (host) => host.status === "installing" || host.status === "starting",
     );
-  const unavailablePlatforms = state.hosts.flatMap((host) =>
-    host.platforms
-      .filter((platform) => !platform.available)
-      .map((platform) => ({ ...platform, hostId: host.id, hostLabel: host.label })),
-  );
-
   if (loaded && (!state.onboardingCompleted || hostDisabled)) {
     return (
       <Dialog
@@ -200,19 +196,30 @@ export function DevicePanel(props: {
       ) : null}
       <div className="@container relative flex min-h-0 flex-1">
         {activeDevice && activeSession ? (
-          <DeviceWorkspace
-            key={`${environmentId}\u0000${deviceKey(activeDevice)}`}
-            environmentId={environmentId}
-            device={activeDevice}
-            hostLabel={
-              state.hosts.find((host) => host.id === activeDevice.hostId)?.label ?? "Device host"
+          <Suspense
+            fallback={
+              <DeviceLoadingView
+                name={activeDevice.name}
+                description={activeDevice.version}
+                stage="opening"
+                message="Opening device…"
+              />
             }
-            hostDiagnostics={state.hostStatusDetail}
-            visible={props.visible}
-            onFloat={floatActive}
-            onClose={() => closeActive(false)}
-            onPowerOff={() => closeActive(true)}
-          />
+          >
+            <DeviceWorkspace
+              key={`${environmentId}\u0000${deviceKey(activeDevice)}`}
+              environmentId={environmentId}
+              device={activeDevice}
+              hostLabel={
+                state.hosts.find((host) => host.id === activeDevice.hostId)?.label ?? "Device host"
+              }
+              hostDiagnostics={state.hostStatusDetail}
+              visible={props.visible}
+              onFloat={floatActive}
+              onClose={() => closeActive(false)}
+              onPowerOff={() => closeActive(true)}
+            />
+          </Suspense>
         ) : pendingDevice || hostBusy || !loaded ? (
           <DeviceLoadingView
             name={pendingDevice?.name ?? "Devices"}
@@ -234,23 +241,16 @@ export function DevicePanel(props: {
           />
         ) : (
           <div className="flex size-full flex-col overflow-y-auto px-5 py-8 text-sm text-muted-foreground">
-            <div
-              className={cn(
-                "mx-auto flex w-full max-w-xl flex-col gap-6",
-                grouped.length === 0 && "my-auto items-center text-center",
-              )}
-            >
-              {grouped.length === 0 ? (
-                <>
-                  <Smartphone className="size-6 opacity-60" />
-                  <p className="max-w-sm">
-                    {state.hostStatus === "failed"
-                      ? (state.hostStatusDetail ?? "The device hub failed to start.")
-                      : "No simulators or emulators were found on this environment."}
-                  </p>
-                </>
+            <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
+              {!hostReady ? (
+                <p role="status">
+                  {state.hostStatusDetail ??
+                    (state.hostStatus === "failed"
+                      ? "The device hub failed to start."
+                      : "No device host is ready.")}
+                </p>
               ) : null}
-              {hostReady && grouped.length > 0 ? (
+              {hostReady ? (
                 <div className="w-full space-y-6 text-left">
                   {grouped.map((group) => (
                     <section key={group.platform} className="space-y-3">
@@ -258,48 +258,46 @@ export function DevicePanel(props: {
                         <Smartphone className="size-4 shrink-0" />
                         <h3 className="font-medium">{platformLabel(group.platform)}</h3>
                       </div>
-                      <DiscoveryList>
-                        {group.devices.map((device) => (
-                          <DiscoveryListRow
-                            key={deviceKey(device)}
-                            icon={
-                              <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border/60">
-                                <Smartphone className="size-4" />
-                              </span>
-                            }
-                            title={device.name}
-                            description={`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
-                            disabled={pendingDeviceKey !== null}
-                            aria-label={`${device.booted ? "Open" : "Start"} ${device.name}`}
-                            onClick={() => void selectDevice(deviceKey(device))}
-                            action={
-                              pendingDeviceKey === deviceKey(device) ? (
-                                <Spinner size="xs" />
-                              ) : (
-                                <span className="text-xs text-muted-foreground">
-                                  {device.booted ? "Open" : "Start"}
+                      {group.devices.length === 0 ? (
+                        <p className="text-xs">
+                          {platformSetupStatus(state, group.platform).message}
+                        </p>
+                      ) : (
+                        <DiscoveryList>
+                          {group.devices.map((device) => (
+                            <DiscoveryListRow
+                              key={deviceKey(device)}
+                              icon={
+                                <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border/60">
+                                  <Smartphone className="size-4" />
                                 </span>
-                              )
-                            }
-                          />
-                        ))}
-                      </DiscoveryList>
+                              }
+                              title={device.name}
+                              description={`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
+                              disabled={pendingDeviceKey !== null}
+                              aria-label={`${device.booted ? "Open" : "Start"} ${device.name}`}
+                              onClick={() => void selectDevice(deviceKey(device))}
+                              action={
+                                pendingDeviceKey === deviceKey(device) ? (
+                                  <Spinner size="xs" />
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">
+                                    {device.booted ? "Open" : "Start"}
+                                  </span>
+                                )
+                              }
+                            />
+                          ))}
+                        </DiscoveryList>
+                      )}
                     </section>
                   ))}
                 </div>
               ) : null}
-              {hostReady &&
-              !state.devices.some((device) => device.platform === "android") &&
-              !unavailablePlatforms.some((platform) => platform.platform === "android") ? (
-                <p className="max-w-sm text-xs">
-                  No Android virtual devices found. Create one in Android Studio's Device Manager,
-                  then refresh.
-                </p>
-              ) : null}
               {loaded && !hostBusy ? (
                 <Button
-                  className={grouped.length > 0 ? "self-start" : "self-center"}
-                  variant={grouped.length > 0 ? "ghost" : "outline"}
+                  className="self-start"
+                  variant="ghost"
                   size="sm"
                   onClick={() => void list({ environmentId, input: {} })}
                 >
@@ -320,7 +318,7 @@ function groupDevices(state: DeviceServiceState) {
     const devices = state.devices
       .filter((device) => device.platform === platform)
       .toSorted((a, b) => Number(b.booted) - Number(a.booted) || a.name.localeCompare(b.name));
-    if (devices.length > 0) groups.push({ platform, devices });
+    groups.push({ platform, devices });
   }
   return groups;
 }

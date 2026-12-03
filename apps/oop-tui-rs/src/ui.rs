@@ -823,6 +823,10 @@ fn status_mark(app: &App, status: Status) -> (String, ratatui::style::Color) {
     match status {
         Status::Working => (spin(), t.brand),
         Status::Approval | Status::Input => (app.sym.warning.to_string(), t.warning),
+        Status::Stopped => (
+            (if app.settings.ascii { "#" } else { "■" }).to_string(),
+            t.dim,
+        ),
         Status::Failed => (app.sym.cross.to_string(), t.error),
         Status::Monitoring => (app.sym.bullet.to_string(), t.tool),
         Status::Woke => (

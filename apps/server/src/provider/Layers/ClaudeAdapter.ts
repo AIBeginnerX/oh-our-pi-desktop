@@ -126,8 +126,11 @@ import {
   taskLinkageFor,
 } from "./ClaudeAdapter.tasks.ts";
 import {
+  CLAUDE_USAGE_LIMIT_FAILURE,
+  claudeUsageLimitReset,
   finiteNonNegativeInteger,
   getEffectiveClaudeAgentEffort,
+  hasClaudeUsageLimit,
   isClaudeInterruptedCause,
   selectedClaudeContextWindow,
 } from "./ClaudeAdapter.results.ts";
@@ -376,23 +379,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    if (Exit.isFailure(exit)) {
-      if (isClaudeInterruptedCause(exit.cause)) {
-        if (context.turnState) {
-          yield* completeTurn(context, "interrupted", "Claude runtime interrupted.");
-        }
-      } else {
-        const failures = exit.cause.reasons.flatMap((reason) =>
-          Cause.isFailReason(reason) ? [reason.error] : [],
-        );
-        const message = failures[0]?.detail ?? "Claude runtime stream failed.";
-        yield* emitRuntimeError(context, message, {
-          failureCount: failures.length,
-          failureTags: failures.map((failure) => failure._tag),
+    const turn = context.turnState;
+    if (
+      context.interruptedTurnSettled !== undefined ||
+      (Exit.isFailure(exit) && isClaudeInterruptedCause(exit.cause))
+    ) {
+      if (turn) {
+        yield* completeTurn(context, "interrupted", "Claude runtime interrupted.", undefined, {
+          target: turn,
         });
-        yield* completeTurn(context, "failed", message);
       }
-    } else if (context.turnState) {
+    } else if (hasClaudeUsageLimit(turn)) {
+      // A closed SDK stream cannot resume the parked turn or send a result.
+      yield* emitRuntimeError(context, CLAUDE_USAGE_LIMIT_FAILURE, undefined, {
+        target: turn,
+        usageLimit: claudeUsageLimitReset(turn),
+      });
+      yield* completeTurn(context, "failed", CLAUDE_USAGE_LIMIT_FAILURE, undefined, {
+        target: turn,
+      });
+    } else if (Exit.isFailure(exit)) {
+      const failures = exit.cause.reasons.flatMap((reason) =>
+        Cause.isFailReason(reason) ? [reason.error] : [],
+      );
+      const message = failures[0]?.detail ?? "Claude runtime stream failed.";
+      yield* emitRuntimeError(context, message, {
+        failureCount: failures.length,
+        failureTags: failures.map((failure) => failure._tag),
+      });
+      yield* completeTurn(context, "failed", message);
+    } else if (turn) {
       yield* completeTurn(context, "interrupted", "Claude runtime stream ended.");
     }
 
@@ -1610,7 +1626,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               heldResults: [],
               nextSyntheticAssistantBlockIndex: -1,
               authenticationFailureMessage: undefined,
-              rejectedRateLimitTypes: new Set(),
+              rejectedRateLimitTypes: new Map(),
               latestAssistantRateLimited: false,
               emittedThinkingText: false,
               thinkingSnapshotIds: new Set(),

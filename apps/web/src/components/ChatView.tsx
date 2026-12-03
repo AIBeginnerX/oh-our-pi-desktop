@@ -37,6 +37,7 @@ import { expandedImageKey } from "./chat/ExpandedImagePreview";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import { ProviderStatusBanner } from "./chat/ProviderStatusBanner";
+import { LimitResumeBanner } from "./chat/LimitResumeChip";
 import { dismissThreadErrorBannerForSession, ThreadErrorBanner } from "./chat/ThreadErrorBanner";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import {
@@ -838,6 +839,11 @@ export default function ChatView(props: ChatViewProps) {
                   dismissThreadErrorBannerForSession(threadErrorBannerKey);
                   setThreadErrorBannerDismissTick((tick) => tick + 1);
                 }}
+              />
+              <LimitResumeBanner
+                environmentId={activeThread.environmentId}
+                threadId={activeThread.id}
+                providers={providerStatuses}
               />
             </div>
             {/* Messages Wrapper */}

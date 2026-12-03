@@ -152,6 +152,21 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
   });
 
   describe("createDevRunnerEnv", () => {
+    it.effect("finds the workspace tools when invoked directly from an agent shell", () =>
+      Effect.gen(function* () {
+        const inherited = NodePath.dirname(process.execPath);
+        const env = yield* createDevRunnerEnv({
+          ...devServerInput,
+          serverOffset: 0,
+          webOffset: 0,
+          baseEnv: { PATH: inherited },
+        });
+        assert.deepEqual(env.PATH?.split(NodePath.delimiter), [
+          inherited,
+          NodePath.resolve(import.meta.dirname, "..", "node_modules", ".bin"),
+        ]);
+      }),
+    );
     it.effect("forwards the reusable auth token to web dev and removes it for desktop", () =>
       Effect.gen(function* () {
         const input = {

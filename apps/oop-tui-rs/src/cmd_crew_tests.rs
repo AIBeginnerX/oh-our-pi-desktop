@@ -1122,6 +1122,111 @@ fn the_decision_log_has_one_row_per_decision_in_time_order() {
 }
 
 #[test]
+fn an_audit_row_says_when_the_auditor_shares_the_leads_family() {
+    let audit = |same: bool| {
+        scenes::crew(
+            "task.completed",
+            1,
+            "a1",
+            "auditor",
+            json!({"status": "completed", "verdict": "approve", "sameFamilyAsLead": same}),
+        )
+    };
+    let rows = decision_log(&{
+        let mut app = app_with(json!({"enabled": true}));
+        on_lead(&mut app, vec![audit(true), audit(false)], false);
+        app.conv.thread.activities.clone()
+    });
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0].why.contains("not an independent review"),
+        "{}",
+        rows[0].why
+    );
+    assert_eq!(rows[1].why, "");
+}
+
+#[test]
+fn an_audit_row_lists_the_review_checks_of_the_repository() {
+    let why_of = |extra: Value| {
+        let mut payload = json!({"status": "completed", "verdict": "approve"});
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let mut app = app_with(json!({"enabled": true}));
+        on_lead(
+            &mut app,
+            vec![scenes::crew("task.completed", 1, "a1", "auditor", payload)],
+            false,
+        );
+        decision_log(&app.conv.thread.activities)[0].why.clone()
+    };
+    assert_eq!(
+        why_of(json!({"teamChecks": {"applied": ["a", "b", "c"], "skipped": [], "failed": []}})),
+        "team checks: 3 applied"
+    );
+    let full = json!({"applied": ["a", "b", "c"], "failed": ["changelog"],
+        "skipped": [{"name": "big", "reason": "too-large"}]});
+    assert_eq!(
+        why_of(json!({"teamChecks": full})),
+        "team checks: 3 applied, 1 failed (changelog), 1 skipped (too-large: big)"
+    );
+    assert_eq!(
+        why_of(json!({"sameFamilyAsLead": true, "teamChecks": full})),
+        "same model family as the lead, so not an independent review; team checks: 3 applied, 1 failed (changelog), 1 skipped (too-large: big)"
+    );
+    assert_eq!(why_of(json!({})), "");
+    // Malformed values are ignored, never a panic.
+    assert_eq!(why_of(json!({"teamChecks": "x"})), "");
+    assert_eq!(why_of(json!({"teamChecks": ["a"]})), "");
+    assert_eq!(
+        why_of(json!({"teamChecks": {"applied": "a", "failed": [1, "f"],
+            "skipped": ["s", {"name": 1, "reason": "empty"}, {"name": "n", "reason": "empty"}]}})),
+        "team checks: 0 applied, 1 failed (f), 1 skipped (empty: n)"
+    );
+}
+
+#[test]
+fn a_capped_review_loop_shows_in_the_decision_log_and_as_a_note() {
+    let capped = |limit: &str, count: u64, max: u64| {
+        scenes::crew(
+            "crew.audit-capped",
+            1,
+            "-",
+            "auditor",
+            json!({"limit": limit, "count": count, "max": max}),
+        )
+    };
+    let rows = decision_log(&{
+        let mut app = app_with(json!({"enabled": true}));
+        on_lead(
+            &mut app,
+            vec![capped("fix-rounds", 2, 2), capped("follow-ups", 4, 4)],
+            false,
+        );
+        app.conv.thread.activities.clone()
+    });
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0].phase.as_str(),
+            rows[0].why.as_str(),
+            rows[0].result.as_str()
+        ),
+        ("audit", "2 of 2 fix rounds used", "capped")
+    );
+    assert_eq!(rows[1].why, "4 of 4 follow-up turns used");
+    let note = note_text(
+        CrewNoteKind::AuditCapped,
+        &json!({"limit": "follow-ups", "count": 4, "max": 4}),
+    );
+    assert!(
+        note.contains("4 of 4 follow-up turns") && note.contains("limit"),
+        "{note}"
+    );
+}
+
+#[test]
 fn the_decision_log_leaves_out_a_provider_native_task_without_a_crew_role() {
     let rows = decision_log(&{
         let mut app = app_with(json!({"enabled": true}));

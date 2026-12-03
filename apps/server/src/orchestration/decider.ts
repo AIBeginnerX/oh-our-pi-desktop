@@ -21,6 +21,7 @@ import {
   normalizeThreadPullRequestKey,
   threadPullRequestKeysEqual,
 } from "@t3tools/shared/threadPullRequests";
+import { LIMIT_RESUME_ACTIVITY } from "@t3tools/shared/limitResume";
 import { isCrewMemberThread } from "@t3tools/shared/crew";
 import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
 import { canonicalizeProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
@@ -50,6 +51,7 @@ import {
 import { projectEvent } from "./projector.ts";
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
+export const LIMIT_RESUME_STALE_DETAIL = "The limited turn is no longer eligible to resume.";
 export const THREAD_MESSAGE_COMMAND_PREFIX = "server:threads:send:";
 export const THREAD_MESSAGE_BUSY_DETAIL = "The target thread is busy. Send only when it is idle.";
 
@@ -1559,6 +1561,27 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      const resume = command.limitResume;
+      if (resume) {
+        const latest = targetThread.latestTurn;
+        if (
+          latest?.state !== "error" ||
+          latest.turnId !== resume.turnId ||
+          isThreadRunning(targetThread) ||
+          openRequests(targetThread).size > 0 ||
+          hasQueuedTurnStartForThread(targetThread, yield* nowIso) ||
+          targetThread.messages.some(
+            (message) =>
+              message.role === "user" &&
+              Date.parse(message.createdAt) > Date.parse(latest.completedAt ?? latest.requestedAt),
+          )
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: LIMIT_RESUME_STALE_DETAIL,
+          });
+        }
+      }
       // Recheck the target after the MCP handler's durable pending-turn lookup.
       if (
         command.commandId === `${THREAD_MESSAGE_COMMAND_PREFIX}${command.message.messageId}` &&
@@ -1699,6 +1722,34 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             threadId: command.threadId,
             reason: "activity",
             updatedAt: command.createdAt,
+          },
+        });
+      }
+      if (resume?.resetsAt !== undefined) {
+        const base = yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        });
+        lifecycleResetEvents.push({
+          ...base,
+          type: "thread.activity-appended",
+          payload: {
+            threadId: command.threadId,
+            activity: {
+              id: base.eventId,
+              tone: "info",
+              kind: LIMIT_RESUME_ACTIVITY.resumed,
+              summary: "Continuing after the usage limit reset",
+              turnId: resume.turnId,
+              createdAt: command.createdAt,
+              payload: {
+                turnId: resume.turnId,
+                resetsAt: resume.resetsAt,
+                messageId: command.message.messageId,
+              },
+            },
           },
         });
       }

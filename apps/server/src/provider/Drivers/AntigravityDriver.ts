@@ -403,11 +403,11 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           )
           .pipe(Effect.mapError((cause) => failed("Could not start Antigravity sign-in.", cause)));
         const code = yield* Deferred.make<string>();
-        yield* Stream.fromEffect(Deferred.await(code)).pipe(
+        const delivery = yield* Stream.fromEffect(Deferred.await(code)).pipe(
           Stream.map((response) => `${response}\n`),
           Stream.encodeText,
           Stream.run(child.stdin),
-          Effect.ignore,
+          Effect.mapError(() => failed("Could not send the sign-in code to Antigravity.")),
           Effect.forkScoped,
         );
         const output = yield* child.stdout.pipe(
@@ -423,7 +423,8 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
         );
         yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkScoped);
         return {
-          submit: (response: string) => Deferred.succeed(code, response).pipe(Effect.asVoid),
+          submit: (response: string) =>
+            Deferred.succeed(code, response).pipe(Effect.andThen(Fiber.join(delivery))),
           completed: Effect.gen(function* () {
             // Stdout closes when the process exits, or this fails first on an unusable link.
             yield* Fiber.join(output).pipe(
@@ -441,7 +442,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
                 "Antigravity could not finish Google sign-in. Start sign-in again.",
               );
             }
-          }),
+          }).pipe(Effect.raceFirst(Fiber.join(delivery).pipe(Effect.andThen(Effect.never)))),
         };
       });
 

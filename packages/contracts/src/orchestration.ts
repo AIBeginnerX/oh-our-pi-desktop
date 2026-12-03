@@ -652,6 +652,10 @@ const SourceProposedPlanReference = Schema.Struct({
   planId: OrchestrationProposedPlanId,
 });
 
+// Also identifies interrupted work in sessions persisted before recovery had a dedicated label.
+export const INTERRUPTED_WORK_ERROR =
+  "The server restarted while a tool was running or waiting for you, so its result is unknown. Check the workspace, then send a message to continue.";
+
 export const OrchestrationSessionStatus = Schema.Literals([
   "idle",
   "starting",
@@ -1409,6 +1413,10 @@ const ThreadTurnStartBootstrap = Schema.Struct({
 export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 
 export const ThreadTurnStartCommand = Schema.Struct({
+  // Internal precondition. Legacy resumes already have an activity and omit resetsAt.
+  limitResume: Schema.optional(
+    Schema.Struct({ turnId: TurnId, resetsAt: Schema.optional(IsoDateTime) }),
+  ),
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
   threadId: ThreadId,

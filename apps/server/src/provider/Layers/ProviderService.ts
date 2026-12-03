@@ -2619,36 +2619,62 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       yield* Effect.sync(() => continuations.revokeAnyHeld(input.threadId));
       let metricProvider = "unknown";
       return yield* Effect.gen(function* () {
-        const binding = yield* directory.getBinding(input.threadId);
-        // Nothing to stop only when no adapter holds a live session; an unbound live
-        // session keeps the routing error so the stop is never reported as clean.
-        const unboundLive =
-          Option.isNone(binding) &&
-          (yield* Effect.forEach(yield* getAdapterEntries, ([, adapter]) =>
-            adapter.hasSession(input.threadId),
-          )).some(Boolean);
-        if (Option.isNone(binding) && !unboundLive) {
-          const pendingCompaction = pendingCompactions.get(input.threadId);
-          if (pendingCompaction !== undefined) {
-            yield* settleCompaction(input.threadId, pendingCompaction, "turn.aborted");
-          }
-          timedOutNativeCompactions.delete(input.threadId);
-          yield* clearMcpSession(input.threadId);
-          return;
+        const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+        const hasLiveSession = Effect.flatMap(getAdapterEntries, (entries) =>
+          Effect.forEach(entries, ([, adapter]) => adapter.hasSession(input.threadId)),
+        ).pipe(Effect.map((sessions) => sessions.some(Boolean)));
+        const stoppedPayload = {
+          activeTurnId: null,
+          continueAfterServerUpdate: null,
+          continueAfterServerUpdatePrepared: null,
+        };
+        const routed =
+          binding === undefined && !(yield* hasLiveSession)
+            ? undefined
+            : yield* resolveRoutableSession({
+                threadId: input.threadId,
+                operation: "ProviderService.stopSession",
+                allowRecovery: false,
+                binding,
+              }).pipe(
+                Effect.catchTag("ProviderUnsupportedError", (error) =>
+                  Effect.gen(function* () {
+                    // A removed instance can leave a persisted running row. Only
+                    // settle it if no adapter owns a live session and the row still
+                    // describes the same work when the write takes the lock.
+                    if (binding?.providerInstanceId === undefined || (yield* hasLiveSession)) {
+                      return yield* error;
+                    }
+                    const wrote = yield* directory.upsertIfCurrent(
+                      {
+                        threadId: input.threadId,
+                        provider: binding.provider,
+                        providerInstanceId: binding.providerInstanceId,
+                        status: "stopped",
+                        runtimePayload: stoppedPayload,
+                      },
+                      (current) =>
+                        Option.isSome(current) &&
+                        current.value.provider === binding.provider &&
+                        current.value.providerInstanceId === binding.providerInstanceId &&
+                        current.value.status === binding.status &&
+                        sameJson(current.value.resumeCursor, binding.resumeCursor) &&
+                        sameJson(current.value.runtimePayload, binding.runtimePayload),
+                    );
+                    if (!wrote) return yield* error;
+                    return undefined;
+                  }),
+                ),
+              );
+        if (routed !== undefined) {
+          metricProvider = routed.adapter.provider;
+          yield* Effect.annotateCurrentSpan({
+            "provider.operation": "stop-session",
+            "provider.kind": routed.adapter.provider,
+            "provider.thread_id": input.threadId,
+          });
         }
-        const routed = yield* resolveRoutableSession({
-          threadId: input.threadId,
-          operation: "ProviderService.stopSession",
-          allowRecovery: false,
-          binding: Option.getOrUndefined(binding),
-        });
-        metricProvider = routed.adapter.provider;
-        yield* Effect.annotateCurrentSpan({
-          "provider.operation": "stop-session",
-          "provider.kind": routed.adapter.provider,
-          "provider.thread_id": input.threadId,
-        });
-        if (routed.isActive) {
+        if (routed?.isActive) {
           const session = (yield* routed.adapter.listSessions()).find(
             (session) => session.threadId === routed.threadId,
           );
@@ -2665,18 +2691,18 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           yield* settleCompaction(input.threadId, pendingCompaction, "turn.aborted");
         }
         timedOutNativeCompactions.delete(input.threadId);
-        yield* clearTurnAnalyticsSession(routed.instanceId, input.threadId);
+        const instanceId = routed?.instanceId ?? binding?.providerInstanceId;
+        if (instanceId !== undefined) {
+          yield* clearTurnAnalyticsSession(instanceId, input.threadId);
+        }
         yield* clearMcpSession(input.threadId);
+        if (routed === undefined) return;
         yield* directory.upsert({
           threadId: input.threadId,
           provider: routed.adapter.provider,
           providerInstanceId: routed.instanceId,
           status: "stopped",
-          runtimePayload: {
-            activeTurnId: null,
-            continueAfterServerUpdate: null,
-            continueAfterServerUpdatePrepared: null,
-          },
+          runtimePayload: stoppedPayload,
         });
         yield* analytics.record("provider.session.stopped", {
           provider: routed.adapter.provider,

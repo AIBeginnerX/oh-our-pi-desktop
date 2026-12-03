@@ -870,7 +870,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-scheduled-prompts",
     title: "Scheduled prompts",
     to: "/settings/projects",
-    searchTerms: ["schedule daily recurring prompt automation time"],
+    searchTerms: ["schedule daily weekday once recurring prompt automation time permissions"],
   },
   {
     id: "environment-icon",

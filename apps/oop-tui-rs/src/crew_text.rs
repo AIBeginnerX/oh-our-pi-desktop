@@ -195,6 +195,14 @@ pub fn text(key: &str) -> &'static str {
         "providers.crewScreen.waitApproval" => s("waiting for approval", "승인 대기"),
         "providers.crewScreen.waitInput" => s("waiting for answer", "질문 대기"),
         "providers.screen.current" => s("current", "현재"),
+        "render.crew.auditCappedFix" => s(
+            "The review loop stopped at its limit with changes still requested: {count} of {max} fix rounds used",
+            "검토 루프가 한도에 걸려 멈췄지만 수정 요청이 남아 있습니다: 수정 {count}/{max}회 사용",
+        ),
+        "render.crew.auditCappedFollowUp" => s(
+            "The review loop stopped at its limit with changes still requested: {count} of {max} follow-up turns used",
+            "검토 루프가 한도에 걸려 멈췄지만 수정 요청이 남아 있습니다: 후속 턴 {count}/{max}회 사용",
+        ),
         "render.crew.auditSkipped" => s(
             "Audit skipped: small change, tests passed{files}",
             "감사 생략: 작은 변경이고 테스트가 통과했습니다{files}",
@@ -392,6 +400,33 @@ pub fn text(key: &str) -> &'static str {
         "session.c.leadApproval" => s(
             "The lead thread is waiting for an approval — /crew back",
             "lead 스레드가 승인을 기다립니다 — /crew back",
+        ),
+        "session.c.limitResumeDescription" => s(
+            "When a usage limit stops a turn, one \"continue\" is sent after the limit resets (Claude and Codex, per thread)",
+            "사용 한도에 걸려 멈추면, 한도가 풀린 뒤 '이어서 진행'을 한 번 보냅니다 (Claude·Codex, 스레드별)",
+        ),
+        "session.c.limitResumeLabel" => s("Auto-continue after limit", "한도 자동 이어가기"),
+        "session.c.limitResumeOff" => s(
+            "Auto-continue after a usage limit is off",
+            "한도 자동 이어가기를 껐습니다",
+        ),
+        "session.c.limitResumeOffState" => s("off", "꺼짐"),
+        "session.c.limitResumeOn" => s(
+            "Continues automatically when the limit resets",
+            "한도가 풀리면 자동으로 이어갑니다",
+        ),
+        "session.c.limitResumeOnState" => s("on", "켜짐"),
+        "session.c.limitResumeSaveFailed" => s(
+            "Could not change auto-continue after limit",
+            "한도 자동 이어가기 변경 실패",
+        ),
+        "session.c.limitResumeThread" => s(
+            "Open an existing thread to use /limit-resume.",
+            "/limit-resume 을 사용하려면 기존 스레드를 여세요.",
+        ),
+        "session.c.limitResumeUsage" => s(
+            "Usage: /limit-resume [on|off]",
+            "사용법: /limit-resume [on|off]",
         ),
         "session.c.leadQuestion" => s(
             "The lead thread is waiting for an answer — /crew back",

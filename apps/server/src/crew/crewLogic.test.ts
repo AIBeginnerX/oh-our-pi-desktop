@@ -3,7 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   AUDIT_DIFF_MAX_CHARS,
   CREW_MAX_FIX_ROUNDS,
+  CREW_MAX_FOLLOW_UPS,
   CREW_REPORT_MAX_FINDINGS,
+  auditFixLimit,
+  noTodoCheckWarning,
+  previousAuditFindings,
+  sameFamilyAuditorNote,
   auditDiff,
   LIGHT_AUDIT_DIFF_MAX_CHARS,
   auditPrompt,
@@ -45,6 +50,7 @@ import {
   writeScopeWarning,
 } from "./crewLogic.ts";
 import type { PriorCrewTask } from "./crewLogic.ts";
+import { cleanDoNot } from "./crewTaskRecord.ts";
 import { assignTodos } from "./crewTodos.ts";
 
 const turn = (state: "running" | "completed" | "interrupted" | "error") =>
@@ -660,6 +666,90 @@ describe("lightAuditPrompt", () => {
     expect(lightAuditPrompt({ ...base, diff: "x".repeat(LIGHT_AUDIT_DIFF_MAX_CHARS) })).toContain(
       "```diff",
     );
+  });
+});
+
+describe("re-review", () => {
+  const finding = (title: string, extra: object = {}) => ({
+    severity: "P1",
+    confidence: 0.9,
+    title,
+    ...extra,
+  });
+  const report = (findings: ReadonlyArray<object>) =>
+    `Verdict: needs changes\n\`\`\`json\n${JSON.stringify({
+      verdict: "needs changes",
+      summary: "Login is broken",
+      findings,
+    })}\n\`\`\``;
+  const base = { leadTitle: "Fix login", files: ["a.ts"], request: null };
+
+  it.each([auditPrompt, lightAuditPrompt])(
+    "carries the earlier findings and the fixed, still broken, new regression instruction",
+    (promptFor) => {
+      const previous = previousAuditFindings(
+        report([
+          finding("Breaks login", {
+            file: "a.ts",
+            line: 12,
+            proven: true,
+            level: "ran",
+            evidence: "login.test.ts fails",
+          }),
+        ]),
+      );
+      const prompt = promptFor({ ...base, previousFindings: previous });
+      expect(prompt).toContain("This is a re-review.");
+      expect(prompt).toContain(
+        "1. P1 proven: Breaks login (a.ts:12). Evidence: login.test.ts fails",
+      );
+      expect(prompt).toContain("fixed or still broken");
+      expect(prompt).toContain("new regression introduced by the fix");
+      expect(prompt.indexOf("Breaks login")).toBeLessThan(prompt.indexOf("Verdict: approve"));
+    },
+  );
+
+  it.each([auditPrompt, lightAuditPrompt])(
+    "leaves a first audit's prompt unchanged",
+    (promptFor) => {
+      const first = promptFor(base);
+      expect(first).not.toContain("re-review");
+      expect(first).toBe(promptFor({ ...base, previousFindings: null }));
+      expect(first).toBe(promptFor({ ...base, previousFindings: "  " }));
+    },
+  );
+
+  it("bounds how much of the earlier report it carries", () => {
+    const many = Array.from({ length: 15 }, (_, index) =>
+      finding(`Problem ${index} ${"x".repeat(500)}`, { evidence: "e".repeat(2000) }),
+    );
+    const text = previousAuditFindings(report(many)) ?? "";
+    expect(text.length).toBeLessThanOrEqual(3_000);
+    expect(text).toContain("1. P1");
+    expect(text).not.toContain("Problem 9 ");
+  });
+
+  it("falls back to the prose of a report without a JSON review", () => {
+    expect(previousAuditFindings("Missing test.\n**Verdict:** needs changes")).toContain(
+      "Missing test.",
+    );
+    expect(previousAuditFindings(null)).toBeNull();
+  });
+});
+
+describe("auditFixLimit", () => {
+  it("names the limit that ended the loop, and is null while a fix turn is allowed", () => {
+    expect(auditFixLimit({ round: 1, fixes: 1 })).toBeNull();
+    expect(auditFixLimit({ round: 2, fixes: CREW_MAX_FIX_ROUNDS })).toEqual({
+      limit: "fix-rounds",
+      count: CREW_MAX_FIX_ROUNDS,
+      max: CREW_MAX_FIX_ROUNDS,
+    });
+    expect(auditFixLimit({ round: CREW_MAX_FOLLOW_UPS, fixes: 0 })).toEqual({
+      limit: "follow-ups",
+      count: CREW_MAX_FOLLOW_UPS,
+      max: CREW_MAX_FOLLOW_UPS,
+    });
   });
 });
 
@@ -1394,5 +1484,73 @@ describe("crew memory references", () => {
     const { text } = withCrewMemoryReferences(brief, [{ memoryId: "mem-1", selectedVersion: 1 }]);
     expect(withoutCrewMemoryReferences(text)).toBe(brief);
     expect(withoutCrewMemoryReferences(brief)).toBe(brief);
+  });
+});
+
+describe("doNot on a delegation", () => {
+  const input = { role: "worker", leadTitle: "Fix login", task: "Change the thing" } as const;
+
+  it("adds its own section, and leaves a brief without it unchanged", () => {
+    const prompt = delegatePrompt({ ...input, doNot: ["do not change the public API"] });
+    expect(prompt).toContain(
+      "\nDO NOT (the lead rules these out; if the task cannot be done without one, stop and say so):\n- do not change the public API",
+    );
+    expect(delegatePrompt({ ...input, doNot: [] })).toBe(delegatePrompt(input));
+    expect(delegatePrompt(input)).not.toContain("DO NOT");
+  });
+
+  it("is trimmed, drops empty items, and is cut to eight short items", () => {
+    const cleaned = cleanDoNot([
+      "  keep me  ",
+      "",
+      "   ",
+      ...Array.from({ length: 12 }, () => "x".repeat(500)),
+    ]);
+    expect(cleaned).toHaveLength(8);
+    expect(cleaned?.[0]).toBe("keep me");
+    expect(cleaned?.every((item) => item.length <= 200)).toBe(true);
+    expect(cleanDoNot(["", " "])).toBeUndefined();
+    expect(cleanDoNot(undefined)).toBeUndefined();
+  });
+});
+
+describe("noTodoCheckWarning", () => {
+  it("says nothing when a todo has a check", () => {
+    expect(noTodoCheckWarning({ hasCheck: true, verify: "vp test" })).toBeNull();
+  });
+
+  it("tells a lead that verify and doneWhen are instructions only when it gave one", () => {
+    expect(noTodoCheckWarning({ hasCheck: false })).toBe(
+      "No todo has a check; OOP will not be able to verify this task.",
+    );
+    expect(noTodoCheckWarning({ hasCheck: false, verify: "vp test" })).toBe(
+      "No todo has a check; OOP will not be able to verify this task. verify and doneWhen are instructions to the member, and OOP runs only todo checks.",
+    );
+    expect(noTodoCheckWarning({ hasCheck: false, doneWhen: "  " })).not.toContain("instructions");
+  });
+});
+
+describe("the lead's note about an auditor of its own family", () => {
+  const roles = (sameFamilyAsLead: boolean | undefined) => ({
+    worker: { label: "Worker", providerLabel: "P" },
+    expert: null,
+    auditor: { label: "Auditor model", providerLabel: "P", sameFamilyAsLead },
+  });
+
+  it("is in the brief only when the auditor shares the lead's family", () => {
+    const note = sameFamilyAuditorNote("Auditor model");
+    expect(crewBrief(roles(true))).toContain(note);
+    expect(crewBrief(roles(false))).not.toContain("same model family");
+    expect(crewBrief(roles(undefined))).not.toContain("same model family");
+    expect(note).toContain("as not independent");
+    expect(note).toContain("pick an auditor from another family in the crew settings");
+  });
+
+  it("is in the auditor-only brief too, and the brief says what a good task states", () => {
+    const onlyAuditor = { worker: null, expert: null, auditor: roles(true).auditor };
+    expect(crewBrief(onlyAuditor)).toContain("same model family as you");
+    expect(crewBrief(roles(false))).toContain(
+      "A good task states the goal, the context the member cannot see, a check that proves it is done, and what not to do",
+    );
   });
 });

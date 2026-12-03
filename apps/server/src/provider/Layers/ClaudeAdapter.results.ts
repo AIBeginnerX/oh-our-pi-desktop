@@ -14,13 +14,18 @@ import {
   RuntimeItemId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import {
   type ClaudeModelCatalog,
   normalizeClaudeCatalogEffort,
   resolveClaudeCatalogContextWindowTokens,
 } from "../ClaudeModelCatalog.ts";
 import { ProviderAdapterProcessError } from "../Errors.ts";
-import { type ClaudeSdkEffort, type ClaudeSessionContext } from "./ClaudeAdapter.state.ts";
+import {
+  type ClaudeSdkEffort,
+  type ClaudeSessionContext,
+  type ClaudeTurnState,
+} from "./ClaudeAdapter.state.ts";
 
 export function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -168,6 +173,34 @@ export const CLAUDE_USAGE_LIMIT_WINDOWS = {
   seven_day_overage_included: "7-day model",
   overage: "overage",
 } satisfies Record<NonNullable<SDKRateLimitInfo["rateLimitType"]>, string>;
+
+export const CLAUDE_USAGE_LIMIT_FAILURE =
+  "Claude usage limit reached. Send the message again once the limit resets.";
+
+export function hasClaudeUsageLimit(turn: ClaudeTurnState | undefined): boolean {
+  return (
+    turn !== undefined &&
+    turn.authenticationFailureMessage === undefined &&
+    (turn.rejectedRateLimitTypes.size > 0 || turn.latestAssistantRateLimited)
+  );
+}
+
+export function claudeUsageLimitReset(
+  turn: Pick<ClaudeTurnState, "rejectedRateLimitTypes"> | undefined,
+): {
+  readonly resetsAt?: string;
+} {
+  // All rejected windows must clear before the turn can run again.
+  let latestReset = 0;
+  for (const seconds of turn?.rejectedRateLimitTypes.values() ?? []) {
+    if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return {};
+    latestReset = Math.max(latestReset, seconds);
+  }
+  const reset = latestReset > 0 ? DateTime.make(latestReset * 1000) : undefined;
+  return reset !== undefined && reset._tag === "Some"
+    ? { resetsAt: DateTime.formatIso(reset.value) }
+    : {};
+}
 
 /** Beyond this the reset time is not credible, so the row ships without a wait. */
 export const CLAUDE_USAGE_LIMIT_MAX_WAIT_MS = 30 * 24 * 60 * 60 * 1000;

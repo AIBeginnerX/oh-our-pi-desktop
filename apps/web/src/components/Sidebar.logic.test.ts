@@ -59,6 +59,7 @@ import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   EnvironmentId,
   OrchestrationLatestTurn,
+  INTERRUPTED_WORK_ERROR,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -822,6 +823,28 @@ describe("resolveSidebarThreadStatus", () => {
       }),
     ).toBe("working");
   });
+
+  it.each(["error", "interrupted", "stopped"] as const)(
+    "shows a restart as stopped for a %s session",
+    (status) => {
+      const thread = {
+        ...idle,
+        session: { ...session, status, lastError: INTERRUPTED_WORK_ERROR },
+        backgroundLiveness: "working" as const,
+      };
+      expect(resolveSidebarThreadStatus(thread)).toBe("stopped");
+      expect(
+        resolveThreadStatusPill({
+          thread: {
+            ...thread,
+            interactionMode: "default",
+            latestTurn: null,
+            hasActionableProposedPlan: false,
+          },
+        })?.label,
+      ).toBe("Stopped");
+    },
+  );
 
   it("reports failed only while the session status is error", () => {
     expect(

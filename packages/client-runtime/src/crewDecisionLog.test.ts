@@ -154,6 +154,74 @@ describe("buildCrewDecisionLog", () => {
     });
   });
 
+  it("shows a review loop that ended on a limit with changes still requested", () => {
+    const rows = buildCrewDecisionLog([
+      activity("crew.audit-capped", T(1), {
+        crewRole: "auditor",
+        limit: "fix-rounds",
+        count: 2,
+        max: 2,
+      }),
+      activity("crew.audit-capped", T(2), { limit: "follow-ups", count: 4, max: 4 }),
+    ]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      phase: "audit",
+      decision: "review loop stopped at its limit with changes still requested",
+      why: "2 of 2 fix rounds used",
+      result: "capped",
+    });
+    expect(rows[1]).toMatchObject({ why: "4 of 4 follow-up turns used" });
+  });
+
+  it("marks an audit by an auditor of the lead's own model family", () => {
+    const rows = buildCrewDecisionLog([
+      activity("task.completed", T(1), {
+        taskId: "a1",
+        crewRole: "auditor",
+        status: "completed",
+        verdict: "approve",
+        sameFamilyAsLead: true,
+      }),
+      activity("task.completed", T(2), {
+        taskId: "a2",
+        crewRole: "auditor",
+        status: "completed",
+        verdict: "approve",
+      }),
+    ]);
+    expect(rows[0]!.why).toBe("same model family as the lead, so not an independent review");
+    expect(rows[1]!.why).toBe("");
+  });
+
+  it("says how many review checks an audit applied, failed, and skipped", () => {
+    const rows = buildCrewDecisionLog([
+      activity("task.completed", T(1), {
+        taskId: "a1",
+        crewRole: "auditor",
+        status: "completed",
+        verdict: "needs-changes",
+        sameFamilyAsLead: true,
+        teamChecks: {
+          applied: ["api", "changelog", "tests"],
+          failed: ["changelog"],
+          skipped: [{ name: "big", reason: "too-large" }],
+        },
+      }),
+      activity("task.completed", T(2), {
+        taskId: "a2",
+        crewRole: "auditor",
+        status: "completed",
+        verdict: "approve",
+        teamChecks: { applied: [], failed: [], skipped: [{ name: "x", reason: "empty" }] },
+      }),
+    ]);
+    expect(rows[0]!.why).toBe(
+      "same model family as the lead, so not an independent review; team checks: 3 applied, 1 failed (changelog), 1 skipped (too-large: big)",
+    );
+    expect(rows[1]!.why).toBe("team checks: 0 applied, 1 skipped (empty: x)");
+  });
+
   it("leaves out a provider-native task that carries no crew role", () => {
     const rows = buildCrewDecisionLog([
       // The plan's own step: the provider emits task.started without a crewRole.

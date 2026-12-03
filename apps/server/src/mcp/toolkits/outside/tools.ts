@@ -44,7 +44,7 @@ const OopProjectList = Tool.make("oop_project_list", {
 
 const OopThreadList = Tool.make("oop_thread_list", {
   description:
-    "List active threads in one project (pass projectId) or across every project (pass allProjects: true), most recently updated first. Pass exactly one of projectId or allProjects: true. Returns up to limit threads (1–100, default 50), each with id, projectId, title, updatedAt, and status (running, idle, or needs input). Excludes archived, deleted, and crew member threads. Fails for an unknown projectId. Read-only. Available only to external MCP clients.",
+    "List active threads in one project (pass projectId) or across every project (pass allProjects: true), most recently updated first. Pass exactly one of projectId or allProjects: true. Returns up to limit threads (1–100, default 50), each with id, projectId, title, updatedAt, and status (running, idle, or needs input). Pass query to keep only threads whose title contains that text (case-insensitive; titles only, not message text), for example to check whether a thread for some work already exists before starting another. Excludes archived, deleted, and crew member threads. Fails for an unknown projectId. Read-only. Available only to external MCP clients.",
   parameters: Schema.Struct({
     projectId: Schema.optional(
       ProjectId.annotate({
@@ -56,6 +56,12 @@ const OopThreadList = Tool.make("oop_thread_list", {
       Schema.Boolean.annotate({
         description:
           "Set to true to list threads across every project. Pass either projectId or allProjects: true, not both.",
+      }),
+    ),
+    query: Schema.optional(
+      Schema.String.annotate({
+        description:
+          "Keep only threads whose title contains this text, ignoring case. Matches titles only, not message text. Blank text keeps every thread.",
       }),
     ),
     limit: Schema.optional(
@@ -141,7 +147,7 @@ const OopThreadRead = Tool.make("oop_thread_read", {
 
 const OopThreadStart = Tool.make("oop_thread_start", {
   description:
-    "Create a new thread in the chosen project and immediately start a real coding-agent turn with your message. Returns the new threadId and resolved title. Message must be 1–20,000 characters after trimming; title defaults to the message's first line, trimmed to 120 characters. The thread's runtime mode is capped at the lower of the project's default runtime mode and this MCP client's approved access level. Refused for read-only MCP clients. Available only to external MCP clients.",
+    "Create a new thread in the chosen project and immediately start a real coding-agent turn with your message. Returns the new threadId and resolved title. Message must be 1–20,000 characters after trimming; title defaults to the message's first line, trimmed to 120 characters. Optionally pass providerInstanceId and/or model to run the thread on a specific provider instance and model instead of the project default; an unknown or unusable choice is refused with the list of valid ones. The thread's runtime mode is capped at the lower of the project's default runtime mode and this MCP client's approved access level. Refused for read-only MCP clients. Available only to external MCP clients.",
   parameters: Schema.Struct({
     projectId: ProjectId.annotate({
       description: "The ID of the project to create the thread in.",
@@ -153,6 +159,18 @@ const OopThreadStart = Tool.make("oop_thread_start", {
       Schema.String.annotate({
         description:
           "Optional thread title, trimmed to 120 characters. Defaults to the first line of message, trimmed to 120 characters.",
+      }),
+    ),
+    providerInstanceId: Schema.optional(
+      Schema.String.annotate({
+        description:
+          "Optional provider instance to run the thread on. Defaults to the project's default. Give an invalid value to get the list of valid choices.",
+      }),
+    ),
+    model: Schema.optional(
+      Schema.String.annotate({
+        description:
+          "Optional model slug. Used with providerInstanceId, or alone to pick a model on the project's default provider instance. Give an invalid value to get the list of valid choices.",
       }),
     ),
   }),
@@ -167,6 +185,44 @@ const OopThreadStart = Tool.make("oop_thread_start", {
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false);
+
+export const OutsideWaitOutcome = Schema.Literals([
+  "completed",
+  "failed",
+  "interrupted",
+  "needs approval",
+  "needs answer",
+  "idle",
+  "running",
+]);
+export type OutsideWaitOutcome = typeof OutsideWaitOutcome.Type;
+
+const OopThreadWait = Tool.make("oop_thread_wait", {
+  description:
+    "Wait until a thread no longer needs waiting on, then report why: its turn ended (completed, failed, or interrupted) or it is blocked on a person (needs approval or needs answer; call oop_thread_read for the request). Returns at once when the thread is already idle or already blocked, with outcome idle when it has never run a turn. Waits at most timeoutSeconds (1–50, default 40) and then returns outcome running with timedOut true; call it again to keep waiting. Fails for an unknown or archived thread. Read-only. Available only to external MCP clients.",
+  parameters: Schema.Struct({
+    threadId: ThreadId.annotate({
+      description: "The ID of the thread to wait on.",
+    }),
+    timeoutSeconds: Schema.optional(
+      Schema.Int.annotate({
+        description:
+          "How long to wait this call, in seconds. Capped at 50 so the call ends before an MCP client's tool-call timeout (default 40). Call again while the thread is still running.",
+      }),
+    ),
+  }),
+  success: Schema.Struct({
+    outcome: OutsideWaitOutcome,
+    timedOut: Schema.Boolean,
+  }),
+  failure,
+  dependencies,
+})
+  .annotate(Tool.Title, "Wait for OOP thread")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false);
 
 const OopThreadSend = Tool.make("oop_thread_send", {
@@ -277,6 +333,7 @@ export const OutsideToolkit = Toolkit.make(
   OopProjectList,
   OopThreadList,
   OopThreadRead,
+  OopThreadWait,
   OopThreadStart,
   OopThreadSend,
   OopThreadApprove,

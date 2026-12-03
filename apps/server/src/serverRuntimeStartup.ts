@@ -70,7 +70,10 @@ import {
   isWildcardHost,
   issueHeadlessServeAccessInfo,
 } from "./startupAccess.ts";
-import { ORPHANED_PROVIDER_SESSION_ERROR } from "./orphanedProviderSession.ts";
+import {
+  INTERRUPTED_WORK_ERROR,
+  ORPHANED_PROVIDER_SESSION_ERROR,
+} from "./orphanedProviderSession.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
   "ServerRuntimeStartupError",
@@ -356,8 +359,6 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
     Effect.withSpan(`server.startup.${phase}`),
   );
 
-const INTERRUPTED_WORK_ERROR =
-  "The server restarted while a tool was running or waiting for you, so its result is unknown. Check the workspace, then send a message to continue.";
 const SERVER_UPDATE_CONTINUATION_KEY = "continueAfterServerUpdate";
 const SERVER_UPDATE_CONTINUATION_PROMPT = "Continue where you left off.";
 // Only these never change anything, so leaving one unfinished is harmless.

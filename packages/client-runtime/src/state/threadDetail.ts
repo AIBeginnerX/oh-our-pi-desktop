@@ -28,7 +28,8 @@ const EMPTY_CHECKPOINTS: ReadonlyArray<OrchestrationCheckpointSummary> = Object.
  * therefore briefly outlive a newer shell snapshot after reconnecting. Workspace
  * consumers must use the shell branch/worktree/project fields so they do not target
  * a stale checkout while retaining messages, activities, plans, and checkpoints
- * from the detail subscription.
+ * from the detail subscription. A newer terminal session transition can arrive
+ * on detail first, so reconcile the session and turn separately from metadata.
  */
 export function mergeEnvironmentThread(
   detail: EnvironmentThread | null,
@@ -41,6 +42,7 @@ export function mergeEnvironmentThread(
     return detail;
   }
 
+  const execution = preferTerminalDetail(detail, shell) ? detail : shell;
   return {
     ...detail,
     environmentId: shell.environmentId,
@@ -52,7 +54,7 @@ export function mergeEnvironmentThread(
     interactionMode: shell.interactionMode,
     branch: shell.branch,
     worktreePath: shell.worktreePath,
-    latestTurn: shell.latestTurn,
+    latestTurn: execution.latestTurn,
     createdAt: shell.createdAt,
     updatedAt: shell.updatedAt,
     archivedAt: shell.archivedAt,
@@ -65,8 +67,40 @@ export function mergeEnvironmentThread(
     snoozedAt: shell.snoozedAt,
     pinnedAt: shell.pinnedAt,
     pinOrderKey: shell.pinOrderKey,
-    session: shell.session,
+    session: execution.session,
   };
+}
+
+function preferTerminalDetail(detail: EnvironmentThread, shell: EnvironmentThreadShell): boolean {
+  const detailSession = detail.session;
+  const shellSession = shell.session;
+  if (
+    (shellSession?.status !== "starting" && shellSession?.status !== "running") ||
+    detailSession === null ||
+    detailSession.activeTurnId !== null ||
+    detailSession.status === "starting" ||
+    detailSession.status === "running"
+  ) {
+    return false;
+  }
+
+  const terminalAt = Date.parse(detailSession.updatedAt);
+  if (!(terminalAt > Date.parse(shellSession.updatedAt))) {
+    return false;
+  }
+
+  // A send can reach the shell before its session transitions to a new turn.
+  if (shell.latestUserMessageAt !== null && Date.parse(shell.latestUserMessageAt) >= terminalAt) {
+    return false;
+  }
+  const shellTurn = shell.latestTurn;
+  const detailTurn = detail.latestTurn;
+  return (
+    shellTurn === null ||
+    shellTurn.turnId === detailTurn?.turnId ||
+    Date.parse(shellTurn.requestedAt) <
+      Date.parse(detailTurn?.requestedAt ?? detailSession.updatedAt)
+  );
 }
 
 export function createEnvironmentThreadDetailAtoms<E>(

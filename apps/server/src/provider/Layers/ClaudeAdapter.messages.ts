@@ -51,7 +51,13 @@ import {
   trimmedString,
   workflowAgentStatus,
 } from "./ClaudeAdapter.tasks.ts";
-import { asRuntimeItemId, normalizeClaudeActiveTokenUsage } from "./ClaudeAdapter.results.ts";
+import {
+  asRuntimeItemId,
+  CLAUDE_USAGE_LIMIT_FAILURE,
+  claudeUsageLimitReset,
+  hasClaudeUsageLimit,
+  normalizeClaudeActiveTokenUsage,
+} from "./ClaudeAdapter.results.ts";
 import type { ClaudeRuntimeEmitters } from "./ClaudeAdapter.runtime.ts";
 
 export interface makeClaudeMessageHandlersDeps {
@@ -685,7 +691,7 @@ export const makeClaudeMessageHandlers = (deps: makeClaudeMessageHandlersDeps) =
         heldResults: [],
         nextSyntheticAssistantBlockIndex: -1,
         authenticationFailureMessage: undefined,
-        rejectedRateLimitTypes: new Set(),
+        rejectedRateLimitTypes: new Map(),
         latestAssistantRateLimited: false,
         emittedThinkingText: false,
         thinkingSnapshotIds: new Set(),
@@ -790,16 +796,19 @@ export const makeClaudeMessageHandlers = (deps: makeClaudeMessageHandlersDeps) =
 
     context.promptSuggestionCandidate = undefined;
     const turn = context.turnState;
-    const failureHint =
-      turn?.authenticationFailureMessage ??
-      (turn && (turn.rejectedRateLimitTypes.size > 0 || turn.latestAssistantRateLimited)
-        ? "Claude usage limit reached. Send the message again once the limit resets."
-        : undefined);
+    const limitHint = hasClaudeUsageLimit(turn) ? CLAUDE_USAGE_LIMIT_FAILURE : undefined;
+    const failureHint = turn?.authenticationFailureMessage ?? limitHint;
     const { status, errorMessage } = resultOutcome(message, failureHint);
+    // A usage-limit stop is marked for the thread's auto-resume: the failure text is the limit
+    // hint itself (not a different listed error), or the CLI names a blocking limit outright.
+    const limitHintUsed = limitHint !== undefined && errorMessage === limitHint;
+    const usageLimited =
+      status === "failed" && (limitHintUsed || message.terminal_reason === "blocking_limit");
 
     if (status === "failed") {
       yield* emitRuntimeError(context, errorMessage ?? "Claude turn failed.", undefined, {
         target: turn,
+        ...(usageLimited ? { usageLimit: claudeUsageLimitReset(turn) } : {}),
       });
     }
 

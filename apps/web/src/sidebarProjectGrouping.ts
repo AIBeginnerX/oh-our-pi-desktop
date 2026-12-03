@@ -175,3 +175,17 @@ export function buildSidebarProjectPickerEntries(input: {
     ...entries.slice(preferredIndex + 1),
   ];
 }
+
+/** Match physical members, so a mixed group never leaks another machine's threads. */
+export function sidebarEnvironmentProjectKeys(
+  groups: ReadonlyArray<Pick<SidebarProjectSnapshot, "memberProjectRefs">>,
+  environmentId: EnvironmentId,
+): Set<string> {
+  return new Set(
+    groups.flatMap((group) =>
+      group.memberProjectRefs
+        .filter((ref) => ref.environmentId === environmentId)
+        .map((ref) => `${ref.environmentId}:${ref.projectId}`),
+    ),
+  );
+}

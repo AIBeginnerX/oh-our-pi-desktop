@@ -250,12 +250,30 @@ const resolveClientFilePath = Effect.fn("AntigravityAdapter.resolveClientFilePat
     readonly requestPath: string;
   }) {
     const { path } = input;
-    const resolved = path.resolve(input.requestPath);
-    // Follow symlinks on the parent so a link out of the workspace cannot escape it.
-    const parent = yield* input.fileSystem
-      .realPath(path.dirname(resolved))
-      .pipe(Effect.orElseSucceed(() => path.dirname(resolved)));
-    const real = path.join(parent, path.basename(resolved));
+    const unresolved: string[] = [];
+    let ancestor = path.resolve(input.requestPath);
+    let real: string;
+    while (true) {
+      const canonical = yield* input.fileSystem.realPath(ancestor).pipe(Effect.result);
+      if (canonical._tag === "Success") {
+        real = path.join(canonical.success, ...unresolved.reverse());
+        break;
+      }
+      const parent = path.dirname(ancestor);
+      const invalid = () =>
+        EffectAcpErrors.AcpRequestError.invalidParams(
+          `Cannot resolve '${input.requestPath}' inside the session workspace.`,
+        );
+      if (canonical.failure.reason._tag !== "NotFound" || parent === ancestor)
+        return yield* invalid();
+      // A dangling link also fails realPath with NotFound, but writing through it
+      // could create its target outside the workspace.
+      const link = yield* input.fileSystem.readLink(ancestor).pipe(Effect.result);
+      if (link._tag === "Success" || link.failure.reason._tag !== "NotFound")
+        return yield* invalid();
+      unresolved.push(path.basename(ancestor));
+      ancestor = parent;
+    }
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
       input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
     );

@@ -15,7 +15,7 @@ import {
   type RefObject,
 } from "react";
 import { type EnvironmentId, type EnvironmentMachineKind } from "@t3tools/contracts";
-import { FolderIcon, SettingsIcon } from "lucide-react";
+import { FolderIcon, MonitorIcon, SettingsIcon } from "lucide-react";
 import { useT } from "../i18n";
 import { Button } from "./ui/button";
 import { ProjectFavicon } from "./ProjectFavicon";
@@ -42,6 +42,7 @@ export function SidebarProjectScopePicker(props: {
   selectedItem: SidebarProjectScopeItem;
   setProjectScopeKey: (key: string | null) => void;
   scopedProjectGroup: SidebarProjectSnapshot | null;
+  scopedEnvironmentLabel: string | null;
   headerSearchRef: RefObject<HTMLDivElement | null>;
   projectGroupByScopeKey: ReadonlyMap<string, SidebarProjectSnapshot>;
   showProjectEnvironments: boolean;
@@ -63,6 +64,7 @@ export function SidebarProjectScopePicker(props: {
     selectedItem: selectedProjectScopeItem,
     setProjectScopeKey,
     scopedProjectGroup,
+    scopedEnvironmentLabel,
     headerSearchRef,
     projectGroupByScopeKey,
     showProjectEnvironments,
@@ -99,16 +101,20 @@ export function SidebarProjectScopePicker(props: {
         render={
           <SidebarHeaderIconButton
             label={
-              scopedProjectGroup
-                ? t("Filter threads by project: {name}", {
-                    name: scopedProjectGroup.displayName,
-                  })
-                : t("Filter threads by project")
+              scopedEnvironmentLabel
+                ? t("Filter threads by environment: {name}", { name: scopedEnvironmentLabel })
+                : scopedProjectGroup
+                  ? t("Filter threads by project: {name}", {
+                      name: scopedProjectGroup.displayName,
+                    })
+                  : t("Filter threads by project or environment")
             }
           />
         }
       >
-        {scopedProjectGroup ? (
+        {scopedEnvironmentLabel ? (
+          <MonitorIcon className="size-4" />
+        ) : scopedProjectGroup ? (
           // Wrapped so the button's direct-child svg color rule cannot override
           // a project's own icon color.
           <span className="flex shrink-0">
@@ -128,8 +134,8 @@ export function SidebarProjectScopePicker(props: {
         className="max-w-[min(18rem,var(--available-width))] overflow-hidden"
       >
         <ComboboxSearchInput
-          aria-label={t("Search projects")}
-          placeholder={t("Search projects...")}
+          aria-label={t("Search projects or environments")}
+          placeholder={t("Search projects or environments...")}
           value={projectScopeMenuState.query}
           onKeyDown={(event) => {
             if (
@@ -155,7 +161,7 @@ export function SidebarProjectScopePicker(props: {
             })
           }
         />
-        <ComboboxEmpty>{t("No matching projects.")}</ComboboxEmpty>
+        <ComboboxEmpty>{t("No matching projects or environments.")}</ComboboxEmpty>
         <ComboboxList>
           {(item: (typeof projectScopeItems)[number]) => {
             const project = projectGroupByScopeKey.get(item.value) ?? null;
@@ -170,6 +176,8 @@ export function SidebarProjectScopePicker(props: {
               >
                 {project ? (
                   <ProjectFavicon project={project} className="size-4 shrink-0" />
+                ) : item.value.startsWith("environment:") ? (
+                  <MonitorIcon className="size-4 shrink-0" />
                 ) : (
                   <FolderIcon className="size-4 shrink-0" />
                 )}

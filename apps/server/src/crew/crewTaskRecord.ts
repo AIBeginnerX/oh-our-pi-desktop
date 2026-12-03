@@ -11,6 +11,8 @@
 import {
   MessageId,
   ThreadId,
+  CREW_DO_NOT_MAX_ITEMS,
+  CREW_DO_NOT_MAX_LENGTH,
   CREW_WHY_MAX_LENGTH,
   type CrewRole,
   type ModelSelection,
@@ -36,6 +38,7 @@ import {
   PROVIDER_STOPPED_START_DETAIL,
   type CrewMemoryRef,
   type CrewTaskOutcome,
+  type TeamChecksRead,
   type crewFailureKind,
 } from "./crewLogic.ts";
 
@@ -131,6 +134,8 @@ export interface CrewTaskRecord {
   memory?: ReadonlyArray<CrewMemoryRef> | undefined;
   /** The lead's own reason for the task, so a user's retry carries it on; memory only. */
   why?: string | undefined;
+  /** The review checks an audit was given, for its end row; memory only. */
+  teamChecks?: TeamChecksRead | undefined;
   /** The attempt running now, for progress activities; memory only. */
   live?: {
     readonly threadId: ThreadId;
@@ -172,6 +177,15 @@ export const lastRunThreadId = (record: Pick<CrewTaskRecord, "attempts">) =>
 export const cleanWhy = (why: string | undefined) => {
   const text = why?.trim().slice(0, CREW_WHY_MAX_LENGTH);
   return text === undefined || text === "" ? undefined : text;
+};
+
+/** The lead's prohibitions, trimmed, without empty items, and bounded; nothing when it gave none. */
+export const cleanDoNot = (doNot: ReadonlyArray<string> | undefined) => {
+  const items = (doNot ?? [])
+    .map((item) => item.trim().slice(0, CREW_DO_NOT_MAX_LENGTH))
+    .filter((item) => item !== "")
+    .slice(0, CREW_DO_NOT_MAX_ITEMS);
+  return items.length === 0 ? undefined : items;
 };
 
 export const encodeTaskRecovery = Schema.encodeEffect(CrewTaskRecoveryJson);

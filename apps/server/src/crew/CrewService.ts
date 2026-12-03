@@ -40,6 +40,7 @@ import {
 } from "@t3tools/shared/crew";
 import { resolveProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
 import {
+  CREW_AUDIT_CAPPED_ACTIVITY,
   CREW_AUDIT_SKIPPED_ACTIVITY,
   CREW_RESULTS_DROPPED_ACTIVITY,
 } from "@t3tools/shared/threadGoal";
@@ -75,7 +76,10 @@ import { OrchestrationCommandReceiptRepository } from "../persistence/Services/O
 import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { ORPHANED_PROVIDER_SESSION_ERROR } from "../orphanedProviderSession.ts";
+import {
+  INTERRUPTED_WORK_ERROR,
+  ORPHANED_PROVIDER_SESSION_ERROR,
+} from "../orphanedProviderSession.ts";
 import { CrewFollowUpRecoveryJson } from "./crewRecoveryState.ts";
 import {
   makeCrewTodoChecks,
@@ -106,10 +110,13 @@ import {
   type CrewWorktree,
 } from "./crewWorktree.ts";
 import { crewThreadUsage } from "./crewUsage.ts";
+import { makeTeamChecksReader } from "./crewTeamChecks.ts";
 import {
-  CREW_MAX_FIX_ROUNDS,
-  CREW_MAX_FOLLOW_UPS,
   CREW_ROLE_LABEL,
+  teamChecksPayload,
+  type TeamChecksRead,
+  auditFixLimit,
+  previousAuditFindings,
   AUDIT_DIFF_MAX_CHARS,
   auditDiff,
   auditPrompt,
@@ -139,6 +146,8 @@ import {
   latestAuditAsksChanges,
   lightAuditPrompt,
   planTurnAudit,
+  noTodoCheckWarning,
+  sameFamilyAuditorNote,
   turnChangedLines,
   turnRanPassingTests,
   writeScopeWarning,
@@ -176,6 +185,7 @@ import {
   todoNoteOf,
   withNote,
   familyOf,
+  cleanDoNot,
   cleanWhy,
   encodeTaskRecovery,
   decodeTaskRecovery,
@@ -246,6 +256,8 @@ export class CrewService extends Context.Service<
         readonly roles: CrewRosterEntry[];
         /** Providers and single models cooling down right now; empty when none. */
         readonly cooling: CrewCoolingEntry[];
+        /** Set when the auditor shares the lead's model family, so its approval is not independent. */
+        readonly warning?: string;
       },
       CrewError
     >;
@@ -255,6 +267,7 @@ export class CrewService extends Context.Service<
       readonly task: string;
       readonly title?: string | undefined;
       readonly writeScope?: ReadonlyArray<string> | undefined;
+      readonly doNot?: ReadonlyArray<string> | undefined;
       readonly verify?: string | undefined;
       readonly doneWhen?: string | undefined;
       /** "worktree" runs the task in its own git worktree and applies its changes back. */
@@ -351,6 +364,7 @@ export const make = Effect.gen(function* () {
   const turns = yield* ProjectionTurnRepository;
   const worktrees = yield* makeCrewWorktrees;
   const todoChecks = yield* makeCrewTodoChecks;
+  const readTeamChecks = yield* makeTeamChecksReader;
 
   // Watchers outlive the tool call that started them, so they run in the service's own scope.
   const watcherScope = yield* Scope.make("sequential");
@@ -773,6 +787,24 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => true),
     );
 
+  /**
+   * Whether a model of the lead's own family is the one in `option`: the lead then reviews itself,
+   * and an approval is weaker evidence. A lead whose provider is not listed counts as independent.
+   */
+  const sharesLeadFamily = (lead: OrchestrationThreadShell, option: CrewModelOption) =>
+    providers.getProviders.pipe(
+      Effect.map((snapshot) => {
+        const driver = snapshot.find(
+          (provider) => provider.instanceId === lead.modelSelection.instanceId,
+        )?.driver;
+        return (
+          driver !== undefined &&
+          familyOf(driver, lead.modelSelection) === familyOf(option.driver, option.selection)
+        );
+      }),
+      Effect.orElseSucceed(() => false),
+    );
+
   const appendActivity = (input: {
     /** A fixed id makes the activity replace the earlier one with that id. */
     readonly id?: string;
@@ -1147,6 +1179,31 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => null),
     );
 
+  /**
+   * The findings the next audit of this lead must account for: those of the audits whose reports
+   * the lead's latest message, a crew fix follow-up, carries. Matching the text the lead was
+   * handed needs no task order, which a restart does not keep (tasks restore sorted by id), and
+   * being in that message is itself the verdict: the stored report is clipped, so its verdict
+   * is not re-read. A first audit, or a turn the user asked for, has none.
+   */
+  const earlierAuditFindings = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const latest = yield* latestUserText(threadId);
+      if (latest === null || followUpRound(latest).fixes === 0) return null;
+      const findings = [...tasks.values()].flatMap((record) => {
+        const report = record.report?.result?.trim();
+        return record.leadThreadId === threadId &&
+          record.role === "auditor" &&
+          report !== undefined &&
+          report !== "" &&
+          latest.includes(report)
+          ? [previousAuditFindings(report)]
+          : [];
+      });
+      const text = findings.filter((finding) => finding !== null).join("\n");
+      return text === "" ? null : text;
+    });
+
   /** Records that the lead has a report, so it is never handed over twice. */
   const markCollected = (
     taskId: string,
@@ -1212,6 +1269,23 @@ export const make = Effect.gen(function* () {
     });
 
   /**
+   * Says the review loop ended on a limit while the auditor still asked for changes. The id is
+   * fixed per audit task, so a replay after a restart replaces the note instead of adding one.
+   */
+  const recordAuditCapped = (
+    record: CrewTaskRecord,
+    cap: NonNullable<ReturnType<typeof auditFixLimit>>,
+  ) =>
+    appendActivity({
+      id: `crew-audit-capped:${record.taskId}`,
+      threadId: record.leadThreadId,
+      kind: CREW_AUDIT_CAPPED_ACTIVITY,
+      summary: `Review loop stopped at its limit: the auditor still asks for changes after ${cap.count} of ${cap.max} ${cap.limit === "fix-rounds" ? "fix rounds" : "follow-up turns"}`,
+      turnId: record.leadTurnId,
+      payload: { crewRole: "auditor", limit: cap.limit, count: cap.count, max: cap.max },
+    });
+
+  /**
    * An audit that asked for changes becomes a follow-up lead turn while the fix limit allows.
    * The follow-up is announced before the audit's completion so nothing watching the lead sees
    * a quiet thread in between.
@@ -1232,12 +1306,11 @@ export const make = Effect.gen(function* () {
           return;
         }
       }
-      if (
-        auditVerdict(report) !== "needs-changes" ||
-        report === null ||
-        current.fixes >= CREW_MAX_FIX_ROUNDS ||
-        current.round >= CREW_MAX_FOLLOW_UPS
-      ) {
+      const cap = auditFixLimit(current);
+      if (auditVerdict(report) !== "needs-changes" || report === null || cap !== null) {
+        if (auditVerdict(report) === "needs-changes" && report !== null && cap !== null) {
+          yield* recordAuditCapped(record, cap);
+        }
         yield* updateTask(record, { auditState: "skipped" });
         return;
       }
@@ -1934,7 +2007,20 @@ export const make = Effect.gen(function* () {
             // The audit loop is crew work the user switched off, so a waiting fix request is dropped.
             for (const [, record] of auditRecords) yield* skipAuditFixForCrewOff(record);
           }
-          const audits = auditRecords.flatMap(([, record]) =>
+          // The cap is read once, from auditFixLimit: when it applies, a queued fix request never
+          // reaches the lead, so it is ended here, whether or not other results are still sent.
+          const current = followUpRound(yield* latestUserText(leadId));
+          const cap = crewOff ? null : auditFixLimit(current);
+          if (cap !== null) {
+            // `pending` was decided from the full reply, so it already means needs-changes; the
+            // stored report is clipped and may no longer show its verdict.
+            for (const [, record] of auditRecords) {
+              yield* recordAuditCapped(record, cap);
+              yield* updateTask(record, { auditState: "skipped" });
+            }
+          }
+          const deliverable = cap === null ? auditRecords : [];
+          const audits = deliverable.flatMap(([, record]) =>
             record.report?.result === null || record.report?.result === undefined
               ? []
               : [record.report.result],
@@ -1958,7 +2044,7 @@ export const make = Effect.gen(function* () {
             }
           }
           const plan = planFollowUp({
-            current: followUpRound(yield* latestUserText(leadId)),
+            current,
             audits: crewOff ? [] : audits,
             crewOff,
             results: late.map(([, record]) => ({
@@ -1979,11 +2065,6 @@ export const make = Effect.gen(function* () {
                 );
             for (const [taskId, record] of late) {
               yield* markCollected(taskId, record, { dropped: true });
-            }
-            if (!crewOff) {
-              for (const [, record] of auditRecords) {
-                yield* updateTask(record, { auditState: "skipped" });
-              }
             }
             if (droppedUnfinished.length > 0) {
               yield* appendActivity({
@@ -2010,7 +2091,7 @@ export const make = Effect.gen(function* () {
           const data: typeof CrewFollowUpRecoveryJson.Type = {
             version: 1,
             taskIds: late.map(([taskId]) => taskId),
-            auditTaskIds: crewOff ? [] : auditRecords.map(([taskId]) => taskId),
+            auditTaskIds: crewOff ? [] : deliverable.map(([taskId]) => taskId),
             command: {
               type: "thread.turn.start",
               commandId: CommandId.make(`server:crew-follow-up:${deliveryId}`),
@@ -2470,6 +2551,9 @@ export const make = Effect.gen(function* () {
             ...(report === null ? {} : { report }),
             ...(proof === null ? {} : { proof }),
           });
+          // The model that actually did the audit counts, so a fallback is judged on its own family.
+          const selfReview =
+            record.role === "auditor" && (yield* sharesLeadFamily(input.lead, option));
           if (record.role === "auditor" && status === "completed")
             yield* queueAuditFix(record, reply);
           yield* appendActivity({
@@ -2486,6 +2570,7 @@ export const make = Effect.gen(function* () {
               status: outcome === "interrupted" ? "stopped" : outcome,
               ...(proof === null ? {} : { proof: proof.verdict }),
               ...todoPayload(record),
+              ...(selfReview ? { sameFamilyAsLead: true } : {}),
               ...(stoppedNow || isolatedInterrupted
                 ? { summary: record.stopped ?? "Task was stopped." }
                 : reply === null
@@ -2493,6 +2578,9 @@ export const make = Effect.gen(function* () {
                   : { summary: reportExcerpt(reply) }),
               // Thread goals read the verdict to wait for an approving audit.
               ...(record.role === "auditor" ? { verdict: auditVerdict(reply) } : {}),
+              ...(record.teamChecks === undefined
+                ? {}
+                : { teamChecks: teamChecksPayload(record.teamChecks, reply) }),
             },
           });
           yield* updateTask(record, { ended: true });
@@ -2598,6 +2686,8 @@ export const make = Effect.gen(function* () {
     readonly preferFast?: boolean;
     /** The lead's selected project memories, passed on by id and version. */
     readonly memory?: ReadonlyArray<CrewMemoryRef> | undefined;
+    /** The review checks an audit's prompt carries, for its end row. */
+    readonly teamChecks?: TeamChecksRead | undefined;
   }) {
     const brain = input.lead.modelSelection;
     const coolingState = yield* cooling;
@@ -2703,6 +2793,7 @@ export const make = Effect.gen(function* () {
       stopped: stoppedAtStart(),
       memory: input.memory,
       why: input.why,
+      teamChecks: input.teamChecks,
       report: null,
       collected: false,
       ended: false,
@@ -2775,6 +2866,9 @@ export const make = Effect.gen(function* () {
       const lead = yield* requireLead(threadId);
       const { resolved, canLead } = yield* crewFor(lead);
       const { entries } = yield* cooling;
+      const auditor = resolved.roles.auditor;
+      const selfReview =
+        resolved.enabled && canLead && auditor !== null && (yield* sharesLeadFamily(lead, auditor));
       return {
         enabled: resolved.enabled && canLead,
         roles: (["worker", "expert", "auditor"] as const).map((role) => ({
@@ -2791,6 +2885,9 @@ export const make = Effect.gen(function* () {
               }),
         })),
         cooling: [...entries],
+        ...(selfReview && auditor !== null
+          ? { warning: sameFamilyAuditorNote(auditor.label) }
+          : {}),
       };
     },
   );
@@ -2858,6 +2955,7 @@ export const make = Effect.gen(function* () {
           verify: input.verify,
           doneWhen: input.doneWhen,
           todos,
+          doNot: cleanDoNot(input.doNot),
         }),
         leadTurnId: lead.latestTurn?.turnId ?? null,
         fromLeadCall: true,
@@ -2892,9 +2990,11 @@ export const make = Effect.gen(function* () {
             ),
           );
       const warning = [
-        todos.some((todo) => todo.check !== undefined)
-          ? null
-          : "No todo has a check; OOP will not be able to verify this task.",
+        noTodoCheckWarning({
+          hasCheck: todos.some((todo) => todo.check !== undefined),
+          verify: input.verify,
+          doneWhen: input.doneWhen,
+        }),
         memoryNotSent
           ? `Project memory you selected this turn was not sent to ${started.model}: its provider does not support project memory yet. Do not copy project memory content into the task; use a member whose provider supports project memory, or ask the user.`
           : null,
@@ -3281,19 +3381,30 @@ export const make = Effect.gen(function* () {
           runningTasks.push(record.subject);
         }
       }
+      const cwd = yield* workspaceCwd(lead.value).pipe(Effect.orElseSucceed(() => null));
+      const teamChecks =
+        cwd === null
+          ? null
+          : yield* readTeamChecks(
+              cwd,
+              payload.files.map((file) => file.path),
+            );
       yield* startTask({
         lead: lead.value,
         role: "auditor",
         resolved,
         options,
         subject,
+        ...(teamChecks === null ? {} : { teamChecks }),
         prompt: (plan === "light" ? lightAuditPrompt : auditPrompt)({
+          teamChecks,
           leadTitle: lead.value.title,
           files: payload.files.map((file) => file.path),
           request: yield* latestRequestText(payload.threadId),
           leadReply: yield* lastAssistantText(payload.threadId, payload.turnId),
           runningTasks,
           diff: yield* threadDiffForAudit(payload),
+          previousFindings: yield* earlierAuditFindings(payload.threadId),
           turnRefs:
             payload.checkpointTurnCount > 0
               ? {
@@ -3362,10 +3473,27 @@ export const make = Effect.gen(function* () {
             (message) => message.id === turn.assistantMessageId && message.turnId === turn.turnId,
           )?.text ?? null)
         : null;
-      const orphaned =
-        turn.state !== "completed" &&
-        record.stopped === undefined &&
-        (yield* lastErrorOf(attempt.threadId)) === ORPHANED_PROVIDER_SESSION_ERROR;
+      const worker =
+        turn.state !== "completed" && record.stopped === undefined
+          ? yield* shellOf(attempt.threadId)
+          : Option.none();
+      const recoveryError =
+        Option.isSome(worker) && worker.value.latestTurn?.turnId === turn.turnId
+          ? worker.value.session?.lastError
+          : null;
+      // The tool might have changed the workspace before the restart. Preserve isolated
+      // edits and leave the decision to retry to the lead.
+      if (recoveryError === INTERRUPTED_WORK_ERROR) {
+        recordRestart();
+        return Option.some<Pick<CrewTaskReport, "status" | "result" | "report">>({
+          status: "interrupted",
+          result:
+            reply && record.worktree === undefined
+              ? INTERRUPTED_WORK_ERROR + "\n\n" + clipCrewReport(reply, RESULT_TEXT_LIMIT)
+              : INTERRUPTED_WORK_ERROR,
+        });
+      }
+      const orphaned = recoveryError === ORPHANED_PROVIDER_SESSION_ERROR;
       if (orphaned) recordRestart();
       // An orphaned session follows the same recovery path as a failed turn.
       const status =
@@ -3472,7 +3600,11 @@ export const make = Effect.gen(function* () {
         }
         yield* Deferred.succeed(record.done, undefined);
         if (record.role === "auditor" && report.status === "completed") {
-          yield* queueAuditFix(record, report.result);
+          // The verdict is read from the thread's full reply, as for a live audit; the stored
+          // result is clipped and may have lost it.
+          const threadId = lastRunThreadId(record);
+          const full = threadId === undefined ? null : yield* lastAssistantText(threadId);
+          yield* queueAuditFix(record, full ?? report.result);
         }
         if (!record.ended) {
           const threadId = lastRunThreadId(record);

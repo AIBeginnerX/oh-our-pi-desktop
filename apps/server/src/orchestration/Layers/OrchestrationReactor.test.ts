@@ -12,6 +12,7 @@ import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeInge
 import { ThreadDeletionReactor } from "../Services/ThreadDeletionReactor.ts";
 import * as ThreadGoalReactor from "../ThreadGoalReactor.ts";
 import * as PullRequestAutoFixReactor from "../PullRequestAutoFixReactor.ts";
+import * as ThreadLimitResumeReactor from "../ThreadLimitResumeReactor.ts";
 import * as ThreadPlanContinuationReactor from "../ThreadPlanContinuationReactor.ts";
 import * as ThreadSettlementReactor from "../ThreadSettlementReactor.ts";
 import * as PullRequestSyncReactor from "../PullRequestSyncReactor.ts";
@@ -157,6 +158,15 @@ describe("OrchestrationReactor", () => {
           }),
         ),
         Layer.provideMerge(
+          Layer.succeed(ThreadLimitResumeReactor.ThreadLimitResumeReactor, {
+            start: () => {
+              started.push("thread-limit-resume-reactor");
+              return Effect.void;
+            },
+            drain: Effect.void,
+          }),
+        ),
+        Layer.provideMerge(
           Layer.succeed(PullRequestSyncReactor.PullRequestSyncReactor, {
             start: () => {
               started.push("pull-request-sync-reactor");
@@ -193,6 +203,7 @@ describe("OrchestrationReactor", () => {
       "thread-goal-reactor",
       "pull-request-auto-fix-reactor",
       "thread-plan-continuation-reactor",
+      "thread-limit-resume-reactor",
       "pull-request-sync-reactor",
       "agent-awareness-relay",
       "storage-cleanup",

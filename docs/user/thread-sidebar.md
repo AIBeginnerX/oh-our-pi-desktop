@@ -135,6 +135,9 @@ work. Turn **Auto-archive settled threads** off, or change the number of days, i
 **Settings → General** on web and desktop. The relay mobile web has the same switch;
 the React Native app has none.
 
+To see work from one machine, open the project filter and choose its environment name.
+Select **View archived threads** below the list to see older work on the same machine.
+
 Change the auto-settle rules in **Settings → General** on web and desktop, including
 the relay mobile web. They continue to run when your apps are closed. Choose an environment at the
 top to change only its rules, or **All environments** to update connected environments together.

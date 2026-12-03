@@ -43,6 +43,30 @@ const payloadOf = (activity: OrchestrationThreadActivity): Readonly<Record<strin
 
 const join = (parts: ReadonlyArray<string>) => parts.filter((part) => part !== "").join(" ");
 
+/** What an audit row says when the auditor is of the lead's own model family. */
+export const SAME_FAMILY_AUDIT_NOTE = "same model family as the lead, so not an independent review";
+
+const names = (value: unknown): ReadonlyArray<string> =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+
+/** The audit row's note on the repository's review checks, e.g. "team checks: 3 applied, 1 failed (changelog)". */
+function teamChecksClause(value: unknown): string {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return "";
+  const checks = value as Record<string, unknown>;
+  const applied = names(checks.applied);
+  const failed = names(checks.failed);
+  const skipped = (Array.isArray(checks.skipped) ? checks.skipped : []).flatMap((item: unknown) => {
+    if (typeof item !== "object" || item === null) return [];
+    const { name, reason } = item as Record<string, unknown>;
+    return typeof name === "string" && typeof reason === "string" ? [`${reason}: ${name}`] : [];
+  });
+  return [
+    `team checks: ${applied.length} applied`,
+    ...(failed.length === 0 ? [] : [`${failed.length} failed (${failed.join(", ")})`]),
+    ...(skipped.length === 0 ? [] : [`${skipped.length} skipped (${skipped.join(", ")})`]),
+  ].join(", ");
+}
+
 const OUTCOME_WORD: Readonly<Record<string, string>> = {
   completed: "finished",
   partial: "finished part",
@@ -103,7 +127,13 @@ function rowOf(activity: OrchestrationThreadActivity): CrewDecisionRow | undefin
           ts,
           phase: "audit",
           decision: `auditor ${verdict}`,
-          why: "",
+          // An approval from the lead's own model family is weaker evidence; the row says so.
+          why: [
+            payload.sameFamilyAsLead === true ? SAME_FAMILY_AUDIT_NOTE : "",
+            teamChecksClause(payload.teamChecks),
+          ]
+            .filter((part) => part !== "")
+            .join("; "),
           evidence: `task:${taskId}`,
           result: verdict,
         };
@@ -155,6 +185,20 @@ function rowOf(activity: OrchestrationThreadActivity): CrewDecisionRow | undefin
         why: "",
         evidence: n === 0 ? "" : `tasks:${ids.join(",")}`,
         result: "dropped",
+      };
+    }
+    case "crew.audit-capped": {
+      const unit = payload.limit === "follow-ups" ? "follow-up turns" : "fix rounds";
+      const used = count(payload.count);
+      const max = count(payload.max);
+      return {
+        id,
+        ts,
+        phase: "audit",
+        decision: "review loop stopped at its limit with changes still requested",
+        why: used === undefined || max === undefined ? "" : `${used} of ${max} ${unit} used`,
+        evidence: "",
+        result: "capped",
       };
     }
     case "crew.stopped":

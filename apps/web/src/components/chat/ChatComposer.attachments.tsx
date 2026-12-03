@@ -471,10 +471,10 @@ export function useComposerAttachmentHandlers(args: {
     const hasAttachmentSlot = countReservedAttachments() < PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
     const selection = selectionOverride ?? composerEditorRef.current?.readSelectionRange();
     const wouldExceedInputLimit = wouldTextPasteExceedLimit({
-      // The server counts the text a chip stands for, not its link.
-      valueLength: expandPastedTextReferences(promptRef.current, composerPastedTexts).length,
+      value: promptRef.current,
       selection: selection ?? { start: 0, end: 0 },
-      textLength: plainText.length,
+      text: plainText,
+      expand: (value) => expandPastedTextReferences(value, composerPastedTexts),
       maxLength: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
     });
     // A chip needs a place the composer can hold and send it; question answers

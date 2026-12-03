@@ -210,6 +210,27 @@ function codexUsageLimitNextStep(rateLimitReachedType: string | null | undefined
 }
 
 /**
+ * When the limit that stopped the turn at `atIso` has fully reset: the latest reset among the
+ * exhausted windows still ahead of the stop. Undefined when the snapshot names none, so the
+ * stop carries no reset rather than a guess.
+ */
+export function codexUsageLimitResetsAt(
+  snapshot: CodexRateLimitSnapshot | undefined,
+  atIso: string,
+): string | undefined {
+  const atMs = Date.parse(atIso);
+  if (!snapshot || !Number.isFinite(atMs)) return undefined;
+  let latest: { readonly ms: number; readonly iso: string } | undefined;
+  for (const window of codexRateLimitsToWindows(snapshot)) {
+    if (window.usedPercent < 100 || !window.resetsAt) continue;
+    const ms = Date.parse(window.resetsAt);
+    if (!Number.isFinite(ms) || ms <= atMs || (latest !== undefined && ms <= latest.ms)) continue;
+    latest = { ms, iso: window.resetsAt };
+  }
+  return latest?.iso;
+}
+
+/**
  * The message a usage-limit stop shows instead of the provider sentence, which
  * on a Business workspace blames credits for a window that simply ran out. The
  * window named is the exhausted one that has yet to reset, latest first; `atIso`

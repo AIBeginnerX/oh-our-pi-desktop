@@ -82,6 +82,7 @@ import {
 } from "../src/orchestration/Services/OrchestrationEngine.ts";
 import { ThreadDeletionReactor } from "../src/orchestration/Services/ThreadDeletionReactor.ts";
 import * as ThreadGoalReactor from "../src/orchestration/ThreadGoalReactor.ts";
+import * as ThreadLimitResumeReactor from "../src/orchestration/ThreadLimitResumeReactor.ts";
 import * as ThreadPlanContinuationReactor from "../src/orchestration/ThreadPlanContinuationReactor.ts";
 import * as ThreadSettlementReactor from "../src/orchestration/ThreadSettlementReactor.ts";
 import * as PullRequestSyncReactor from "../src/orchestration/PullRequestSyncReactor.ts";
@@ -570,6 +571,12 @@ export const makeOrchestrationIntegrationHarness = (
       ),
       Layer.provideMerge(
         Layer.succeed(ThreadPlanContinuationReactor.ThreadPlanContinuationReactor, {
+          start: () => Effect.void,
+          drain: Effect.void,
+        }),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(ThreadLimitResumeReactor.ThreadLimitResumeReactor, {
           start: () => Effect.void,
           drain: Effect.void,
         }),

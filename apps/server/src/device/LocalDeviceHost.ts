@@ -25,7 +25,6 @@ import {
   type NodeRuntimeUnavailableError,
 } from "@t3tools/shared/nodeRuntime";
 import * as NetService from "@t3tools/shared/Net";
-import { isCommandAvailable } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -99,15 +98,22 @@ interface RunningHost {
   readonly helpers: DeviceHost.DeviceHostReady["helpers"];
 }
 
-const platformReason = Effect.fn("LocalDeviceHost.platformReason")(function* (
-  platform: DevicePlatform,
-): Effect.fn.Return<string | null, never, FileSystem.FileSystem | Path.Path> {
-  const hostPlatform = yield* HostProcessPlatform;
-  if (platform === "ios") {
-    if (hostPlatform !== "darwin") return "iOS Simulators need macOS with Xcode.";
-    if (!(yield* isCommandAvailable("xcrun"))) return "Xcode command line tools were not found.";
-    return null;
-  }
+const iosPlatformReason = Effect.gen(function* () {
+  if ((yield* HostProcessPlatform) !== "darwin") return "iOS Simulators need macOS with Xcode.";
+  // --find checks the selected Xcode installation without launching CoreSimulator.
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const available = yield* runner
+    .run({ command: "xcrun", args: ["--find", "simctl"], timeout: Duration.seconds(3) })
+    .pipe(
+      Effect.map((result) => result.code === 0 && result.stdout.trim().length > 0),
+      Effect.orElseSucceed(() => false),
+    );
+  return available
+    ? null
+    : "Select a full Xcode installation in Xcode Settings → Locations to use iPhone simulators.";
+});
+
+const androidPlatformReason = Effect.gen(function* () {
   const sdk = yield* androidSdk;
   if (!sdk.root)
     return "Android SDK was not found. Install it with Android Studio or set ANDROID_HOME to your SDK directory.";
@@ -216,10 +222,14 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const restartDelayRef = yield* Ref.make(0);
   const hostId = LOCAL_DEVICE_HOST_ID;
 
+  const iosReason = yield* Effect.cachedWithTTL(
+    iosPlatformReason.pipe(Effect.provideService(ProcessRunner.ProcessRunner, runner)),
+    "10 seconds",
+  );
   const platformAvailability = Effect.fn("LocalDeviceHost.platformAvailability")(function* (
     platform: DevicePlatform,
   ): Effect.fn.Return<DevicePlatformAvailability> {
-    const reason = yield* platformReason(platform).pipe(
+    const reason = yield* (platform === "ios" ? iosReason : androidPlatformReason).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );
@@ -764,6 +774,7 @@ export const layer = Layer.effect(DeviceHost.DeviceHost, make());
 export const __testing = {
   AgentDeviceDaemonFile,
   androidSdk,
-  platformReason,
+  iosPlatformReason,
+  androidPlatformReason,
   deviceHostEnvironment,
 };

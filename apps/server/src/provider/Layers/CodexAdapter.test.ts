@@ -23,6 +23,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -2958,6 +2959,14 @@ usageLimitLayer("CodexAdapterLive usage limits", (it) => {
         if (event.type === "runtime.error") {
           NodeAssert.equal(event.payload.message, expected);
           NodeAssert.equal(event.payload.detail, CODEX_OUT_OF_CREDITS);
+          // Marked for the thread's auto-resume, with the reset of the exhausted weekly window.
+          NodeAssert.equal(event.payload.code, "usage_limit");
+          NodeAssert.equal(
+            event.payload.resetsAt,
+            DateTime.formatIso(
+              DateTime.makeUnsafe(Date.parse(USAGE_LIMIT_NOW) + (5 * 86_400 + 5 * 3_600) * 1000),
+            ),
+          );
         }
         if (event.type === "turn.completed") {
           NodeAssert.equal(event.payload.errorMessage, expected);
@@ -3060,6 +3069,9 @@ usageLimitLayer("CodexAdapterLive usage limits", (it) => {
       );
       const runtimeError = events.find((event) => event.type === "runtime.error");
       NodeAssert.equal(runtimeError?.payload.message, expected);
+      // Still marked, but with no snapshot there is no reset, so the thread is never armed.
+      NodeAssert.equal(runtimeError?.payload.code, "usage_limit");
+      NodeAssert.equal(runtimeError?.payload.resetsAt, undefined);
       const completed = events.find((event) => event.type === "turn.completed");
       NodeAssert.equal(completed?.payload.errorMessage, expected);
     }),

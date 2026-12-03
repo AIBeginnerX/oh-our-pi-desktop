@@ -135,6 +135,10 @@
       "types": "./src/threadGoal.ts",
       "import": "./src/threadGoal.ts"
     },
+    "./limitResume": {
+      "types": "./src/limitResume.ts",
+      "import": "./src/limitResume.ts"
+    },
     "./scheduledPrompts": {
       "types": "./src/scheduledPrompts.ts",
       "import": "./src/scheduledPrompts.ts"

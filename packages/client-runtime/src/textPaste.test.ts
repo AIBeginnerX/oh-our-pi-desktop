@@ -211,19 +211,33 @@ describe("text paste insertion", () => {
   it("measures the replacement value after removing the selected range", () => {
     expect(
       wouldTextPasteExceedLimit({
-        valueLength: 100,
+        value: "x".repeat(100),
         selection: { start: 40, end: 80 },
-        textLength: 30,
+        text: "x".repeat(30),
         maxLength: 100,
       }),
     ).toBe(false);
     expect(
       wouldTextPasteExceedLimit({
-        valueLength: 100,
+        value: "x".repeat(100),
         selection: { start: 40, end: 80 },
-        textLength: 41,
+        text: "x".repeat(41),
         maxLength: 100,
       }),
     ).toBe(true);
+  });
+
+  it("counts only the pasted-text chips left after replacing the selection", () => {
+    const selectedChip = "[Pasted 80 chars](selected)";
+    const remainingChip = "[Pasted 95 chars](remaining)";
+    const input = {
+      value: selectedChip + remainingChip,
+      selection: { start: 0, end: selectedChip.length },
+      maxLength: 100,
+      expand: (value: string) =>
+        value.replace(selectedChip, "s".repeat(80)).replace(remainingChip, "r".repeat(95)),
+    };
+    expect(wouldTextPasteExceedLimit({ ...input, text: "short" })).toBe(false);
+    expect(wouldTextPasteExceedLimit({ ...input, text: "longer" })).toBe(true);
   });
 });

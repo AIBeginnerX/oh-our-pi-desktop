@@ -3,6 +3,9 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
+  type OrchestrationLatestTurn,
+  type OrchestrationSession,
   type OrchestrationShellSnapshot,
   type OrchestrationThread,
 } from "@t3tools/contracts";
@@ -24,6 +27,7 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./t
 import { createEnvironmentProjectAtoms } from "./projectEntities.ts";
 import { createEnvironmentSnapshotAtom } from "./snapshots.ts";
 import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
+import { scopeThreadShell } from "./models.ts";
 import { mergeEnvironmentThread } from "./threadDetail.ts";
 import { createEnvironmentThreadShellAtoms } from "./threadShell.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
@@ -205,6 +209,26 @@ function makeHarness(
 }
 
 describe("environment entity projections", () => {
+  it("drops leftover background liveness on a stopped provider shell", () => {
+    const session = {
+      threadId: THREAD_SHELL.id,
+      status: "stopped" as const,
+      providerName: "claudeAgent",
+      runtimeMode: THREAD_SHELL.runtimeMode,
+      activeTurnId: null,
+      lastError: null,
+      updatedAt: THREAD_SHELL.updatedAt,
+    };
+    const shell = { ...THREAD_SHELL, session, backgroundLiveness: "working" as const };
+    expect(scopeThreadShell(ENVIRONMENT_ID, shell).backgroundLiveness).toBeNull();
+    expect(
+      scopeThreadShell(ENVIRONMENT_ID, {
+        ...shell,
+        session: { ...session, status: "ready" },
+      }).backgroundLiveness,
+    ).toBe("working");
+  });
+
   it("composes detail collections with authoritative shell workspace metadata", () => {
     const messages: OrchestrationThread["messages"] = [];
     const detail = {
@@ -241,6 +265,98 @@ describe("environment entity projections", () => {
       unsettledAt: "2026-03-09T12:00:00.000Z",
     });
     expect(merged?.messages).toBe(messages);
+  });
+
+  describe("session reconciliation", () => {
+    const runningAt = "2026-06-01T00:01:00.000Z";
+    const stoppedAt = "2026-06-01T00:03:00.000Z";
+    const runningTurn: OrchestrationLatestTurn = {
+      turnId: TurnId.make("turn-1"),
+      state: "running",
+      requestedAt: runningAt,
+      startedAt: runningAt,
+      completedAt: null,
+      assistantMessageId: null,
+    };
+    const runningSession: OrchestrationSession = {
+      threadId: THREAD_ID,
+      status: "running",
+      providerName: "codex",
+      runtimeMode: "full-access",
+      activeTurnId: runningTurn.turnId,
+      lastError: null,
+      updatedAt: runningAt,
+    };
+    const shell = {
+      ...THREAD_SHELL,
+      environmentId: ENVIRONMENT_ID,
+      branch: "current-branch",
+      latestTurn: runningTurn,
+      session: runningSession,
+      latestUserMessageAt: runningAt,
+      updatedAt: "2026-06-01T00:04:00.000Z",
+    };
+    const detail = {
+      ...THREAD_SHELL,
+      environmentId: ENVIRONMENT_ID,
+      branch: "cached-branch",
+      latestTurn: {
+        ...runningTurn,
+        state: "error",
+        completedAt: "2026-06-01T00:02:00.000Z",
+      },
+      session: { ...runningSession, status: "stopped", activeTurnId: null, updatedAt: stoppedAt },
+      deletedAt: null,
+      messages: [],
+      proposedPlans: [],
+      activities: [],
+      checkpoints: [],
+    } satisfies OrchestrationThread & { readonly environmentId: EnvironmentId };
+
+    it("uses a newer terminal session and settled turn over a stale running shell", () => {
+      expect(mergeEnvironmentThread(detail, shell)).toMatchObject({
+        session: detail.session,
+        latestTurn: detail.latestTurn,
+        branch: shell.branch,
+        updatedAt: shell.updatedAt,
+      });
+    });
+
+    it.each([
+      ["newer", "2026-06-01T00:04:00.000Z"],
+      ["same timestamp", "2026-06-01T09:03:00.000+09:00"],
+    ])("preserves a running shell when its session is %s", (_, updatedAt) => {
+      const currentShell = { ...shell, session: { ...runningSession, updatedAt } };
+      expect(mergeEnvironmentThread(detail, currentShell)).toMatchObject({
+        session: currentShell.session,
+        latestTurn: currentShell.latestTurn,
+      });
+    });
+
+    it("preserves a newer turn reported by the running shell", () => {
+      const nextTurn = {
+        ...runningTurn,
+        turnId: TurnId.make("turn-2"),
+        requestedAt: detail.latestTurn.completedAt,
+      };
+      const currentShell = {
+        ...shell,
+        session: { ...runningSession, activeTurnId: nextTurn.turnId },
+        latestTurn: nextTurn,
+      };
+      expect(mergeEnvironmentThread(detail, currentShell)).toMatchObject({
+        session: currentShell.session,
+        latestTurn: nextTurn,
+      });
+    });
+
+    it("preserves the shell when it has received a new send since the terminal transition", () => {
+      const currentShell = { ...shell, latestUserMessageAt: shell.updatedAt };
+      expect(mergeEnvironmentThread(detail, currentShell)).toMatchObject({
+        session: currentShell.session,
+        latestTurn: currentShell.latestTurn,
+      });
+    });
   });
 
   it("preserves untouched project and thread identities across unrelated shell updates", () => {

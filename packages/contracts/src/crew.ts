@@ -182,6 +182,10 @@ export type CrewTodoProgress = typeof CrewTodoProgress.Type;
  */
 export const CREW_WHY_MAX_LENGTH = 300;
 
+/** What the lead may forbid in one `crew_delegate` call (`doNot`): items, and characters per item. */
+export const CREW_DO_NOT_MAX_ITEMS = 8;
+export const CREW_DO_NOT_MAX_LENGTH = 200;
+
 /**
  * Whether OOP itself could verify a finished crew task, carried as `proof` on the lead thread's
  * `task.completed` activity of a worker or expert task (an auditor's activity has `verdict`

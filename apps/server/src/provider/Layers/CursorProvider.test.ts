@@ -326,12 +326,13 @@ describe("Cursor skills", () => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const tempRoot = yield* fileSystem.realPath(NodeOS.tmpdir());
         const userHome = yield* fileSystem.makeTempDirectory({
-          directory: NodeOS.tmpdir(),
+          directory: tempRoot,
           prefix: "cursor-skills-home-",
         });
         const workspace = yield* fileSystem.makeTempDirectory({
-          directory: NodeOS.tmpdir(),
+          directory: tempRoot,
           prefix: "cursor-skills-workspace-",
         });
         const writeSkill = Effect.fn("writeCursorSkill")(function* (
@@ -405,16 +406,17 @@ describe("Cursor skills", () => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const tempRoot = yield* fileSystem.realPath(NodeOS.tmpdir());
         const userHome = yield* fileSystem.makeTempDirectory({
-          directory: NodeOS.tmpdir(),
+          directory: tempRoot,
           prefix: "cursor-skills-home-",
         });
         const workspace = yield* fileSystem.makeTempDirectory({
-          directory: NodeOS.tmpdir(),
+          directory: tempRoot,
           prefix: "cursor-skills-workspace-",
         });
         const library = yield* fileSystem.makeTempDirectory({
-          directory: NodeOS.tmpdir(),
+          directory: tempRoot,
           prefix: "cursor-skills-library-",
         });
         const writeSkill = Effect.fn("writeCursorSkill")(function* (

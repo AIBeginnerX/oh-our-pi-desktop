@@ -31,7 +31,11 @@ export const isEntrypoint = (input: {
   // module URL is the resolved real path while `process.argv[1]` keeps the link
   // path, so the comparison above misses.
   try {
-    return input.moduleUrl === NodeURL.pathToFileURL(NodeFS.realpathSync(input.entryPath)).href;
+    const moduleUrl = new URL(input.moduleUrl);
+    if (moduleUrl.search || moduleUrl.hash) return false;
+    return (
+      NodeFS.realpathSync(NodeURL.fileURLToPath(moduleUrl)) === NodeFS.realpathSync(input.entryPath)
+    );
   } catch {
     return false;
   }

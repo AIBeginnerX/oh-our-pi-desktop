@@ -22,7 +22,7 @@ import type { OrchestrationEngineService } from "../Services/OrchestrationEngine
 import type { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import type { ServerSettingsService } from "../../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { canLeadCrew, resolveCrew } from "@t3tools/shared/crew";
+import { canLeadCrew, modelFamily, resolveCrew } from "@t3tools/shared/crew";
 import {
   THREAD_GOAL_ACTIVITY,
   threadGoalNote,
@@ -578,10 +578,23 @@ export const makeProviderSessionOperations = ({
                   ? (claudeSubagentModel(option.selection.model) ?? undefined)
                   : undefined,
             };
+      // An auditor of the brain's own model family reviews its work without independence.
+      const auditor = crew.roles.auditor;
+      const auditorRoute =
+        auditor === null
+          ? null
+          : {
+              label: auditor.label,
+              providerLabel: auditor.providerLabel,
+              native: route(auditor)?.native,
+              sameFamilyAsLead:
+                modelFamily(auditor.selection.model, auditor.driver) ===
+                modelFamily(thread.modelSelection.model, brainDriver),
+            };
       return crewBrief({
         worker: route(crew.roles.worker),
         expert: route(crew.roles.expert),
-        auditor: route(crew.roles.auditor),
+        auditor: auditorRoute,
       });
     }).pipe(
       Effect.catchCause((cause) =>

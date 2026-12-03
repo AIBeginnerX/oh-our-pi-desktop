@@ -11,6 +11,7 @@
  * @module ServerSettings
  */
 import {
+  clearScheduledPromptFields,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -55,7 +56,8 @@ import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { stampPullRequestAutoFixPatch } from "@t3tools/shared/pullRequestAutoFix";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
-  applyServerSettingsPatch,
+  applyScheduledPromptOperations,
+  applyServerSettingsPatch as applySharedSettingsPatch,
   deriveLegacyProjectOverrides,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
@@ -300,6 +302,7 @@ export class ServerSettingsService extends Context.Service<
     /** Patch settings and persist. Returns the new full settings object. */
     readonly updateSettings: (
       patch: ServerSettingsPatch,
+      when?: (current: ServerSettings) => boolean,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     /** Stream of settings change events. */
@@ -329,6 +332,18 @@ export class ServerSettingsService extends Context.Service<
   static readonly layerTest = (overrides: DeepPartial<ServerSettings> = {}) => layerTest(overrides);
 }
 
+function applyServerSettingsPatch(current: ServerSettings, patch: ServerSettingsPatch) {
+  const { scheduledPromptOperations, ...rest } = patch;
+  if (!scheduledPromptOperations?.some((op) => op.type === "update" && op.unset?.length)) {
+    return applySharedSettingsPatch(current, patch);
+  }
+  const scheduledPrompts = scheduledPromptOperations.reduce(
+    (entries, op) => clearScheduledPromptFields(applyScheduledPromptOperations(entries, [op]), op),
+    current.scheduledPrompts,
+  );
+  return applySharedSettingsPatch(current, { ...rest, scheduledPrompts });
+}
+
 const makeTest = (overrides: DeepPartial<ServerSettings> = {}) =>
   Effect.gen(function* () {
     const { automaticGitFetchInterval, providerHealthRefreshInterval, ...overridesForMerge } =
@@ -343,18 +358,25 @@ const makeTest = (overrides: DeepPartial<ServerSettings> = {}) =>
         ? { providerHealthRefreshInterval: providerHealthRefreshInterval as Duration.Duration }
         : {}),
     });
+    const writeLock = yield* Semaphore.make(1);
     const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
 
     return {
       start: Effect.void,
       ready: Effect.void,
       getSettings: Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider)),
-      updateSettings: (patch) =>
-        Ref.get(currentSettingsRef).pipe(
-          Effect.map((currentSettings) => applyServerSettingsPatch(currentSettings, patch)),
-          Effect.flatMap(normalizeServerSettings),
-          Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
-          Effect.map(resolveTextGenerationProvider),
+      updateSettings: (patch, when) =>
+        writeLock.withPermits(1)(
+          Ref.get(currentSettingsRef).pipe(
+            Effect.map((currentSettings) =>
+              when && !when(currentSettings)
+                ? currentSettings
+                : applyServerSettingsPatch(currentSettings, patch),
+            ),
+            Effect.flatMap(normalizeServerSettings),
+            Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
+            Effect.map(resolveTextGenerationProvider),
+          ),
         ),
       streamChanges: Stream.empty,
       subscribeChanges: Effect.succeed(Stream.empty),
@@ -428,9 +450,10 @@ function restoreUsedProviders(
 }
 
 function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings {
-  return isModelSelectionProviderEnabled(settings, settings.textGenerationModelSelection)
+  const resolved = isModelSelectionProviderEnabled(settings, settings.textGenerationModelSelection)
     ? settings
     : fallbackTextGenerationProvider(settings);
+  return { ...resolved, serverTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
 }
 
 function fallbackTextGenerationProvider(settings: ServerSettings): ServerSettings {
@@ -1136,10 +1159,15 @@ const make = Effect.gen(function* () {
 
   const updateSettings = (
     clientPatch: ServerSettingsPatch,
+    when?: (current: ServerSettings) => boolean,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const current = yield* getSettingsFromCache;
+        if (when && !when(current))
+          return resolveTextGenerationProvider(
+            yield* materializeProviderEnvironmentSecrets(current),
+          );
         const patch =
           clientPatch.threadPullRequestAutoFix === undefined
             ? clientPatch

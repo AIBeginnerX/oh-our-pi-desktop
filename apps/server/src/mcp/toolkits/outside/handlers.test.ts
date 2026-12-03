@@ -7,11 +7,14 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   TurnId,
   type AuthMcpClientAccess,
   type OrchestrationCommand,
+  type OrchestrationEvent,
+  type OrchestrationLatestTurn,
   type OrchestrationMessage,
   type OrchestrationProjectShell,
   type OrchestrationSession,
@@ -24,8 +27,11 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer, type Tool } from "effect/unstable/ai";
@@ -105,6 +111,7 @@ const makeThread = (
 const makeSession = (
   threadId: ThreadId,
   status: OrchestrationSession["status"],
+  updatedAt: string = NOW,
 ): OrchestrationSession => ({
   status,
   threadId,
@@ -112,7 +119,44 @@ const makeSession = (
   providerName: "codex",
   runtimeMode: "full-access",
   lastError: null,
-  updatedAt: NOW,
+  updatedAt,
+});
+
+const makeProvider = (
+  id: string,
+  models: ReadonlyArray<string>,
+  patch: Partial<ServerProvider> = {},
+): ServerProvider => ({
+  instanceId: ProviderInstanceId.make(id),
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: null,
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: NOW,
+  models: models.map((slug, index) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    isDefault: index === 0,
+    capabilities: null,
+  })),
+  slashCommands: [],
+  skills: [],
+  ...patch,
+});
+
+const makeTurn = (
+  state: OrchestrationLatestTurn["state"],
+  at: string = NOW,
+): OrchestrationLatestTurn => ({
+  turnId,
+  state,
+  requestedAt: at,
+  startedAt: at,
+  completedAt: state === "running" ? null : at,
+  assistantMessageId: null,
 });
 
 const makeMessage = (
@@ -227,19 +271,27 @@ const makeHarness = Effect.fn("makeOutsideToolkitHarness")(function* (options?: 
   ]);
   const shellOverrides = new Map<
     ThreadId,
-    Partial<Pick<OrchestrationThreadShell, "hasPendingApprovals" | "hasPendingUserInput">>
+    Partial<
+      Pick<
+        OrchestrationThreadShell,
+        "hasPendingApprovals" | "hasPendingUserInput" | "latestUserMessageAt"
+      >
+    >
   >();
   const pendingTurns = new Map<ThreadId, MessageId>();
   const commands: OrchestrationCommand[] = [];
   const page = { beforeCursor: null, hasMore: false, snapshotSequence: 0 };
   const windows: number[] = [];
+  const domainEvents = yield* PubSub.unbounded<OrchestrationEvent>();
+  // One entry per subscription, so a test publishes or advances the clock only once a wait listens.
+  const subscriptions = yield* Queue.unbounded<void>();
 
   let settings: ServerSettings = options?.settings ?? DEFAULT_SERVER_SETTINGS;
   const providers: ReadonlyArray<ServerProvider> = options?.providers ?? [];
 
   const toShell = (thread: OrchestrationThread): OrchestrationThreadShell => ({
     ...thread,
-    latestUserMessageAt: null,
+    latestUserMessageAt: shellOverrides.get(thread.id)?.latestUserMessageAt ?? null,
     hasPendingApprovals: shellOverrides.get(thread.id)?.hasPendingApprovals ?? false,
     hasPendingUserInput: shellOverrides.get(thread.id)?.hasPendingUserInput ?? false,
     hasActionableProposedPlan: false,
@@ -281,6 +333,10 @@ const makeHarness = Effect.fn("makeOutsideToolkitHarness")(function* (options?: 
                 }),
             }),
             Layer.mock(OrchestrationEngineService)({
+              subscribeDomainEvents: PubSub.subscribe(domainEvents).pipe(
+                Effect.tap(() => Queue.offer(subscriptions, undefined)),
+                Effect.map(Stream.fromSubscription),
+              ),
               dispatch: (command) =>
                 (options?.beforeDispatch?.(command) ?? Effect.void).pipe(
                   Effect.map(() => {
@@ -340,6 +396,22 @@ const makeHarness = Effect.fn("makeOutsideToolkitHarness")(function* (options?: 
     commands,
     page,
     windows,
+    subscribed: Queue.take(subscriptions),
+    // The thread's read model is updated by the test; this is only the notification.
+    publishThreadEvent: (threadId: ThreadId, type: "thread.session-set") =>
+      PubSub.publish(domainEvents, {
+        sequence: 1,
+        eventId: EventId.make("evt-published"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: NOW,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type,
+        payload: { threadId, session: makeSession(threadId, "ready") },
+      }),
     setSettings: (next: ServerSettings) => {
       settings = next;
     },
@@ -355,6 +427,7 @@ describe("outside toolkit handlers", () => {
         call("oop_project_list", {}, scope).pipe(Effect.asVoid),
         call("oop_thread_list", { allProjects: true }, scope).pipe(Effect.asVoid),
         call("oop_thread_read", { threadId: threadAlpha }, scope).pipe(Effect.asVoid),
+        call("oop_thread_wait", { threadId: threadAlpha }, scope).pipe(Effect.asVoid),
         call("oop_thread_start", { projectId: projectAlpha, message: "Hi" }, scope).pipe(
           Effect.asVoid,
         ),
@@ -1458,8 +1531,361 @@ describe("outside toolkit handlers", () => {
       }),
   );
 
+  it.effect("filters oop_thread_list by a case-insensitive title match", () =>
+    Effect.gen(function* () {
+      const { call, threads } = yield* makeHarness();
+      const readOnly = clientScope("read-only");
+      threads.set(threadAlpha, makeThread(threadAlpha, projectAlpha, { title: "Fix Login Bug" }));
+      threads.set(threadBeta, makeThread(threadBeta, projectBeta, { title: "Add dark mode" }));
+
+      const hit = yield* call(
+        "oop_thread_list",
+        { allProjects: true, query: "  login " },
+        readOnly,
+      );
+      expect(hit.threads.map((thread) => thread.id)).toEqual([threadAlpha]);
+
+      const scoped = yield* call(
+        "oop_thread_list",
+        { projectId: projectBeta, query: "DARK" },
+        readOnly,
+      );
+      expect(scoped.threads.map((thread) => thread.id)).toEqual([threadBeta]);
+
+      const miss = yield* call(
+        "oop_thread_list",
+        { allProjects: true, query: "payments" },
+        readOnly,
+      );
+      expect(miss.threads).toEqual([]);
+
+      const blank = yield* call("oop_thread_list", { allProjects: true, query: "   " }, readOnly);
+      expect(blank.threads).toHaveLength(2);
+    }),
+  );
+
+  it.effect("returns from oop_thread_wait at once for idle, finished, and blocked threads", () =>
+    Effect.gen(function* () {
+      const { call, threads, shellOverrides } = yield* makeHarness();
+      const readOnly = clientScope("read-only");
+      const waitOutcome = call("oop_thread_wait", { threadId: threadAlpha }, readOnly);
+
+      expect(yield* waitOutcome).toEqual({ outcome: "idle", timedOut: false });
+
+      for (const [state, outcome] of [
+        ["completed", "completed"],
+        ["interrupted", "interrupted"],
+        ["error", "failed"],
+      ] as const) {
+        threads.set(
+          threadAlpha,
+          makeThread(threadAlpha, projectAlpha, { latestTurn: makeTurn(state) }),
+        );
+        expect(yield* waitOutcome).toEqual({ outcome, timedOut: false });
+      }
+
+      threads.set(
+        threadAlpha,
+        makeThread(threadAlpha, projectAlpha, {
+          session: makeSession(threadAlpha, "running"),
+          latestTurn: makeTurn("running"),
+        }),
+      );
+      shellOverrides.set(threadAlpha, { hasPendingApprovals: true });
+      expect(yield* waitOutcome).toEqual({ outcome: "needs approval", timedOut: false });
+
+      shellOverrides.set(threadAlpha, { hasPendingUserInput: true });
+      expect(yield* waitOutcome).toEqual({ outcome: "needs answer", timedOut: false });
+
+      expect(
+        (yield* call("oop_thread_wait", { threadId: ThreadId.make("missing") }, readOnly).pipe(
+          Effect.flip,
+        )).message,
+      ).toContain("not found");
+    }),
+  );
+
+  it.effect("holds oop_thread_wait while a turn runs and returns when it ends or blocks", () =>
+    Effect.gen(function* () {
+      const { call, threads, shellOverrides, subscribed, publishThreadEvent } =
+        yield* makeHarness();
+      const readOnly = clientScope("read-only");
+      const running = makeThread(threadAlpha, projectAlpha, {
+        session: makeSession(threadAlpha, "running"),
+        latestTurn: makeTurn("running"),
+      });
+      threads.set(threadAlpha, running);
+
+      const ended = yield* call("oop_thread_wait", { threadId: threadAlpha }, readOnly).pipe(
+        Effect.forkChild,
+      );
+      yield* subscribed;
+      // An event that leaves the thread running does not end the wait.
+      yield* publishThreadEvent(threadAlpha, "thread.session-set");
+      expect(ended.pollUnsafe()).toBeUndefined();
+
+      threads.set(threadAlpha, {
+        ...running,
+        session: makeSession(threadAlpha, "ready"),
+        latestTurn: makeTurn("completed"),
+      });
+      yield* publishThreadEvent(threadAlpha, "thread.session-set");
+      expect(yield* Fiber.join(ended)).toEqual({ outcome: "completed", timedOut: false });
+
+      threads.set(threadAlpha, running);
+      shellOverrides.delete(threadAlpha);
+      const blocked = yield* call("oop_thread_wait", { threadId: threadAlpha }, readOnly).pipe(
+        Effect.forkChild,
+      );
+      yield* subscribed;
+      shellOverrides.set(threadAlpha, { hasPendingApprovals: true });
+      yield* publishThreadEvent(threadAlpha, "thread.session-set");
+      expect(yield* Fiber.join(blocked)).toEqual({ outcome: "needs approval", timedOut: false });
+    }),
+  );
+
+  it.effect("settles at queued-start grace expiry without a thread event", () =>
+    Effect.gen(function* () {
+      const { call, shellOverrides, subscribed } = yield* makeHarness();
+      shellOverrides.set(threadAlpha, { latestUserMessageAt: NOW });
+      yield* TestClock.adjust("119 seconds");
+      const waiting = yield* call(
+        "oop_thread_wait",
+        { threadId: threadAlpha, timeoutSeconds: 5 },
+        clientScope("read-only"),
+      ).pipe(Effect.forkChild);
+      yield* subscribed;
+      yield* TestClock.adjust("1 second");
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      expect(waiting.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(waiting)).toEqual({ outcome: "idle", timedOut: false });
+    }),
+  );
+
+  it.effect("reports timedOut from oop_thread_wait and caps the wait at 50 seconds", () =>
+    Effect.gen(function* () {
+      const { call, threads, subscribed } = yield* makeHarness();
+      const readOnly = clientScope("read-only");
+      threads.set(
+        threadAlpha,
+        makeThread(threadAlpha, projectAlpha, {
+          session: makeSession(threadAlpha, "running"),
+          latestTurn: makeTurn("running"),
+        }),
+      );
+
+      // Asking for an hour still ends after the 50 second cap.
+      const waiting = yield* call(
+        "oop_thread_wait",
+        { threadId: threadAlpha, timeoutSeconds: 3_600 },
+        readOnly,
+      ).pipe(Effect.forkChild);
+      yield* subscribed;
+      yield* TestClock.adjust("49 seconds");
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(waiting)).toEqual({ outcome: "running", timedOut: true });
+
+      const short = yield* call(
+        "oop_thread_wait",
+        { threadId: threadAlpha, timeoutSeconds: 5 },
+        readOnly,
+      ).pipe(Effect.forkChild);
+      yield* subscribed;
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(short)).toEqual({ outcome: "running", timedOut: true });
+    }),
+  );
+
   it.effect(
-    "registers all eight tools via OutsideToolkitRegistrationLive with annotations and schema bounds",
+    "starts oop_thread_start on a chosen provider instance and model, or lists the choices",
+    () =>
+      Effect.gen(function* () {
+        const { call, commands } = yield* makeHarness({
+          providers: [
+            makeProvider("codex", ["gpt-5", "gpt-5-mini"]),
+            makeProvider("claude", ["sonnet", "opus"]),
+            makeProvider("broken", ["x"], { status: "error" }),
+            makeProvider("off", ["y"], { enabled: false }),
+          ],
+        });
+        const scope = clientScope("full-access");
+
+        const started = yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", providerInstanceId: "claude", model: "opus" },
+          scope,
+        );
+        expect(started.threadId.startsWith("server:outside:")).toBe(true);
+        expect(commands[0]).toMatchObject({
+          type: "thread.create",
+          modelSelection: { instanceId: "claude", model: "opus" },
+        });
+
+        yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", providerInstanceId: "claude" },
+          scope,
+        );
+        expect(commands[3]).toMatchObject({
+          modelSelection: { instanceId: "claude", model: "sonnet" },
+        });
+
+        const before = commands.length;
+        const badModel = yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", providerInstanceId: "claude", model: "gpt-5" },
+          scope,
+        ).pipe(Effect.flip);
+        expect(badModel.message).toContain('Model "gpt-5" is not available on "claude"');
+        expect(badModel.message).toContain("codex (gpt-5, gpt-5-mini); claude (sonnet, opus)");
+
+        const badInstance = yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", providerInstanceId: "broken" },
+          scope,
+        ).pipe(Effect.flip);
+        expect(badInstance.message).toContain('Provider instance "broken" is not available');
+        expect(badInstance.message).not.toContain("off (");
+        expect(commands).toHaveLength(before);
+
+        // Read-only clients stay refused whatever they ask for.
+        const refused = yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", providerInstanceId: "claude", model: "opus" },
+          clientScope("read-only"),
+        ).pipe(Effect.flip);
+        expect(refused.message).toContain("read-only");
+        expect(commands).toHaveLength(before);
+      }),
+  );
+
+  it.effect(
+    "keeps oop_thread_wait waiting right after a send to a thread whose last turn already ended",
+    () =>
+      Effect.gen(function* () {
+        const { call, threads, shellOverrides, subscribed, publishThreadEvent } =
+          yield* makeHarness();
+        const readOnly = clientScope("read-only");
+        const earlier = "2026-10-28T23:00:00.000Z";
+        const later = "2026-10-29T00:00:01.000Z";
+        const failedSession: OrchestrationSession = {
+          ...makeSession(threadAlpha, "error", earlier),
+          lastError: "boom",
+        };
+
+        for (const [before, newTurn, expected] of [
+          [
+            { session: failedSession, latestTurn: makeTurn("error", earlier) },
+            makeTurn("interrupted", later),
+            "interrupted",
+          ],
+          [
+            {
+              session: makeSession(threadAlpha, "ready", earlier),
+              latestTurn: makeTurn("completed", earlier),
+            },
+            makeTurn("error", later),
+            "failed",
+          ],
+          [
+            {
+              session: makeSession(threadAlpha, "ready", earlier),
+              latestTurn: makeTurn("interrupted", earlier),
+            },
+            makeTurn("completed", later),
+            "completed",
+          ],
+        ] as const) {
+          // The message was accepted at NOW, after everything the old turn wrote, but no
+          // turn or session write for it has landed yet.
+          threads.set(threadAlpha, makeThread(threadAlpha, projectAlpha, before));
+          shellOverrides.set(threadAlpha, { latestUserMessageAt: NOW });
+
+          const waiting = yield* call("oop_thread_wait", { threadId: threadAlpha }, readOnly).pipe(
+            Effect.forkChild,
+          );
+          yield* subscribed;
+          expect(waiting.pollUnsafe()).toBeUndefined();
+
+          threads.set(
+            threadAlpha,
+            makeThread(threadAlpha, projectAlpha, {
+              session: makeSession(threadAlpha, "ready", later),
+              latestTurn: newTurn,
+            }),
+          );
+          yield* publishThreadEvent(threadAlpha, "thread.session-set");
+          expect(yield* Fiber.join(waiting)).toEqual({ outcome: expected, timedOut: false });
+        }
+
+        // A message older than the thread's last write is not a queued start: a thread that
+        // really just failed reports the failure.
+        threads.set(
+          threadAlpha,
+          makeThread(threadAlpha, projectAlpha, {
+            session: { ...makeSession(threadAlpha, "error", later), lastError: "boom" },
+            latestTurn: makeTurn("error", later),
+          }),
+        );
+        expect(yield* call("oop_thread_wait", { threadId: threadAlpha }, readOnly)).toEqual({
+          outcome: "failed",
+          timedOut: false,
+        });
+      }),
+  );
+
+  it.effect("resolves a model alias on oop_thread_start and keeps the default's options", () =>
+    Effect.gen(function* () {
+      const options = [{ id: "reasoningEffort", value: "high" }];
+      const codex = makeProvider("codex", ["gpt-5", "gpt-5-mini"]);
+      const { call, commands } = yield* makeHarness({
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          defaultModelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5",
+            options,
+          },
+        },
+        providers: [
+          {
+            ...codex,
+            models: codex.models.map((model) =>
+              model.slug === "gpt-5-mini" ? { ...model, aliases: ["big"] } : model,
+            ),
+          },
+        ],
+      });
+      const scope = clientScope("full-access");
+
+      yield* call(
+        "oop_thread_start",
+        { projectId: projectAlpha, message: "Go", model: "big" },
+        scope,
+      );
+      expect(commands[0]).toMatchObject({
+        modelSelection: { instanceId: "codex", model: "gpt-5-mini" },
+      });
+
+      // Naming the default model, with or without its instance, keeps its options.
+      for (const named of [{ model: "gpt-5" }, { providerInstanceId: "codex", model: "gpt-5" }]) {
+        const before = commands.length;
+        yield* call(
+          "oop_thread_start",
+          { projectId: projectAlpha, message: "Go", ...named },
+          scope,
+        );
+        expect(commands[before]).toMatchObject({
+          modelSelection: { instanceId: "codex", model: "gpt-5", options },
+        });
+      }
+    }),
+  );
+
+  it.effect(
+    "registers all nine tools via OutsideToolkitRegistrationLive with annotations and schema bounds",
     () =>
       Effect.gen(function* () {
         const serverClient = McpSchema.McpServerClient.of({
@@ -1480,6 +1906,7 @@ describe("outside toolkit handlers", () => {
           "oop_project_list",
           "oop_thread_list",
           "oop_thread_read",
+          "oop_thread_wait",
           "oop_thread_start",
           "oop_thread_send",
           "oop_thread_approve",
@@ -1487,7 +1914,12 @@ describe("outside toolkit handlers", () => {
           "oop_thread_interrupt",
         ]);
 
-        for (const readName of ["oop_project_list", "oop_thread_list", "oop_thread_read"]) {
+        for (const readName of [
+          "oop_project_list",
+          "oop_thread_list",
+          "oop_thread_read",
+          "oop_thread_wait",
+        ]) {
           const entry = server.tools.find(({ tool }) => tool.name === readName);
           expect(entry?.tool.annotations?.readOnlyHint).toBe(true);
           expect(entry?.tool.annotations?.destructiveHint).toBe(false);

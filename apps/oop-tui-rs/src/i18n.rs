@@ -184,6 +184,10 @@ fn lookup(key: &str, ko: bool) -> &'static str {
             "The server did not confirm the request in time. It may still take effect.",
             "요청 처리 여부를 제시간에 확인할 수 없었습니다. 나중에 적용될 수 있습니다.",
         ),
+        "notice.limitResumeUnsupported" => pick(
+            "Auto-continue is available for Claude Code and Codex threads.",
+            "자동 이어가기는 Claude Code와 Codex 스레드에서 사용할 수 있습니다.",
+        ),
         "notice.pickFirst" => pick(
             "Pick a project or thread first.",
             "먼저 프로젝트나 스레드를 고르세요.",
@@ -315,8 +319,8 @@ fn lookup(key: &str, ko: bool) -> &'static str {
             "새 스레드입니다. 메시지를 입력하면 시작합니다.",
         ),
         "notice.help" => pick(
-            "/model /mode /effort /plan /default /implement /goal /autofix /crew /provider /dag-workflow /savvy /files /replay /skills /new /btw /threads /projects /computers /stats /tasks /sidebar /panel /copy /mouse /pet /usage /history /diff /undo /theme /update /help /exit · Ctrl-B list · Ctrl-G panel",
-            "/model /mode /effort /plan /default /implement /goal /autofix /crew /provider /dag-workflow /savvy /files /replay /skills /new /btw /threads /projects /computers /stats /tasks /sidebar /panel /copy /mouse /pet /usage /history /diff /undo /theme /update /help /exit · Ctrl-B 목록 · Ctrl-G 패널",
+            "/model /mode /effort /plan /default /implement /goal /autofix /limit-resume /crew /provider /dag-workflow /savvy /files /replay /skills /new /btw /threads /projects /computers /stats /tasks /sidebar /panel /copy /mouse /pet /usage /history /diff /undo /theme /update /help /exit · Ctrl-B list · Ctrl-G panel",
+            "/model /mode /effort /plan /default /implement /goal /autofix /limit-resume /crew /provider /dag-workflow /savvy /files /replay /skills /new /btw /threads /projects /computers /stats /tasks /sidebar /panel /copy /mouse /pet /usage /history /diff /undo /theme /update /help /exit · Ctrl-B 목록 · Ctrl-G 패널",
         ),
         "btw.usage" => pick("Usage: /btw <question>", "사용법: /btw <질문>"),
         "btw.openThread" => pick(

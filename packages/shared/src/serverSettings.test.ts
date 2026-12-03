@@ -6,6 +6,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   UsageLimitSourceId,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -833,5 +834,49 @@ describe("serverSettings helpers", () => {
     });
 
     expect(resolved.pauseWhenOnBattery).toBe(false);
+  });
+});
+
+describe("limitResumeThread", () => {
+  const a = ThreadId.make("thread-a");
+  const b = ThreadId.make("thread-b");
+  const stored = (limitResumeThreads: ReadonlyArray<ThreadId>) => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    limitResumeThreads,
+  });
+
+  it("is empty by default", () => {
+    expect(DEFAULT_SERVER_SETTINGS.limitResumeThreads).toEqual([]);
+  });
+
+  it("does not bring back a thread another client switched off", () => {
+    const afterOff = applyServerSettingsPatch(stored([b]), {
+      limitResumeThread: { threadId: b, enabled: false },
+    });
+    expect(afterOff.limitResumeThreads).toEqual([]);
+    const afterOn = applyServerSettingsPatch(afterOff, {
+      limitResumeThread: { threadId: a, enabled: true },
+    });
+    expect(afterOn.limitResumeThreads).toEqual([a]);
+  });
+
+  it("is idempotent, keeps order, and ignores an absent id when switching off", () => {
+    const on = { limitResumeThread: { threadId: a, enabled: true } };
+    const once = applyServerSettingsPatch(stored([b]), on);
+    expect(once.limitResumeThreads).toEqual([b, a]);
+    expect(applyServerSettingsPatch(once, on).limitResumeThreads).toEqual([b, a]);
+    expect(
+      applyServerSettingsPatch(stored([b]), { limitResumeThread: { threadId: a, enabled: false } })
+        .limitResumeThreads,
+    ).toEqual([b]);
+  });
+
+  it("leaves the list and every other setting alone when absent", () => {
+    const current = stored([b]);
+    expect(applyServerSettingsPatch(current, {})).toEqual(current);
+    const toggled = applyServerSettingsPatch(current, {
+      limitResumeThread: { threadId: a, enabled: true },
+    });
+    expect({ ...toggled, limitResumeThreads: [] }).toEqual({ ...current, limitResumeThreads: [] });
   });
 });

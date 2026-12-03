@@ -6,8 +6,12 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@t3tools/shared/devHome";
-import { HostProcessEnvironment, HostProcessWorkingDirectory } from "@t3tools/shared/hostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  HostProcessEnvironment,
+  HostProcessPlatform,
+  HostProcessWorkingDirectory,
+} from "@t3tools/shared/hostProcess";
+import { mergePathValues, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Hash from "effect/Hash";
@@ -322,6 +326,19 @@ export function createDevRunnerEnv({
         devUrl?.toString() ??
         `http://${isDesktopMode ? DESKTOP_DEV_LOOPBACK_HOST : "localhost"}:${webPort}`,
     };
+
+    // A direct node invocation does not inherit the package runner's local bin directory.
+    const platform = yield* HostProcessPlatform;
+    const path = yield* Path.Path;
+    const pathKey =
+      platform === "win32"
+        ? (Object.keys(baseEnv).find((key) => key.toUpperCase() === "PATH") ?? "PATH")
+        : "PATH";
+    output[pathKey] = mergePathValues(
+      baseEnv[pathKey],
+      path.resolve(import.meta.dirname, "..", "node_modules", ".bin"),
+      platform,
+    );
 
     if (configuredBaseDir !== undefined) {
       output.T3CODE_HOME = resolvedBaseDir;
