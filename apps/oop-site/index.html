@@ -51,7 +51,7 @@
         <nav class="nav" aria-label="Sections">
           <a href="#what"><span lang="en">What it is</span><span lang="ko">소개</span></a>
           <a href="#next"
-            ><span lang="en">New in 0.0.155</span><span lang="ko">0.0.155 새 기능</span></a
+            ><span lang="en">New in 0.0.168</span><span lang="ko">0.0.168 새 기능</span></a
           >
           <a href="#whats-new"><span lang="en">What's new</span><span lang="ko">새 소식</span></a>
           <a href="#features"><span lang="en">Features</span><span lang="ko">기능</span></a>
@@ -66,6 +66,11 @@
           <a href="#faq">FAQ</a>
         </nav>
         <div class="bar-tools">
+          <a
+            class="tool-link"
+            href="https://aiedu4u.tistory.com/?utm_source=oop-landing&amp;utm_medium=nav&amp;utm_campaign=oop-funnel"
+            ><span lang="en">Blog</span><span lang="ko">블로그</span></a
+          >
           <div class="lang" role="group" aria-label="Language / 언어">
             <button type="button" data-set-lang="en" aria-pressed="true">EN</button>
             <button type="button" data-set-lang="ko" aria-pressed="false">한</button>
@@ -93,8 +98,8 @@
         <div class="hero-mesh" aria-hidden="true"><i></i><i></i><i></i></div>
         <div class="wrap hero-grid">
           <a class="next-pill" href="#next">
-            <span lang="en"><b>0.0.155</b> New: charts, redrawn →</span>
-            <span lang="ko"><b>0.0.155</b> 새 기능: 차트가 새로 그려집니다 →</span>
+            <span lang="en"><b>0.0.168</b> New: past the usage limit →</span>
+            <span lang="ko"><b>0.0.168</b> 새 기능: 한도가 풀리면 이어서 →</span>
           </a>
           <p class="eyebrow">
             <span lang="en">Open source · MIT · Local-first</span>
@@ -351,799 +356,141 @@
         </div>
       </section>
 
-      <!-- New in 0.0.155 (shipped showcase) -->
+      <!-- New in 0.0.168 (shipped showcase) -->
       <section class="section wrap" id="next">
         <header class="sec-head reveal">
           <p class="eyebrow">
-            <span lang="en">New in 0.0.155</span><span lang="ko">0.0.155 새 기능</span>
+            <span lang="en">New in 0.0.168</span><span lang="ko">0.0.168 새 기능</span>
             <span class="next-badge"
-              ><span lang="en">Released · 2026-11-10</span
-              ><span lang="ko">정식 출시 · 2026-11-10</span></span
+              ><span lang="en">Released · 2026-12-03</span
+              ><span lang="ko">정식 출시 · 2026-12-03</span></span
             >
           </p>
           <h2>
-            <span lang="en">Charts,<br /><em>redrawn.</em></span>
-            <span lang="ko">차트가<br /><em>새로 그려집니다.</em></span>
+            <span lang="en">Stopped at the limit,<br /><em>it carries on.</em></span>
+            <span lang="ko">한도에서 멈춰도<br /><em>스스로 이어서.</em></span>
           </h2>
           <p class="sec-lede">
             <span lang="en"
-              >In 0.0.155 every chart an agent draws in chat gets a new renderer: fourteen chart
-              kinds in eight colours that stay easy to tell apart, the same colours in the same
-              order in the terminal, and flowcharts with cleaner lines.</span
+              >In 0.0.168 a chat that hit a usage limit sends "continue" by itself once the limit
+              resets. Scheduled prompts gain chosen weekdays, a one-off date and their own
+              permission mode, the crew's auditor judges a change against your own Markdown rules,
+              and agents connected over MCP can search threads, wait for one, and pick the provider
+              and model when they start one.</span
             >
             <span lang="ko"
-              >0.0.155에서는 에이전트가 대화창에 그리는 차트가 새 렌더러로 바뀝니다. 14가지 차트를
-              서로 구분하기 쉬운 여덟 가지 색으로 그리고, 터미널에서도 같은 색을 같은 순서로 쓰며,
-              흐름도는 더 깔끔한 선으로 그립니다.</span
+              >0.0.168에서는 사용 한도로 멈춘 채팅이 한도가 풀리면 스스로 "continue"를 보내 이어서
+              작업합니다. 예약 프롬프트는 원하는 요일 반복과 특정 날짜 한 번 실행, 예약마다 다른
+              권한 모드를 갖고, 크루 감사는 직접 쓴 Markdown 규칙으로 변경을 검토합니다. MCP로 연결한
+              외부 에이전트는 스레드를 검색하고 기다리며, 스레드를 시작할 때 공급자와 모델을 고를 수
+              있습니다.</span
             >
           </p>
         </header>
 
-        <div class="chart-wrap reveal">
-          <h3 class="sr">
-            <span lang="en">Fourteen chart kinds</span><span lang="ko">14가지 차트</span>
-          </h3>
-          <div class="chart-grid">
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <rect x="20" y="44" width="24" height="40" rx="3" style="fill: var(--c1)" />
-                <rect x="56" y="20" width="24" height="64" rx="3" style="fill: var(--c1)" />
-                <rect x="92" y="32" width="24" height="52" rx="3" style="fill: var(--c1)" />
-                <rect x="128" y="8" width="24" height="76" rx="3" style="fill: var(--c1)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Bar</span><span lang="ko">막대</span><code>bar</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <rect x="8" y="12" width="112" height="12" rx="3" style="fill: var(--c1)" />
-                <rect x="8" y="34" width="88" height="12" rx="3" style="fill: var(--c1)" />
-                <rect x="8" y="56" width="64" height="12" rx="3" style="fill: var(--c1)" />
-                <rect x="8" y="78" width="40" height="12" rx="3" style="fill: var(--c1)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Horizontal bar</span><span lang="ko">가로 막대</span
-                ><code>hbar</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <polyline
-                  points="8,64 40,44 72,52 104,28 152,36"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <polyline
-                  points="8,76 40,62 72,68 104,50 152,58"
-                  fill="none"
-                  style="stroke: var(--c2)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <figcaption>
-                <span lang="en">Line</span><span lang="ko">선</span><code>line</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <path
-                  d="M8,72 L40,48 L72,56 L104,32 L152,40 L152,84 L8,84 Z"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.25"
-                />
-                <path
-                  d="M8,72 L40,48 L72,56 L104,32 L152,40"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <figcaption>
-                <span lang="en">Area</span><span lang="ko">영역</span><code>area</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <path
-                  d="M8,64 H40 V48 H72 V56 H104 V32 H152"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <figcaption>
-                <span lang="en">Step</span><span lang="ko">계단</span><code>step</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <polyline
-                  points="8,60 30,52 52,58 74,40 96,46 118,30 140,36 152,28"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <circle cx="152" cy="28" r="3.5" style="fill: var(--c1)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Sparkline</span><span lang="ko">스파크라인</span
-                ><code>sparkline</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <line
-                  x1="20"
-                  y1="30"
-                  x2="140"
-                  y2="62"
-                  style="stroke: var(--c1)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                />
-                <line
-                  x1="20"
-                  y1="66"
-                  x2="140"
-                  y2="26"
-                  style="stroke: var(--c2)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                />
-                <circle cx="20" cy="30" r="4" style="fill: var(--c1)" />
-                <circle cx="140" cy="62" r="4" style="fill: var(--c1)" />
-                <circle cx="20" cy="66" r="4" style="fill: var(--c2)" />
-                <circle cx="140" cy="26" r="4" style="fill: var(--c2)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Slope</span><span lang="ko">기울기</span><code>slope</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <polyline
-                  points="20,24 60,24 100,48 140,48"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <polyline
-                  points="20,48 60,48 100,24 140,24"
-                  fill="none"
-                  style="stroke: var(--c2)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <polyline
-                  points="20,72 60,72 100,72 140,72"
-                  fill="none"
-                  style="stroke: var(--c3)"
-                  stroke-width="3"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-                <circle cx="140" cy="48" r="3.5" style="fill: var(--c1)" />
-                <circle cx="140" cy="24" r="3.5" style="fill: var(--c2)" />
-                <circle cx="140" cy="72" r="3.5" style="fill: var(--c3)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Bump (ranks)</span><span lang="ko">순위</span><code>bump</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <rect x="8" y="10" width="14" height="14" rx="2" style="fill: var(--c1)" />
-                <rect
-                  x="26"
-                  y="10"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.15"
-                />
-                <rect
-                  x="44"
-                  y="10"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.45"
-                />
-                <rect
-                  x="62"
-                  y="10"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.8"
-                />
-                <rect
-                  x="80"
-                  y="10"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.3"
-                />
-                <rect
-                  x="116"
-                  y="10"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.6"
-                />
-                <rect
-                  x="8"
-                  y="28"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.3"
-                />
-                <rect
-                  x="26"
-                  y="28"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.6"
-                />
-                <rect x="44" y="28" width="14" height="14" rx="2" style="fill: var(--c1)" />
-                <rect
-                  x="62"
-                  y="28"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.15"
-                />
-                <rect
-                  x="98"
-                  y="28"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.45"
-                />
-                <rect
-                  x="116"
-                  y="28"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.8"
-                />
-                <rect
-                  x="26"
-                  y="46"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.45"
-                />
-                <rect
-                  x="44"
-                  y="46"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.8"
-                />
-                <rect
-                  x="62"
-                  y="46"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.6"
-                />
-                <rect
-                  x="80"
-                  y="46"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.3"
-                />
-                <rect x="98" y="46" width="14" height="14" rx="2" style="fill: var(--c1)" />
-                <rect
-                  x="116"
-                  y="46"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.15"
-                />
-                <rect
-                  x="8"
-                  y="64"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.6"
-                />
-                <rect
-                  x="44"
-                  y="64"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.3"
-                />
-                <rect
-                  x="62"
-                  y="64"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.45"
-                />
-                <rect
-                  x="80"
-                  y="64"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.8"
-                />
-                <rect
-                  x="98"
-                  y="64"
-                  width="14"
-                  height="14"
-                  rx="2"
-                  style="fill: var(--c1)"
-                  fill-opacity="0.15"
-                />
-                <rect x="116" y="64" width="14" height="14" rx="2" style="fill: var(--c1)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Calendar heatmap</span><span lang="ko">캘린더 히트맵</span
-                ><code>calendar</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <path d="M8,70 C40,62 80,74 152,64 L152,84 L8,84 Z" style="fill: var(--c3)" />
-                <path
-                  d="M8,54 C40,48 80,58 152,48 L152,64 C80,74 40,62 8,70 Z"
-                  style="fill: var(--c2)"
-                />
-                <path
-                  d="M8,36 C40,30 80,42 152,30 L152,48 C80,58 40,48 8,54 Z"
-                  style="fill: var(--c1)"
-                />
-              </svg>
-              <figcaption>
-                <span lang="en">Stream</span><span lang="ko">스트림</span><code>stream</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <path d="M80,48 L80,12 A36,36 0 0 1 111.2,66 Z" style="fill: var(--c1)" />
-                <path d="M80,48 L111.2,66 A36,36 0 0 1 48.8,66 Z" style="fill: var(--c2)" />
-                <path d="M80,48 L48.8,66 A36,36 0 0 1 80,12 Z" style="fill: var(--c3)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Pie</span><span lang="ko">파이</span><code>pie</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <circle
-                  cx="80"
-                  cy="48"
-                  r="32"
-                  fill="none"
-                  style="stroke: var(--c1)"
-                  stroke-width="16"
-                  stroke-dasharray="80.4 120.7"
-                  transform="rotate(-90 80 48)"
-                />
-                <circle
-                  cx="80"
-                  cy="48"
-                  r="32"
-                  fill="none"
-                  style="stroke: var(--c2)"
-                  stroke-width="16"
-                  stroke-dasharray="70.4 130.7"
-                  transform="rotate(54 80 48)"
-                />
-                <circle
-                  cx="80"
-                  cy="48"
-                  r="32"
-                  fill="none"
-                  style="stroke: var(--c3)"
-                  stroke-width="16"
-                  stroke-dasharray="50.3 150.8"
-                  transform="rotate(180 80 48)"
-                />
-              </svg>
-              <figcaption>
-                <span lang="en">Donut</span><span lang="ko">도넛</span><code>donut</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <rect x="8" y="12" width="44" height="72" rx="8" style="fill: var(--tint)" />
-                <rect x="58" y="12" width="44" height="72" rx="8" style="fill: var(--tint)" />
-                <rect x="108" y="12" width="44" height="72" rx="8" style="fill: var(--tint)" />
-                <rect x="16" y="24" width="28" height="18" rx="4" style="fill: var(--c1)" />
-                <rect x="66" y="24" width="24" height="18" rx="4" style="fill: var(--c2)" />
-                <rect x="116" y="24" width="20" height="18" rx="4" style="fill: var(--c3)" />
-                <rect x="16" y="54" width="22" height="5" rx="2.5" style="fill: var(--muted)" />
-                <rect x="66" y="54" width="18" height="5" rx="2.5" style="fill: var(--muted)" />
-                <rect x="116" y="54" width="24" height="5" rx="2.5" style="fill: var(--muted)" />
-                <rect x="16" y="64" width="14" height="5" rx="2.5" style="fill: var(--muted)" />
-                <rect x="66" y="64" width="12" height="5" rx="2.5" style="fill: var(--muted)" />
-                <rect x="116" y="64" width="16" height="5" rx="2.5" style="fill: var(--muted)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Key figures</span><span lang="ko">핵심 수치</span><code>stats</code>
-              </figcaption>
-            </figure>
-            <figure class="chart-tile">
-              <svg viewBox="0 0 160 96" aria-hidden="true">
-                <rect x="8" y="22" width="144" height="12" rx="6" style="fill: var(--tint)" />
-                <rect x="8" y="22" width="112" height="12" rx="6" style="fill: var(--c1)" />
-                <rect x="8" y="42" width="144" height="12" rx="6" style="fill: var(--tint)" />
-                <rect x="8" y="42" width="72" height="12" rx="6" style="fill: var(--c2)" />
-                <rect x="8" y="62" width="144" height="12" rx="6" style="fill: var(--tint)" />
-                <rect x="8" y="62" width="40" height="12" rx="6" style="fill: var(--c3)" />
-              </svg>
-              <figcaption>
-                <span lang="en">Progress</span><span lang="ko">진행률</span><code>progress</code>
-              </figcaption>
-            </figure>
-          </div>
-          <p class="hint">
-            <span lang="en">Illustrations of each chart kind, drawn for this page.</span
-            ><span lang="ko">각 차트 종류를 이 페이지용으로 그린 예시입니다.</span>
-          </p>
-        </div>
-
-        <div class="sub-head reveal">
-          <h3>
-            <span lang="en">Same colours, desktop and terminal</span
-            ><span lang="ko">데스크톱과 터미널이 같은 색으로</span>
-          </h3>
-        </div>
-        <div class="next-pair reveal">
-          <div class="next-panel">
-            <p class="next-panel-label">
-              <span lang="en">Desktop app</span><span lang="ko">데스크톱 앱</span>
-            </p>
-            <p class="next-legend" aria-hidden="true">
-              <span
-                ><i style="background: var(--c1)"></i><span lang="en">Edits</span
-                ><span lang="ko">편집</span></span
-              >
-              <span
-                ><i style="background: var(--c2)"></i><span lang="en">Checks</span
-                ><span lang="ko">검사</span></span
-              >
-              <span
-                ><i style="background: var(--c3)"></i><span lang="en">Reviews</span
-                ><span lang="ko">검토</span></span
-              >
-            </p>
-            <svg
-              viewBox="0 0 320 190"
-              role="img"
-              aria-label="Grouped bar chart: the same three series drawn in the first three report colours"
-              data-aria-en="Grouped bar chart: the same three series drawn in the first three report colours"
-              data-aria-ko="묶은 막대 차트: 같은 세 시리즈가 같은 처음 세 가지 보고서 색으로 그려집니다"
-            >
-              <line
-                x1="8"
-                y1="150"
-                x2="312"
-                y2="150"
-                style="stroke: var(--line)"
-                stroke-width="1"
-              />
-              <rect x="14" y="50" width="16" height="100" rx="3" style="fill: var(--c1)" />
-              <rect x="34" y="100" width="16" height="50" rx="3" style="fill: var(--c2)" />
-              <rect x="54" y="120" width="16" height="30" rx="3" style="fill: var(--c3)" />
-              <rect x="90" y="90" width="16" height="60" rx="3" style="fill: var(--c1)" />
-              <rect x="110" y="60" width="16" height="90" rx="3" style="fill: var(--c2)" />
-              <rect x="130" y="130" width="16" height="20" rx="3" style="fill: var(--c3)" />
-              <rect x="166" y="70" width="16" height="80" rx="3" style="fill: var(--c1)" />
-              <rect x="186" y="110" width="16" height="40" rx="3" style="fill: var(--c2)" />
-              <rect x="206" y="90" width="16" height="60" rx="3" style="fill: var(--c3)" />
-              <rect x="242" y="30" width="16" height="120" rx="3" style="fill: var(--c1)" />
-              <rect x="262" y="80" width="16" height="70" rx="3" style="fill: var(--c2)" />
-              <rect x="282" y="110" width="16" height="40" rx="3" style="fill: var(--c3)" />
-              <text
-                lang="en"
-                x="42"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                Mon
-              </text>
-              <text
-                lang="ko"
-                x="42"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                월
-              </text>
-              <text
-                lang="en"
-                x="118"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                Tue
-              </text>
-              <text
-                lang="ko"
-                x="118"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                화
-              </text>
-              <text
-                lang="en"
-                x="194"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                Wed
-              </text>
-              <text
-                lang="ko"
-                x="194"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                수
-              </text>
-              <text
-                lang="en"
-                x="270"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                Thu
-              </text>
-              <text
-                lang="ko"
-                x="270"
-                y="170"
-                text-anchor="middle"
-                font-size="12"
-                style="fill: var(--muted)"
-              >
-                목
-              </text>
-            </svg>
-          </div>
-          <div class="next-panel">
-            <p class="next-panel-label">
-              <span lang="en">Terminal</span><span lang="ko">터미널</span>
-            </p>
-            <div class="tm-win next-term">
-              <div class="tm-bar" aria-hidden="true"><i></i><i></i><i></i><span>oop</span></div>
-              <div class="tm-body next-term-body" aria-hidden="true">
-                <p class="tm-line">oop › charts</p>
-                <p class="tm-row">
-                  <span class="tm-key"
-                    ><span lang="en">Edits</span><span lang="ko">편집</span></span
-                  >
-                  <b style="color: var(--c1)">████████████</b> 12
-                </p>
-                <p class="tm-row">
-                  <span class="tm-key"
-                    ><span lang="en">Checks</span><span lang="ko">검사</span></span
-                  >
-                  <b style="color: var(--c2)">███████</b> 7
-                </p>
-                <p class="tm-row">
-                  <span class="tm-key"
-                    ><span lang="en">Reviews</span><span lang="ko">검토</span></span
-                  >
-                  <b style="color: var(--c3)">████</b> 4
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="next-palette reveal">
-          <ul class="palette-strip" aria-hidden="true">
-            <li><i style="background: var(--c1)"></i>1</li>
-            <li><i style="background: var(--c2)"></i>2</li>
-            <li><i style="background: var(--c3)"></i>3</li>
-            <li><i style="background: var(--c4)"></i>4</li>
-            <li><i style="background: var(--c5)"></i>5</li>
-            <li><i style="background: var(--c6)"></i>6</li>
-            <li><i style="background: var(--c7)"></i>7</li>
-            <li><i style="background: var(--c8)"></i>8</li>
-          </ul>
-          <p class="hint">
-            <span lang="en"
-              >Each terminal theme carries the same eight colours and folds them to 256 or 16
-              colours, or none, when the terminal shows fewer. A one-point chart now draws as a bar,
-              and an all-zero chart says so.</span
-            >
-            <span lang="ko"
-              >터미널 테마마다 같은 여덟 가지 색을 갖고, 터미널이 표현하는 색이 적으면
-              256색·16색이나 흑백으로 맞춥니다. 값이 하나뿐인 차트는 막대로, 값이 모두 0인 차트는
-              그렇다는 안내와 함께 그립니다.</span
-            >
-          </p>
-        </div>
-
         <div class="cards">
           <article class="card reveal">
             <p class="card-top">
-              <span class="num">0.0.155</span
+              <span class="num">0.0.168</span
               ><span class="tag"
-                ><span lang="en">Diagrams</span><span lang="ko">다이어그램</span></span
+                ><span lang="en">Usage limits</span><span lang="ko">사용 한도</span></span
               >
             </p>
             <h3>
-              <span lang="en">Cleaner flowcharts</span><span lang="ko">더 깔끔한 흐름도</span>
+              <span lang="en">A limited chat continues by itself</span
+              ><span lang="ko">한도에 멈춘 채팅이 스스로 이어서</span>
             </h3>
             <p>
               <span lang="en"
-                >Flowcharts in chat use thin lines, right-angle connectors that route around boxes,
-                and a tint per level. For architecture, sequence or data-flow diagrams, the agent
-                uses the diagram-design skill when it is installed.</span
+                >Turn it on per chat with the switch in the composer's clock button menu, or the one
+                under the limit error. Once the limit resets, OOP sends "continue" for you, once per
+                message you wrote. Off by default, and it works for Claude and Codex chats; a message
+                you send always wins over the automatic one.</span
               >
               <span lang="ko"
-                >대화창 흐름도가 가는 선, 상자를 피해 꺾이는 직각 연결선, 단계별 색으로 그려집니다.
-                아키텍처·시퀀스·데이터 흐름처럼 흐름도로 담기 어려운 그림은 diagram-design 스킬이
-                설치돼 있으면 그 스킬로 그립니다.</span
+                >입력창의 시계 버튼 메뉴나 한도 오류 아래에 나오는 스위치로 채팅마다 켭니다. 한도가
+                풀리면 OOP가 대신 "continue"를 보내며, 직접 쓴 메시지 하나당 한 번만 보냅니다.
+                기본값은 꺼짐이고 Claude와 Codex 채팅에서 동작합니다. 직접 보낸 메시지가 항상 자동
+                메시지보다 먼저입니다.</span
               >
             </p>
           </article>
           <article class="card reveal">
             <p class="card-top">
-              <span class="num">0.0.155</span
-              ><span class="tag"><span lang="en">Commands</span><span lang="ko">명령</span></span>
+              <span class="num">0.0.168</span
+              ><span class="tag"
+                ><span lang="en">Schedules</span><span lang="ko">예약</span></span
+              >
             </p>
             <h3>
-              <span lang="en">A grep that finds nothing is not a failure</span
-              ><span lang="ko">아무것도 못 찾은 grep은 실패가 아닙니다</span>
+              <span lang="en">Scheduled prompts on your days</span
+              ><span lang="ko">원하는 요일에 맞춘 예약 프롬프트</span>
             </h3>
             <p>
               <span lang="en"
-                >A query such as <code>grep</code>, <code>test</code> or <code>which</code> that
-                exits 1 with no error output now shows as a muted <code>exit 1</code>, not a failed
-                command, in the desktop app and the terminal.</span
+                >A scheduled prompt can repeat on chosen weekdays or run once on a date, and each one
+                can carry its own permission mode. A once-only prompt turns itself off after it runs,
+                and one whose time passed while the server was down is marked as passed instead of
+                running late.</span
               >
               <span lang="ko"
-                ><code>grep</code>, <code>test</code>, <code>which</code>처럼 결과가 없을 때 exit
-                1로 끝나는 명령이 오류 출력 없이 끝나면, 데스크톱 앱과 터미널 모두 실패가 아니라
-                흐린 <code>exit 1</code>로 표시합니다.</span
+                >예약 프롬프트를 원하는 요일에만 반복하거나 특정 날짜에 한 번만 실행할 수 있고,
+                예약마다 권한 모드를 따로 정할 수 있습니다. 한 번만 실행하는 예약은 실행 후 스스로
+                꺼지며, 서버가 꺼져 있는 동안 시각이 지나면 늦게 실행하지 않고 지난 예약으로
+                표시됩니다.</span
               >
             </p>
           </article>
           <article class="card reveal">
-            <p class="card-top">
-              <span class="num">0.0.155</span
-              ><span class="tag"><span lang="en">Install</span><span lang="ko">설치</span></span>
-            </p>
+            <p class="card-top"><span class="num">0.0.168</span><span class="tag">Crew</span></p>
             <h3>
-              <span lang="en">The installer checks your setup</span
-              ><span lang="ko">설치가 끝나면 바로 점검</span>
+              <span lang="en">Your rules become the audit checklist</span
+              ><span lang="ko">직접 쓴 규칙이 감사 기준이 됩니다</span>
             </h3>
             <p>
               <span lang="en"
-                >The terminal-only installer ends by running <code>oop doctor</code> once, so you
-                see which providers are ready and what is still missing.</span
+                >Put plain-language Markdown files in <code>.agents/checks/</code> at the project
+                root, one check per file; the crew's auditor reports which checks it applied and
+                which it skipped. A re-review after a fix receives the earlier findings and says
+                which were fixed.</span
               >
               <span lang="ko"
-                >터미널 전용 설치 스크립트가 마지막에 <code>oop doctor</code>를 한 번 실행해, 준비된
-                provider와 아직 빠진 것을 바로 보여 줍니다.</span
+                >프로젝트 루트의 <code>.agents/checks/</code> 폴더에 평범한 문장으로 쓴 Markdown
+                파일을 두면 파일 하나가 검토 기준 하나가 되고, 크루 감사는 어떤 기준을 적용했고 어떤
+                기준을 건너뛰었는지 알려 줍니다. 수정 뒤 재검토는 이전 지적 사항을 이어받아 고쳐졌는지
+                표시합니다.</span
               >
             </p>
-            <code>oop doctor</code>
+            <code>.agents/checks/</code>
           </article>
           <article class="card reveal">
-            <p class="card-top">
-              <span class="num">0.0.155</span
-              ><span class="tag"><span lang="en">Security</span><span lang="ko">보안</span></span>
-            </p>
+            <p class="card-top"><span class="num">0.0.168</span><span class="tag">MCP</span></p>
             <h3>
-              <span lang="en">Safer on shared machines</span
-              ><span lang="ko">공유 컴퓨터에서도 더 안전하게</span>
+              <span lang="en">Outside agents wait and choose models</span
+              ><span lang="ko">외부 에이전트가 기다리고 모델을 고릅니다</span>
             </h3>
             <p>
               <span lang="en"
-                >Files OOP writes in a project no longer follow a symlink outside the project
-                folder, the folder holding your chat history is readable only by your user on macOS
-                and Linux, and crew audits block changes that open a security hole.</span
+                >Agents connected over MCP can search thread titles, wait until a thread finishes or
+                needs a person, and pick the provider and model when they start a thread. Waiting
+                changes nothing, so Read only agents can use it.</span
               >
               <span lang="ko"
-                >OOP가 프로젝트에 쓰는 파일이 심볼릭 링크를 따라 프로젝트 폴더 밖으로 나가지 않고,
-                대화 기록이 담긴 폴더는 macOS·Linux에서 본인 계정만 읽을 수 있으며, crew 감사는 보안
-                구멍을 여는 변경을 막습니다.</span
-              >
-            </p>
-          </article>
-          <article class="card reveal">
-            <p class="card-top"><span class="num">0.0.155</span><span class="tag">Crew</span></p>
-            <h3>
-              <span lang="en">The crew wastes fewer turns</span
-              ><span lang="ko">crew가 헛도는 일이 줄었습니다</span>
-            </h3>
-            <p>
-              <span lang="en"
-                >A Claude Code lead now waits up to five minutes per check instead of 50 seconds, a
-                task that cites a missing path gets a warning up front, and members re-read a file
-                right before editing it.</span
-              >
-              <span lang="ko"
-                >Claude Code가 이끄는 crew는 결과를 한 번에 최대 5분까지 기다리고(이전 50초), 없는
-                경로를 가리키는 작업은 맡길 때 바로 경고를 받으며, 멤버는 파일을 고치기 직전에 다시
-                읽습니다.</span
+                >MCP로 연결한 외부 에이전트가 스레드 제목을 검색하고, 스레드가 끝나거나 사람의 응답이
+                필요해질 때까지 기다리고, 스레드를 시작할 때 공급자와 모델을 고를 수 있습니다.
+                기다리기는 아무것도 바꾸지 않으므로 읽기 전용 에이전트도 쓸 수 있습니다.</span
               >
             </p>
           </article>
         </div>
       </section>
 
+
       <!-- What's new -->
       <section class="section wrap" id="whats-new">
         <header class="sec-head reveal">
           <p class="eyebrow">
-            <span>0.0.153–0.0.155</span> · <span lang="en">What's new</span
+            <span>0.0.166–0.0.168</span> · <span lang="en">What's new</span
             ><span lang="ko">새 소식</span>
           </p>
           <h2>
@@ -1164,129 +511,139 @@
         <div class="cards">
           <article class="card reveal">
             <p class="card-top">
-              <span class="num">0.0.155</span
-              ><span class="tag"><span lang="en">Charts</span><span lang="ko">차트</span></span>
-            </p>
-            <h3>
-              <span lang="en">Charts in chat get a new renderer</span
-              ><span lang="ko">대화창 차트가 새 렌더러로 바뀝니다</span>
-            </h3>
-            <p>
-              <span lang="en"
-                >Fourteen chart kinds in eight easy-to-tell-apart colours, and the terminal app uses
-                the same colours in the same order. Flowcharts use thin lines and connectors that
-                route around boxes. A thread that rose to the top of the sidebar while working stays
-                there after it finishes. Commands that end with exit 1 and no error output, such as
-                grep finding nothing, no longer show as failed.</span
-              >
-              <span lang="ko"
-                >14가지 차트를 구분하기 쉬운 여덟 가지 색으로 그리고, 터미널 앱도 같은 색을 같은
-                순서로 씁니다. 흐름도가 가는 선과 상자를 피해 꺾이는 연결선으로 그려집니다.
-                작업하면서 사이드바 맨 위로 올라온 스레드가 작업이 끝난 뒤에도 그 자리에 남습니다.
-                grep이 아무것도 찾지 못한 경우처럼 오류 출력 없이 exit 1로 끝난 명령을 더 이상
-                실패로 표시하지 않습니다.</span
-              >
-            </p>
-          </article>
-          <article class="card reveal">
-            <p class="card-top"><span class="num">0.0.153</span><span class="tag">Crew</span></p>
-            <h3>
-              <span lang="en">Set the crew once</span><span lang="ko">crew는 한 번만 설정</span>
-            </h3>
-            <p>
-              <span lang="en"
-                >Settings → General → Crew sets the crew and fallback models that every new chat
-                starts with, instead of picking them again in each composer.</span
-              >
-              <span lang="ko"
-                >설정 → 일반 → Crew에서 새 대화가 기본으로 쓸 crew와 fallback 모델을 정해 둘 수
-                있습니다. 입력창에서 매번 다시 고르지 않아도 됩니다.</span
-              >
-            </p>
-            <code>Settings → General → Crew</code>
-          </article>
-          <article class="card reveal">
-            <p class="card-top"><span class="num">0.0.153</span><span class="tag">Crew</span></p>
-            <h3>
-              <span lang="en">The crew repeats less</span
-              ><span lang="ko">crew가 같은 일을 덜 반복합니다</span>
-            </h3>
-            <p>
-              <span lang="en"
-                >A repeated task gets the earlier attempt's outcome, a model that refused twice sits
-                out for a day, and results from tasks handed out together arrive in one
-                follow-up.</span
-              >
-              <span lang="ko"
-                >다시 맡긴 작업에는 이전 시도의 결과가 전달되고, 두 번 거부한 모델은 하루 쉬며, 함께
-                맡긴 작업의 결과는 한 번에 도착합니다.</span
-              >
-            </p>
-          </article>
-          <article class="card reveal">
-            <p class="card-top"><span class="num">0.0.154</span><span class="tag">Crew</span></p>
-            <h3>
-              <span lang="en">Crew reports you can trust</span
-              ><span lang="ko">믿을 수 있는 crew 보고</span>
-            </h3>
-            <p>
-              <span lang="en"
-                >An answer without a status counts as unfinished, dropped results show in the
-                decision log, and a check with a wrong path says the file does not exist instead of
-                passing.</span
-              >
-              <span lang="ko"
-                >상태 표시가 없는 응답은 미완료로 계산하고, 버려진 결과는 결정 로그에 남으며, 경로가
-                틀린 확인은 통과가 아니라 파일이 없다고 알려 줍니다.</span
-              >
-            </p>
-          </article>
-          <article class="card reveal">
-            <p class="card-top">
-              <span class="num">0.0.154</span
+              <span class="num">0.0.168</span
               ><span class="tag"
-                ><span lang="en">Sidebar</span><span lang="ko">사이드바</span></span
+                ><span lang="en">Fixes &amp; polish</span
+                ><span lang="ko">수정·다듬기</span></span
               >
             </p>
             <h3>
-              <span lang="en">Running threads first, and a popup when one ends</span
-              ><span lang="ko">진행 중인 스레드가 먼저, 끝나면 팝업</span>
+              <span lang="en">Stopped is not working</span
+              ><span lang="ko">멈춘 채팅은 더 이상 Working이 아닙니다</span>
             </h3>
             <p>
               <span lang="en"
-                >Threads that are working or waiting for your approval or input lead the sidebar,
-                and a small popup in the top-right corner tells you when a thread finishes, fails or
-                needs you, even if you were in another app.</span
+                >A chat stopped by a usage limit no longer keeps showing Working, and work cut off by
+                a server restart shows as Stopped instead of Failed in the sidebar, notifications and
+                the terminal app.</span
               >
               <span lang="ko"
-                >작업 중이거나 승인·입력을 기다리는 스레드가 사이드바 맨 위로 올라오고, 스레드가
-                끝나거나 실패하거나 확인이 필요하면 오른쪽 위에 작은 팝업이 뜹니다. 다른 앱을 보고
-                있었어도 돌아오면 보입니다.</span
+                >사용 한도로 멈춘 채팅이 더 이상 계속 Working으로 표시되지 않고, 서버 재시작으로
+                끊긴 작업은 사이드바·알림·터미널 앱에서 Failed 대신 Stopped로 표시됩니다.</span
               >
             </p>
-            <code>Settings → General → Running threads first</code>
           </article>
           <article class="card reveal">
             <p class="card-top">
-              <span class="num">0.0.153 · 0.0.154</span
-              ><span class="tag"><span lang="en">Recovery</span><span lang="ko">복구</span></span>
+              <span class="num">0.0.167</span
+              ><span class="tag"
+                ><span lang="en">Composer</span><span lang="ko">입력창</span></span
+              >
             </p>
             <h3>
-              <span lang="en">Interrupted is not an error</span
-              ><span lang="ko">중단된 대화는 중단됨으로</span>
+              <span lang="en">Long pastes fold into one chip</span
+              ><span lang="ko">긴 붙여넣기는 칩 하나로</span>
             </h3>
             <p>
               <span lang="en"
-                >A chat cut off by a server restart now reads as interrupted with a hint to
-                continue, not as an error. Desktop and the terminal app also do less background
-                work: settings and connections update on change instead of polling, and long chats
-                redraw with less copying.</span
+                >A paste of more than 10 lines or 2,000 characters folds into a chip such as Pasted
+                143 lines instead of filling the box; click it to preview, and the agent receives
+                exactly what you pasted.</span
               >
               <span lang="ko"
-                >서버 재시작으로 끊긴 대화가 오류가 아니라 "중단됨"으로 표시되고, 이어서 진행하는
-                방법을 안내합니다. 데스크톱과 터미널 앱의 백그라운드 작업도 줄어, 설정과 연결은
-                주기적으로 확인하지 않고 바뀔 때만 갱신하며 긴 대화를 다시 그릴 때 복사도
-                줄었습니다.</span
+                >10줄이 넘거나 2,000자가 넘는 붙여넣기는 입력창을 가득 채우는 대신 "붙여넣음
+                143줄" 같은 칩 하나로 접힙니다. 칩을 누르면 미리 볼 수 있고, 에이전트에는 붙여넣은
+                내용이 그대로 전달됩니다.</span
+              >
+            </p>
+            <code>Pasted 143 lines</code>
+          </article>
+          <article class="card reveal">
+            <p class="card-top">
+              <span class="num">0.0.167</span
+              ><span class="tag"><span lang="en">Diff</span><span lang="ko">Diff</span></span>
+            </p>
+            <h3>
+              <span lang="en">Diff opens where the changes are</span
+              ><span lang="ko">변경이 있는 쪽으로 열리는 Diff</span>
+            </h3>
+            <p>
+              <span lang="en"
+                >If the working tree has no changes but the branch does, Diff opens on Branch changes
+                instead of an empty view, and very large diffs are prepared in the background so the
+                app stays responsive.</span
+              >
+              <span lang="ko"
+                >작업 트리에는 변경이 없고 브랜치에만 변경이 있으면 빈 화면 대신 브랜치 변경 사항으로
+                열립니다. 매우 큰 Diff는 백그라운드에서 준비하므로 불러오는 동안에도 앱이 멈추지
+                않습니다.</span
+              >
+            </p>
+          </article>
+          <article class="card reveal">
+            <p class="card-top">
+              <span class="num">0.0.167</span
+              ><span class="tag">Antigravity</span>
+            </p>
+            <h3>
+              <span lang="en">Antigravity through the official agy CLI</span
+              ><span lang="ko">공식 agy CLI로 실행하는 Antigravity</span>
+            </h3>
+            <p>
+              <span lang="en"
+                >Set the provider's Binary path to <code>agy</code>, or its full path, and OOP runs
+                it with <code>agy acp</code>. It needs version 1.5 or newer, which you update
+                yourself. Leaving Binary path as it is keeps the current behavior.</span
+              >
+              <span lang="ko"
+                >공급자의 Binary path를 <code>agy</code> 또는 전체 경로로 지정하면 OOP가
+                <code>agy acp</code>로 실행합니다. 직접 켜야 하는 기능이며 버전 1.5 이상이 필요하고
+                업데이트는 직접 해야 합니다. Binary path를 그대로 두면 기존 동작이 유지됩니다.</span
+              >
+            </p>
+            <code>agy acp</code>
+          </article>
+          <article class="card reveal">
+            <p class="card-top">
+              <span class="num">0.0.166</span
+              ><span class="tag"
+                ><span lang="en">Work log</span><span lang="ko">작업 기록</span></span
+              >
+            </p>
+            <h3>
+              <span lang="en">No matches is not a failure</span
+              ><span lang="ko">결과 없음은 실패가 아닙니다</span>
+            </h3>
+            <p>
+              <span lang="en"
+                >The work log tells a search that found nothing apart from a command failure, and a
+                successful command that prints an error message is not marked Failed. This also
+                applies when you reopen older Claude Bash threads.</span
+              >
+              <span lang="ko"
+                >검색 결과가 없을 때와 명령이 실패했을 때를 작업 기록에서 구분하고, 성공한 명령이
+                오류 문구를 출력해도 Failed로 표시되지 않습니다. 이전 Claude Bash 스레드를 다시 열
+                때도 적용됩니다.</span
+              >
+            </p>
+          </article>
+          <article class="card reveal">
+            <p class="card-top">
+              <span class="num">0.0.166</span
+              ><span class="tag">Antigravity</span>
+            </p>
+            <h3>
+              <span lang="en">Claude and GPT models next to Gemini</span
+              ><span lang="ko">Gemini 옆에 Claude·GPT 모델</span>
+            </h3>
+            <p>
+              <span lang="en"
+                >Antigravity now lists supported Claude and GPT models alongside Gemini, and Claude
+                Code error reporting has its own switch, off by default.</span
+              >
+              <span lang="ko"
+                >Antigravity에서 Gemini와 함께 지원되는 Claude와 GPT 모델을 고를 수 있습니다. Claude
+                Code 오류 보고는 별도로 켜고 끌 수 있으며 기본값은 꺼짐입니다.</span
               >
             </p>
           </article>
@@ -4794,6 +4151,24 @@ node scripts/macos.mjs package</code></pre>
           >
         </p>
 
+        <p class="hint install-blog reveal">
+          <span lang="en"
+            >Stuck after installing? The
+            <a
+              href="https://aiedu4u.tistory.com/?utm_source=oop-landing&amp;utm_medium=install-cta&amp;utm_campaign=oop-funnel"
+              >setup guide and lessons</a
+            >
+            walk through the first run, step by step.</span
+          >
+          <span lang="ko"
+            >설치 후 막히면 —
+            <a
+              href="https://aiedu4u.tistory.com/?utm_source=oop-landing&amp;utm_medium=install-cta&amp;utm_campaign=oop-funnel"
+              >설치기·강의 보기</a
+            >에서 첫 실행을 차례로 안내합니다.</span
+          >
+        </p>
+
         <div class="sub-head reveal">
           <h3>
             <span lang="en">What the installer does</span
@@ -5333,5 +4708,11 @@ node scripts/macos.mjs package</code></pre>
 
     <p class="sr" id="copy-status" role="status" aria-live="polite"></p>
     <script src="app.js" defer></script>
+    <!-- Cloudflare Web Analytics: cookieless page views for this landing page only (not the app). -->
+    <script
+      type="module"
+      src="https://static.cloudflareinsights.com/beacon.min.js"
+      data-cf-beacon='{"token": "2b00a9e3877a47a58d5591ff69be89cb"}'
+    ></script>
   </body>
 </html>
