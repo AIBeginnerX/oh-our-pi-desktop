@@ -963,6 +963,11 @@ td {
   max-width: 720px;
 }
 
+.foot-maker a,
+.foot-links a {
+  color: inherit;
+}
+
 .foot-links {
   display: flex;
   gap: 20px;
