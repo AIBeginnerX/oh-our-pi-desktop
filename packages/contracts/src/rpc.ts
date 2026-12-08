@@ -1,3 +1,5 @@
+import * as SchemaGetter from "effect/SchemaGetter";
+import * as AssistantInbox from "./assistantInbox.ts";
 import { SideQuestionInput, SideQuestionResult } from "./sideQuestion.ts";
 import {
   ProviderContextBreakdownInput,
@@ -478,6 +480,19 @@ export const WS_METHODS = {
   previewAutomationConnect: "previewAutomation.connect",
   previewAutomationRespond: "previewAutomation.respond",
   previewAutomationFocusHost: "previewAutomation.focusHost",
+
+  assistantInboxStatus: "assistantInbox.status",
+  assistantInboxSubscribe: "assistantInbox.subscribe",
+  assistantInboxSend: "assistantInbox.send",
+  assistantInboxAnswer: "assistantInbox.answer",
+  assistantInboxCancel: "assistantInbox.cancel",
+  assistantInboxAccountsList: "assistantInbox.accounts.list",
+  assistantInboxAccountsAdd: "assistantInbox.accounts.add",
+  assistantInboxAccountsRemove: "assistantInbox.accounts.remove",
+  assistantInboxAccountsSetDefault: "assistantInbox.accounts.setDefault",
+  assistantInboxAccountsLoginStart: "assistantInbox.accounts.loginStart",
+  assistantInboxAccountsLoginFinish: "assistantInbox.accounts.loginFinish",
+  assistantInboxAccountsLogout: "assistantInbox.accounts.logout",
 
   // Device methods
   deviceConfigure: "device.configure",
@@ -1868,6 +1883,113 @@ const WsSubscribeDiscoveredLocalServersRpc = Rpc.make(WS_METHODS.subscribeDiscov
   stream: true,
 });
 
+const AssistantInboxError = Schema.Union([
+  AssistantInbox.AssistantInboxRpcError,
+  EnvironmentAuthorizationError,
+]);
+
+// The RPC decoder may include malformed input in its defect. Strip it at the wire boundary.
+const AssistantInboxDefect = Schema.Unknown.pipe(
+  Schema.decodeTo(Schema.Unknown, {
+    decode: SchemaGetter.transform(() => "Invalid assistant inbox request."),
+    encode: SchemaGetter.transform(() => "Invalid assistant inbox request."),
+  }),
+);
+
+const WsAssistantInboxStatusRpc = Rpc.make(WS_METHODS.assistantInboxStatus, {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({ enabled: Schema.Boolean }),
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxSubscribeRpc = Rpc.make(WS_METHODS.assistantInboxSubscribe, {
+  payload: AssistantInbox.AssistantInboxSubscribeInput,
+  success: AssistantInbox.AssistantInboxUpdate,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+  stream: true,
+});
+
+const WsAssistantInboxSendRpc = Rpc.make(WS_METHODS.assistantInboxSend, {
+  payload: AssistantInbox.AssistantInboxSendInput,
+  success: AssistantInbox.AssistantInboxSendResult,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxAnswerRpc = Rpc.make(WS_METHODS.assistantInboxAnswer, {
+  payload: AssistantInbox.AssistantInboxAnswerInput,
+  success: AssistantInbox.AssistantInboxSendResult,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxCancelRpc = Rpc.make(WS_METHODS.assistantInboxCancel, {
+  payload: AssistantInbox.AssistantInboxCancelInput,
+  success: AssistantInbox.AssistantInboxExchange,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxAccountsListRpc = Rpc.make(WS_METHODS.assistantInboxAccountsList, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(AssistantInbox.AssistantInboxAccount),
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxAccountsAddRpc = Rpc.make(WS_METHODS.assistantInboxAccountsAdd, {
+  payload: AssistantInbox.AssistantInboxAddInput,
+  success: Schema.Struct({ accountKey: Schema.String }),
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxAccountsRemoveRpc = Rpc.make(WS_METHODS.assistantInboxAccountsRemove, {
+  payload: AssistantInbox.AssistantInboxRemoveInput,
+  success: Schema.Void,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantInboxAccountsSetDefaultRpc = Rpc.make(
+  WS_METHODS.assistantInboxAccountsSetDefault,
+  {
+    payload: AssistantInbox.AssistantInboxAccountInput,
+    success: Schema.Void,
+    error: AssistantInboxError,
+    defect: AssistantInboxDefect,
+  },
+);
+
+const WsAssistantInboxAccountsLoginStartRpc = Rpc.make(
+  WS_METHODS.assistantInboxAccountsLoginStart,
+  {
+    payload: AssistantInbox.AssistantInboxLoginStartInput,
+    success: AssistantInbox.AssistantInboxLoginStartResult,
+    error: AssistantInboxError,
+    defect: AssistantInboxDefect,
+  },
+);
+
+const WsAssistantInboxAccountsLoginFinishRpc = Rpc.make(
+  WS_METHODS.assistantInboxAccountsLoginFinish,
+  {
+    payload: AssistantInbox.AssistantInboxLoginFinishInput,
+    success: Schema.Void,
+    error: AssistantInboxError,
+    defect: AssistantInboxDefect,
+  },
+);
+
+const WsAssistantInboxAccountsLogoutRpc = Rpc.make(WS_METHODS.assistantInboxAccountsLogout, {
+  payload: AssistantInbox.AssistantInboxAccountInput,
+  success: Schema.Void,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
 const WsDeviceTestHostRpc = Rpc.make(WS_METHODS.deviceTestHost, {
   payload: SshDeviceHostConfig,
   success: DeviceHostSummary,
@@ -2228,6 +2350,18 @@ export const WsRpcGroup = RpcGroup.make(
   WsPreviewAutomationFocusHostRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeDiscoveredLocalServersRpc,
+  WsAssistantInboxStatusRpc,
+  WsAssistantInboxSubscribeRpc,
+  WsAssistantInboxSendRpc,
+  WsAssistantInboxAnswerRpc,
+  WsAssistantInboxCancelRpc,
+  WsAssistantInboxAccountsListRpc,
+  WsAssistantInboxAccountsAddRpc,
+  WsAssistantInboxAccountsRemoveRpc,
+  WsAssistantInboxAccountsSetDefaultRpc,
+  WsAssistantInboxAccountsLoginStartRpc,
+  WsAssistantInboxAccountsLoginFinishRpc,
+  WsAssistantInboxAccountsLogoutRpc,
   WsDeviceConfigureRpc,
   WsDeviceListRpc,
   WsDeviceTestHostRpc,

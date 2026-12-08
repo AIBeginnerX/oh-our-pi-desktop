@@ -1,7 +1,7 @@
 //! Computer switching, subscriptions, and communication with the server.
 
 use super::{
-    Active, App, DISPATCH_RPC, Msg, SHELL_RETRY_MIN, SHELL_RPC, THREAD_RPC, TURN_WINDOW,
+    Active, App, DISPATCH_RPC, Msg, SHELL_RETRY_MIN, SHELL_RPC, Side, THREAD_RPC, TURN_WINDOW,
     dispatch_notice, json,
 };
 use crate::i18n::tr;
@@ -40,6 +40,7 @@ impl App {
         }
         self.notice = Some(s("Switching computer…", "컴퓨터를 전환하는 중…").to_string());
         self.abort_shell();
+        self.reset_assistant_status();
         self.target.send_replace(target);
         self.switch.notify_one();
     }
@@ -69,6 +70,49 @@ impl App {
         self.input.take(false);
         self.notice = None;
         crate::lists::open_projects(self);
+    }
+
+    pub(super) fn reset_assistant_status(&mut self) {
+        self.assistant.stop();
+        self.assistant.selected = None;
+        self.assistant_enabled = false;
+        self.assistant_connection += 1;
+        self.assistant_probed = false;
+        if self.side_view == Side::Assistant {
+            self.side_view = Side::Workflow;
+            self.panel_scroll.set(0);
+        }
+    }
+
+    /// Optional panel capabilities are discovered independently of the session's core streams.
+    pub(crate) fn probe_assistant_status(&mut self) {
+        if self.assistant_probed {
+            return;
+        }
+        let Some(rpc) = self.rpc.clone() else { return };
+        if self.link != super::LinkStatus::Online {
+            return;
+        }
+        self.assistant_probed = true;
+        let connection = self.assistant_connection;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let enabled = rpc
+                .call("assistantInbox.status", json!({}))
+                .await
+                .ok()
+                .and_then(|value| {
+                    serde_json::from_value::<crate::assistant_panel::Status>(value).ok()
+                })
+                .is_some_and(|status| status.enabled);
+            if enabled {
+                let _ = tx.send(Msg::Ext(Box::new(move |app| {
+                    if app.assistant_connection == connection {
+                        app.assistant_enabled = true;
+                    }
+                })));
+            }
+        });
     }
 
     // --- subscriptions ----------------------------------------------------------------------
@@ -292,11 +336,20 @@ fn forward(
     wrap: impl Fn(StreamMsg) -> Msg + Send + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(message) = stream.rx.recv().await {
-            let end = matches!(message, StreamMsg::End(_));
-            if tx.send(wrap(message)).is_err() || end {
-                break;
-            }
-        }
+        forward_messages(&mut stream.rx, tx, wrap).await;
+        drop(stream);
     })
+}
+
+pub(crate) async fn forward_messages(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamMsg>,
+    tx: UnboundedSender<Msg>,
+    wrap: impl Fn(StreamMsg) -> Msg,
+) {
+    while let Some(message) = rx.recv().await {
+        let end = matches!(message, StreamMsg::End(_));
+        if tx.send(wrap(message)).is_err() || end {
+            break;
+        }
+    }
 }

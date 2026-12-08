@@ -20,6 +20,7 @@ import * as PullRequestSyncReactor from "../PullRequestSyncReactor.ts";
 import * as ThreadPullRequestReactor from "../ThreadPullRequestReactor.ts";
 import * as AgentAwarenessRelay from "../../relay/AgentAwarenessRelay.ts";
 import { repairInjectedImportedThreadTitles } from "../../project/AgentSessionImporter.ts";
+import { AssistantInboxWakeReactor } from "../../assistantInbox/WakeReactor.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as StorageCleanup from "../../storageCleanup.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -38,6 +39,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const threadPlanContinuationReactor =
     yield* ThreadPlanContinuationReactor.ThreadPlanContinuationReactor;
   const threadLimitResumeReactor = yield* ThreadLimitResumeReactor.ThreadLimitResumeReactor;
+  const assistantInboxWake = yield* Effect.serviceOption(AssistantInboxWakeReactor);
   const pullRequestSyncReactor = yield* PullRequestSyncReactor.PullRequestSyncReactor;
   const threadPullRequestReactor = yield* ThreadPullRequestReactor.ThreadPullRequestReactor;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
@@ -67,6 +69,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     if (Option.isSome(pullRequestAutoFixReactor)) yield* pullRequestAutoFixReactor.value.start();
     yield* threadPlanContinuationReactor.start();
     yield* threadLimitResumeReactor.start();
+    if (Option.isSome(assistantInboxWake)) yield* assistantInboxWake.value.start();
     yield* pullRequestSyncReactor.start();
     yield* agentAwarenessRelay.start();
     yield* storageCleanup.start();

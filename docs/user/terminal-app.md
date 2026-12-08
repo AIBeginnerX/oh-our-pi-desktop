@@ -120,6 +120,22 @@ Waiting messages stay with their thread and are kept only while `oop` is open. A
 in an error, or one you left and came back to, stops its queue: press Enter on an empty composer to
 let it go on.
 
+## Assistant inbox
+
+With a thread open, use `/assistant on` to show the **Assistant** tab in the right panel.
+The tab appears when the connected environment enables the inbox. Use `/assistant` to
+toggle it or `/assistant off` to close it.
+
+| Task                                          | Command                                           |
+| --------------------------------------------- | ------------------------------------------------- |
+| Send a message                                | `/assistant send <text>`                          |
+| Pick a numbered option on an open card        | `/assistant answer <card-number> <choice-number>` |
+| Select an account by label or key             | `/assistant account <label-or-key>`               |
+| Cancel the selected account's active exchange | `/assistant cancel`                               |
+
+Add accounts and sign in from **Settings → Integrations** in the web app. Answer cards
+that require text or a verification code in the web panel or the assistant's app.
+
 ## Provider commands and skills
 
 Typing `/` lists the commands built into `oop` and, after them, the slash commands and skills the

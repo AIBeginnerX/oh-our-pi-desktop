@@ -1415,7 +1415,17 @@ export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 export const ThreadTurnStartCommand = Schema.Struct({
   // Internal precondition. Legacy resumes already have an activity and omit resetsAt.
   limitResume: Schema.optional(
-    Schema.Struct({ turnId: TurnId, resetsAt: Schema.optional(IsoDateTime) }),
+    Schema.Struct({
+      turnId: TurnId,
+      resetsAt: Schema.optional(IsoDateTime),
+      switchAccount: Schema.optional(
+        Schema.Struct({
+          fromInstanceId: ProviderInstanceId,
+          toInstanceId: ProviderInstanceId,
+          displayName: TrimmedNonEmptyString,
+        }),
+      ),
+    }),
   ),
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,

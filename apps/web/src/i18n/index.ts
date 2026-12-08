@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 
 import { currentUiLanguage, useUiLanguage, type UiLanguage } from "../state/menuLanguage";
+import { ASSISTANT_INBOX_MESSAGES } from "./messages/assistantInbox";
 import { AUTH_MESSAGES } from "./messages/auth";
 import { CHAT_MESSAGES } from "./messages/chat";
 import { CHROME_MESSAGES } from "./messages/chrome";
@@ -32,6 +33,7 @@ export const MESSAGES: MessageCatalog = {
   ...PANELS_MESSAGES,
   ...PROJECT_CONTEXT_MESSAGES,
   ...USAGE_MESSAGES,
+  ...ASSISTANT_INBOX_MESSAGES,
 };
 
 export type TranslationValues = Readonly<Record<string, string | number>>;

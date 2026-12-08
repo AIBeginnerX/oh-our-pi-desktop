@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
   type OrchestrationEvent,
@@ -25,6 +26,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { AccountSwitchProbe } from "../provider/Services/AccountSwitchProbe.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
@@ -173,11 +175,13 @@ const layerFor = (world: World) =>
                     detail: LIMIT_RESUME_STALE_DETAIL,
                   });
                 }
-                if (command.limitResume?.resetsAt) {
+                if (command.limitResume?.resetsAt || command.limitResume?.switchAccount) {
                   yield* Ref.update(world.activities, (rows) => [
                     ...rows,
                     {
-                      kind: LIMIT_RESUME_ACTIVITY.resumed,
+                      kind: command.limitResume?.switchAccount
+                        ? LIMIT_RESUME_ACTIVITY.switched
+                        : LIMIT_RESUME_ACTIVITY.resumed,
                       turnId: command.limitResume!.turnId,
                       payload: { messageId: command.message.messageId },
                       createdAt: command.createdAt,
@@ -328,6 +332,140 @@ describe("ThreadLimitResumeReactor", () => {
           expect(yield* kinds(world)).toHaveLength(1);
         }),
       );
+    }),
+  );
+
+  const otherClaudeAccount = {
+    ...provider([{ usedPercent: 25, resetsAt: RESET }]),
+    instanceId: "claude-work",
+    displayName: "Claude Work",
+    driver: "claudeAgent",
+    enabled: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+  } as ServerProvider;
+
+  it.effect("probes only eligible Claude threads with an available backup", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld({
+        optedIn: false,
+        settings: { switchAccountOnLimit: true },
+        shell: { session: { ...baseShell.session, status: "running" } },
+        activities: [],
+        providers: [otherClaudeAccount],
+      });
+      yield* Effect.gen(function* () {
+        const probe = yield* AccountSwitchProbe;
+        const input = {
+          threadId: THREAD_ID,
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: baseShell.modelSelection.model,
+        };
+        expect(yield* probe.canSwitch(input)).toBe(false);
+        yield* startReactor(world);
+        expect(yield* probe.canSwitch(input)).toBe(true);
+        expect(
+          yield* probe.canSwitch({ ...input, instanceId: otherClaudeAccount.instanceId }),
+        ).toBe(false);
+
+        yield* Ref.set(world.providers, [
+          {
+            ...otherClaudeAccount,
+            usageLimits: {
+              checkedAt: STOPPED_AT,
+              windows: [
+                {
+                  id: "sonnet",
+                  label: "Sonnet",
+                  kind: "weekly",
+                  usedPercent: 100,
+                  modelFamilies: ["Sonnet"],
+                },
+              ],
+            },
+          },
+        ]);
+        expect(yield* probe.canSwitch(input)).toBe(false);
+        yield* Ref.set(world.providers, [otherClaudeAccount]);
+
+        yield* Ref.update(world.settings, (settings) => ({
+          ...settings,
+          switchAccountOnLimit: false,
+        }));
+        expect(yield* probe.canSwitch(input)).toBe(false);
+        yield* Ref.update(world.settings, (settings) => ({
+          ...settings,
+          switchAccountOnLimit: true,
+        }));
+
+        yield* Ref.set(world.shell, {
+          ...baseShell,
+          title: `Crew ${Object.values(CREW_ROLE_LABEL)[0]} · task`,
+        });
+        expect(yield* probe.canSwitch(input)).toBe(false);
+        yield* Ref.set(world.shell, { ...baseShell, archivedAt: STOPPED_AT });
+        expect(yield* probe.canSwitch(input)).toBe(false);
+        yield* Ref.set(world.shell, null);
+        expect(yield* probe.canSwitch(input)).toBe(false);
+
+        yield* Ref.set(world.shell, baseShell);
+        yield* Ref.set(world.activities, [
+          {
+            kind: LIMIT_RESUME_ACTIVITY.switched,
+            turnId: "previous-turn",
+            payload: { messageId: "m1" },
+            createdAt: STOPPED_AT,
+          },
+        ]);
+        expect(yield* probe.canSwitch(input)).toBe(false);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerFor(world).pipe(Layer.provideMerge(AccountSwitchProbe.layer))),
+      );
+    }),
+  );
+
+  it.effect("switches a non-opted-in Claude thread once across events and a restart", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld({
+        optedIn: false,
+        settings: { switchAccountOnLimit: true },
+        providers: [otherClaudeAccount],
+      });
+      // While the limit still holds, before its reset.
+      yield* withReactor(world, RESET_MS - 60_000, (reactor) =>
+        Effect.gen(function* () {
+          expect(yield* kinds(world)).toEqual([]);
+          yield* PubSub.publish(world.events, {
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD_ID, activity: limitError() },
+          } as unknown as OrchestrationEvent);
+          yield* Queue.take(world.settingsReads);
+          yield* reactor.drain;
+          const [command] = yield* Ref.get(world.commands);
+          expect(command).toMatchObject({
+            type: "thread.turn.start",
+            modelSelection: { ...baseShell.modelSelection, instanceId: "claude-work" },
+            message: { text: "continue" },
+            limitResume: {
+              turnId: TURN_ID,
+              switchAccount: {
+                fromInstanceId: "claudeAgent",
+                toInstanceId: "claude-work",
+                displayName: "Claude Work",
+              },
+            },
+          });
+          yield* sessionEnds(world, reactor);
+          expect(yield* kinds(world)).toEqual(["thread.turn.start"]);
+        }),
+      );
+      yield* Ref.update(world.settings, (settings) => ({
+        ...settings,
+        limitResumeThreads: [THREAD_ID],
+      }));
+      yield* withReactor(world, FIRE_AT + 60_000, (reactor) => sessionEnds(world, reactor));
+      expect(yield* kinds(world)).toEqual(["thread.turn.start"]);
     }),
   );
 
@@ -635,6 +773,21 @@ describe("ThreadLimitResumeReactor", () => {
       }),
     );
   });
+
+  it.effect("does not switch accounts for a turn whose resume deadline has passed", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld({
+        settings: { switchAccountOnLimit: true },
+        providers: [otherClaudeAccount],
+      });
+      yield* withReactor(world, RESET_MS + LIMIT_RESUME_MAX_LATE_MS + 1, (reactor) =>
+        Effect.gen(function* () {
+          yield* sessionEnds(world, reactor);
+          expect(yield* kinds(world)).toEqual([`activity:${LIMIT_RESUME_ACTIVITY.expired}`]);
+        }),
+      );
+    }),
+  );
 
   it.effect("records once that a server up a day late did not continue, and sends nothing", () =>
     Effect.gen(function* () {

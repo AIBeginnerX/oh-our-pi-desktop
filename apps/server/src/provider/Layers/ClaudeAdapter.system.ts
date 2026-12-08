@@ -14,6 +14,7 @@ import {
   EventId,
   type ProviderRuntimeEvent,
   RuntimeTaskId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -36,6 +37,7 @@ import {
   trimmedString,
 } from "./ClaudeAdapter.tasks.ts";
 import {
+  claudeUsageLimitReset,
   compactBoundaryTokenUsageSnapshot,
   describeClaudeUsageLimit,
   normalizeClaudeTaskProgressTokenUsage,
@@ -43,12 +45,19 @@ import {
 import type { ClaudeRuntimeEmitters } from "./ClaudeAdapter.runtime.ts";
 import type { ClaudeMessageHandlers } from "./ClaudeAdapter.messages.ts";
 
+/** A limit this close to its reset is not worth a switch; the server may see it as cleared. */
+const ACCOUNT_SWITCH_MIN_WAIT_MS = 60_000;
+
 export interface makeClaudeSystemHandlersDeps {
   readonly makeEventStamp: () => Effect.Effect<
     { eventId: EventId; createdAt: string },
     ProviderAdapterRequestError
   >;
   readonly promptSuggestionsEnabled: Effect.Effect<boolean>;
+  readonly endLimitedTurn?: (input: {
+    readonly threadId: ThreadId;
+    readonly model: string | undefined;
+  }) => Effect.Effect<boolean>;
   readonly offerRuntimeEvent: (event: ProviderRuntimeEvent) => Effect.Effect<void>;
   readonly logNativeSdkMessage: (
     context: ClaudeSessionContext,
@@ -73,6 +82,7 @@ export const makeClaudeSystemHandlers = (deps: makeClaudeSystemHandlersDeps) => 
     logNativeSdkMessage,
     scopedLimitNames,
     promptSuggestionsEnabled,
+    endLimitedTurn,
     emitRuntimeError,
     emitRuntimeWarning,
     emitThreadTokenUsage,
@@ -661,6 +671,30 @@ export const makeClaudeSystemHandlers = (deps: makeClaudeSystemHandlersDeps) => 
         // interleaved repeat through. A new turn — including a synthetic one —
         // starts a fresh set and announces its pause again.
         const turnId = context.turnState.turnId;
+        // The server only switches while this account is still limited, so a reset
+        // that has passed (or is about to) keeps the old wait instead of a failed turn.
+        const resetsAt = claudeUsageLimitReset(context.turnState).resetsAt;
+        const stillLimited =
+          resetsAt === undefined ||
+          Date.parse(resetsAt) - Date.parse(stamp.createdAt) > ACCOUNT_SWITCH_MIN_WAIT_MS;
+        if (endLimitedTurn && stillLimited) {
+          const shouldSwitch = yield* endLimitedTurn({
+            threadId: context.session.threadId,
+            model: context.currentApiModelId,
+          });
+          if (context.turnState?.turnId !== turnId) return;
+          if (shouldSwitch) {
+            yield* emitRuntimeWarning(
+              context,
+              "Claude usage limit reached. Continuing this turn on another Claude account.",
+              rateLimitInfo,
+            );
+            // Exit the consumer before it can read a late SDK result. The normal
+            // stream teardown fails the still-live turn and closes the query.
+            if (context.turnState?.turnId === turnId) return "stop" as const;
+            return;
+          }
+        }
         if (context.announcedUsageLimits?.turnId !== turnId) {
           context.announcedUsageLimits = { turnId, keys: new Set() };
         }
@@ -712,8 +746,7 @@ export const makeClaudeSystemHandlers = (deps: makeClaudeSystemHandlersDeps) => 
       case "tool_use_summary":
       case "auth_status":
       case "rate_limit_event":
-        yield* handleSdkTelemetryMessage(context, message);
-        return;
+        return yield* handleSdkTelemetryMessage(context, message);
       case "prompt_suggestion": {
         const candidate = context.promptSuggestionCandidate;
         if (!candidate || context.stopped || typeof message.suggestion !== "string") return;
@@ -772,8 +805,9 @@ export const makeClaudeSystemHandlers = (deps: makeClaudeSystemHandlersDeps) => 
         }),
     ).pipe(
       Stream.takeWhile(() => !context.stopped),
-      Stream.runForEach((message) =>
+      Stream.runForEachWhile((message) =>
         handleSdkMessage(context, message).pipe(
+          Effect.map((outcome) => outcome !== "stop"),
           Effect.mapError(
             (cause) =>
               new ProviderAdapterProcessError({

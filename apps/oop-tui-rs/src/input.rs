@@ -460,6 +460,8 @@ impl Input {
         self.recall = None;
         self.stash.clear();
         if remember
+            // An attempted answer may contain private text even if the command rejected it.
+            && !text.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("/assistant"))
             && !text.trim().is_empty()
             && self.history.last().map(|h| full_text(h)).as_ref() != Some(&text)
         {

@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 mod connection;
+pub(crate) use connection::forward_messages;
 mod interaction;
 mod submission;
 
@@ -145,6 +146,7 @@ pub enum Side {
     Agents,
     Savvy,
     Files,
+    Assistant,
 }
 
 /// How one thread's right-hand panel is set: the view picked, the flow pinned in the Workflow view
@@ -353,6 +355,10 @@ pub struct App {
     /// The right-hand panel: open, which view, and how far its view is scrolled.
     pub side_open: bool,
     pub side_view: Side,
+    pub assistant_enabled: bool,
+    pub assistant: crate::assistant_panel::State,
+    assistant_connection: u64,
+    assistant_probed: bool,
     pub side_rect: Cell<Rect>,
     /// The flow `/dag-workflow N` pinned in the Workflow view (`None` follows the live one), and how
     /// far the wheel moved the panel's body.
@@ -500,6 +506,10 @@ impl App {
             copy_job: None,
             side_open: true,
             side_view: Side::Workflow,
+            assistant_enabled: false,
+            assistant: Default::default(),
+            assistant_connection: 0,
+            assistant_probed: false,
             side_rect: Cell::new(Rect::default()),
             pinned_flow: None,
             panel_scroll: Cell::new(0),
@@ -776,6 +786,7 @@ impl App {
 
     pub fn handle(&mut self, msg: Msg) {
         self.react(msg);
+        crate::assistant_panel::stop_when_hidden(self);
         crate::composer::sync(self);
         self.refresh_pet();
     }
@@ -797,6 +808,7 @@ impl App {
                 if status != LinkStatus::Online {
                     self.rpc = None;
                     self.abort_streams();
+                    self.reset_assistant_status();
                 }
                 self.link = status;
             }
@@ -820,6 +832,7 @@ impl App {
                     self.reset_for_computer();
                 }
                 self.abort_shell();
+                self.reset_assistant_status();
                 self.remote = remote;
                 self.host_label = label;
                 self.rpc = Some(rpc);
@@ -1078,6 +1091,7 @@ impl App {
     }
 
     fn leave_thread(&mut self) {
+        self.assistant.stop();
         self.thread_view_epoch += 1;
         crate::cmd_history::on_leave(self);
         self.notes.clear();
@@ -1184,7 +1198,11 @@ impl App {
         self.pinned_flow = None;
         self.panel_scroll.set(0);
         if let Some(saved) = draft_key(next).and_then(|key| self.side_settings.remove(&key)) {
-            self.side_view = saved.view;
+            self.side_view = if saved.view == Side::Assistant && !self.assistant_enabled {
+                Side::Workflow
+            } else {
+                saved.view
+            };
             self.pinned_flow = saved.pinned_flow;
             self.panel_scroll.set(saved.scroll);
         }
@@ -1321,6 +1339,13 @@ impl App {
             "dag-workflow" | "workflow" => return self.panel_command(Side::Workflow, argument),
             "savvy" => return self.panel_command(Side::Savvy, argument),
             "files" => return self.panel_command(Side::Files, argument),
+            "assistant" => {
+                if !self.assistant_enabled {
+                    self.notice = Some(tr("assistant.unavailable").into());
+                } else if let Some(action) = crate::assistant_panel::command(self, argument) {
+                    return self.panel_command(Side::Assistant, action);
+                }
+            }
             _ => return crate::cmd::run(self, name, argument),
         }
         true
@@ -1335,6 +1360,7 @@ impl App {
             Side::Agents => "/panel [on|off]",
             Side::Savvy => "/savvy [on|off]",
             Side::Files => "/files [on|off]",
+            Side::Assistant => "/assistant [on|off]",
         };
         let Some(action) = side::parse_flow_action(argument) else {
             self.notice = Some(format!("{}{usage}", s("Usage: ", "사용법: ")));
@@ -1370,7 +1396,7 @@ impl App {
                     self.panel_scroll.set(0);
                     result.err()
                 }
-                Side::Agents | Side::Savvy | Side::Files => matches!(
+                Side::Agents | Side::Savvy | Side::Files | Side::Assistant => matches!(
                     action,
                     side::FlowAction::Pick(_) | side::FlowAction::Next | side::FlowAction::Prev
                 )

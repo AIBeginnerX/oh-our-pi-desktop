@@ -638,6 +638,52 @@ function makeProviderServiceLayer(
   };
 }
 
+{
+  const from = makeFakeCodexAdapter(CLAUDE_AGENT_DRIVER);
+  const to = makeFakeCodexAdapter(CLAUDE_AGENT_DRIVER);
+  const targetId = ProviderInstanceId.make("claude-work");
+  const registry = makeStaticInstanceRegistry([
+    [claudeAgentInstanceId, from.adapter],
+    [targetId, to.adapter],
+  ]);
+  const { layer } = makeProviderServiceLayer({
+    registry: {
+      ...registry,
+      getInstanceInfo: (id) =>
+        registry.getInstanceInfo(id).pipe(
+          Effect.map((info) => ({
+            ...info,
+            continuationIdentity: {
+              ...info.continuationIdentity,
+              continuationKey: "claude:shared",
+            },
+          })),
+        ),
+    },
+  });
+  layer("shared Claude continuation", (it) => {
+    it.effect("reuses the persisted cursor across accounts after stopping the session", () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("claude-cross-account-resume");
+        const input = { threadId, runtimeMode: "full-access", cwd: process.cwd() } as const;
+        const cursor = {
+          resume: "550e8400-e29b-41d4-a716-446655440000",
+          configDir: "/synthetic/claude",
+        };
+        yield* provider.startSession(threadId, {
+          ...input,
+          providerInstanceId: claudeAgentInstanceId,
+          resumeCursor: cursor,
+        });
+        yield* provider.stopSession({ threadId });
+        yield* provider.startSession(threadId, { ...input, providerInstanceId: targetId });
+        assert.deepEqual(to.startSession.mock.calls[0]?.[0].resumeCursor, cursor);
+      }),
+    );
+  });
+}
+
 for (const [enabled, completed] of [
   [false, false],
   [true, false],

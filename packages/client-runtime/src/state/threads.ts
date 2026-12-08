@@ -5,6 +5,7 @@ import {
   type OrchestrationThreadDetailPage,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadStreamItem,
+  type ScopedThreadRef,
   type ThreadId as ThreadIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -16,7 +17,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { Atom } from "effect/unstable/reactivity";
+import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
@@ -182,9 +183,17 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
   };
 }
 
+type ThreadShellEntry = Pick<OrchestrationThread, "id">;
+
+interface ThreadShellSource {
+  readonly read: Effect.Effect<ThreadShellEntry | null>;
+  readonly changes: Stream.Stream<ThreadShellEntry | null>;
+}
+
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  shell?: ThreadShellSource,
 ) {
   const supervisor = yield* EnvironmentSupervisor;
   const cache = yield* EnvironmentCacheStore;
@@ -789,11 +798,25 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     );
   });
 
+  // Remember which shell entry was visible when the request started. A newer
+  // entry can arrive before the socket's missing response reaches this client.
+  let shellAtSubscribe: ThreadShellEntry | null = null;
+  let waitingForShell = false;
+
   yield* markSynchronizing;
   yield* Effect.forkScoped(
     subscribeDynamic(
       ORCHESTRATION_WS_METHODS.subscribeThread,
       Effect.fn("EnvironmentThreadState.makeSubscribeInput")(function* (session) {
+        if (waitingForShell && shell !== undefined) {
+          const previousShell = shellAtSubscribe;
+          yield* shell.changes.pipe(
+            Stream.filter((entry) => entry !== null && entry !== previousShell),
+            Stream.runHead,
+          );
+          yield* SubscriptionRef.set(state, EMPTY_ENVIRONMENT_THREAD_STATE);
+          waitingForShell = false;
+        }
         const config = yield* session.initialConfig.pipe(
           Effect.orElseSucceed(
             () =>
@@ -875,6 +898,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           }));
         }
 
+        if (shell !== undefined) shellAtSubscribe = yield* shell.read;
         return {
           threadId,
           threadDeletion: true,
@@ -890,13 +914,27 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       {
         onDefect: () => setStreamError("Could not synchronize the thread."),
         onExpectedFailure: (cause) =>
-          SubscriptionRef.get(state).pipe(
-            Effect.flatMap((current) =>
-              current.status === "deleted"
-                ? Effect.never
-                : setStreamError(formatThreadError(cause)),
-            ),
-          ),
+          Effect.gen(function* () {
+            // The server puts the missing ID in cause. Snapshot read failures
+            // use the same tag and carry the underlying error there instead.
+            if (
+              shell !== undefined &&
+              cause.reasons.every(
+                (reason) =>
+                  reason._tag === "Fail" &&
+                  reason.error._tag === "OrchestrationGetSnapshotError" &&
+                  reason.error.cause === threadId,
+              )
+            ) {
+              waitingForShell = true;
+              yield* applyLock.withPermits(1)(setDeleted());
+              return;
+            }
+            if ((yield* SubscriptionRef.get(state)).status === "deleted") {
+              return yield* Effect.never;
+            }
+            yield* setStreamError(formatThreadError(cause));
+          }),
         retryExpectedFailureAfter: "250 millis",
         resubscribe: foregroundResubscriptions,
       },
@@ -958,12 +996,15 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 function threadStateChanges(
   environmentId: EnvironmentIdType,
   threadId: ThreadIdType,
-  resumeCache?: ThreadResumeCache,
+  resumeCache: ThreadResumeCache,
+  shell?: ThreadShellSource,
 ) {
   return followStreamInEnvironment(
     environmentId,
     Stream.unwrap(
-      makeEnvironmentThreadState(threadId, resumeCache).pipe(Effect.map(SubscriptionRef.changes)),
+      makeEnvironmentThreadState(threadId, resumeCache, shell).pipe(
+        Effect.map(SubscriptionRef.changes),
+      ),
     ),
   );
 }
@@ -973,6 +1014,8 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     EnvironmentRegistry | EnvironmentCacheStore | ThreadSnapshotLoader | R,
     E
   >,
+  // Without it, a thread the server reports missing keeps being re-requested.
+  threadShellAtom?: (ref: ScopedThreadRef) => Atom.Atom<ThreadShellEntry | null>,
 ) {
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
@@ -988,12 +1031,22 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   const family = Atom.family((key: string) => {
     const { environmentId, threadId } = parseThreadKey(key);
     const resumeAtom = resumeFamily(key);
+    const shellAtom = threadShellAtom?.({ environmentId, threadId });
     return runtime
       .atom(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
-          const live = threadStateChanges(environmentId, threadId, resume);
+          const registry = get.registry;
+          const live = threadStateChanges(
+            environmentId,
+            threadId,
+            resume,
+            shellAtom && {
+              read: Effect.sync(() => registry.get(shellAtom)),
+              changes: AtomRegistry.toStream(registry, shellAtom),
+            },
+          );
           return resume.snapshot === undefined
             ? live
             : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);

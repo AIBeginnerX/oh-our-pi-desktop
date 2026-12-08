@@ -1,3 +1,4 @@
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -5,9 +6,11 @@ import {
   LIMIT_RESUME_GRACE_MS,
   LIMIT_RESUME_MAX_LATE_MS,
   LIMIT_RESUME_SPREAD_MS,
+  decideAccountSwitch,
   decideLimitResume,
   latestFullWindowReset,
   limitResumeOffsetMs,
+  pickAccountSwitchTarget,
   type LimitResumeFacts,
 } from "./limitResume.ts";
 
@@ -320,5 +323,206 @@ describe("decideLimitResume", () => {
         Date.parse("2026-11-30T12:30:00.000Z"),
       ).kind,
     ).toBe("armed");
+  });
+});
+
+describe("decideAccountSwitch", () => {
+  // A minute after the limit stopped the turn, well before its reset.
+  const SWITCH_NOW = Date.parse(STOPPED) + 60_000;
+  type SwitchArgs = Parameters<typeof decideAccountSwitch>;
+  const switchAt = (
+    input: SwitchArgs[0],
+    enabled: boolean,
+    driver: string,
+    providers: SwitchArgs[3],
+    now = SWITCH_NOW,
+  ) => decideAccountSwitch(input, enabled, driver, providers, now);
+  const candidate = {
+    instanceId: ProviderInstanceId.make("claude-backup"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+    usageLimits: {
+      checkedAt: STOPPED,
+      windows: [{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 20 }],
+    },
+  } as const;
+
+  it("filters out a full model window for that model only", () => {
+    const target = {
+      ...candidate,
+      usageLimits: {
+        ...candidate.usageLimits,
+        windows: [
+          { ...candidate.usageLimits.windows[0], usedPercent: 100, modelFamilies: ["Opus"] },
+        ],
+      },
+    };
+    const selection = { currentInstanceId: "claudeAgent", driver: "claudeAgent" };
+    expect(
+      pickAccountSwitchTarget([target], { ...selection, model: "claude-opus-4-8" }),
+    ).toBeNull();
+    expect(pickAccountSwitchTarget([target], { ...selection, model: "claude-sonnet-4-6" })).toBe(
+      target,
+    );
+  });
+
+  it("picks the first ready Claude account with quota for the model", () => {
+    const full = { ...candidate.usageLimits.windows[0], usedPercent: 100, resetsAt: RESET };
+    const target = {
+      ...candidate,
+      usageLimits: {
+        ...candidate.usageLimits,
+        windows: [...candidate.usageLimits.windows, { ...full, modelFamilies: ["Opus"] }],
+      },
+    };
+    expect(
+      switchAt(facts({ enabled: false, activities: [limitError({})] }), true, "claudeAgent", [
+        { ...candidate, instanceId: ProviderInstanceId.make("claudeAgent") },
+        {
+          ...candidate,
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+        },
+        { ...candidate, instanceId: ProviderInstanceId.make("disabled"), enabled: false },
+        { ...candidate, instanceId: ProviderInstanceId.make("unready"), status: "warning" },
+        {
+          ...candidate,
+          instanceId: ProviderInstanceId.make("signed-out"),
+          auth: { status: "unauthenticated" },
+        },
+        {
+          ...candidate,
+          instanceId: ProviderInstanceId.make("full"),
+          usageLimits: { ...candidate.usageLimits, windows: [full] },
+        },
+        {
+          ...candidate,
+          instanceId: ProviderInstanceId.make("unknown-reset"),
+          usageLimits: {
+            ...candidate.usageLimits,
+            windows: [{ ...candidate.usageLimits.windows[0], usedPercent: 100 }],
+          },
+        },
+        target,
+        { ...candidate, instanceId: ProviderInstanceId.make("later") },
+      ]),
+    ).toBe(target);
+  });
+
+  it("prefers known available quota and falls back to an authenticated account with unknown usage", () => {
+    const { usageLimits, ...unknown } = candidate;
+    const known = { ...candidate, instanceId: ProviderInstanceId.make("claude-known") };
+    const full = {
+      ...candidate,
+      instanceId: ProviderInstanceId.make("claude-full"),
+      usageLimits: { ...usageLimits, windows: [{ ...usageLimits.windows[0], usedPercent: 100 }] },
+    };
+    expect(switchAt(facts(), true, "claudeAgent", [unknown, known])).toBe(known);
+    expect(switchAt(facts(), true, "claudeAgent", [full, unknown])).toBe(unknown);
+    expect(switchAt(facts(), true, "claudeAgent", [full])).toBeNull();
+  });
+
+  it("leaves a limit alone once its reset has passed or the resume deadline is over", () => {
+    // Reset passed: the same account continues by itself.
+    expect(switchAt(facts(), true, "claudeAgent", [candidate], FIRE_AT)).toBeNull();
+    // A server that restarts weeks later must not continue a long-expired turn.
+    const old = facts({
+      latestTurn: {
+        turnId: TURN,
+        state: "error",
+        requestedAt: "2026-10-31T23:00:00.000Z",
+        completedAt: "2026-11-01T00:00:00.000Z",
+      },
+      activities: [limitError({ resetsAt: "2026-11-01T05:00:00.000Z" })],
+      messages: [{ id: "m1", role: "user", createdAt: "2026-10-31T23:00:00.000Z" }],
+    });
+    const later = Date.parse("2026-12-04T00:00:00.000Z");
+    expect(decideLimitResume(old, later).kind).toBe("expired");
+    expect(switchAt(old, true, "claudeAgent", [candidate], later)).toBeNull();
+    // Without a named reset, the stop time bounds it the same way.
+    const unknown = { ...old, activities: [limitError({})] };
+    expect(switchAt(unknown, true, "claudeAgent", [candidate], later)).toBeNull();
+    expect(
+      switchAt(unknown, true, "claudeAgent", [candidate], Date.parse("2026-11-01T01:00:00.000Z")),
+    ).toBe(candidate);
+  });
+
+  it("switches while a long window keeps this account limited, not in the grace after a reset", () => {
+    // A weekly window full for days rules out waiting here, but not moving to the other account.
+    const weekly = facts({
+      windows: [{ usedPercent: 100, resetsAt: "2026-12-05T00:00:00.000Z" }],
+    });
+    expect(decideLimitResume(weekly, SWITCH_NOW).kind).toBe("expired");
+    expect(switchAt(weekly, true, "claudeAgent", [candidate])).toBe(candidate);
+    expect(switchAt(weekly, true, "claudeAgent", [candidate], RESET_MS + 60_000)).toBe(candidate);
+    // One second after the only reset, this account is free again; the resume's grace is not a limit.
+    expect(decideLimitResume(facts(), RESET_MS + 1000).kind).toBe("armed");
+    expect(switchAt(facts(), true, "claudeAgent", [candidate], RESET_MS + 1000)).toBeNull();
+  });
+
+  it("does not switch back when the automatic continuation hits another limit", () => {
+    expect(
+      switchAt(
+        facts({
+          activities: [
+            limitError(),
+            {
+              kind: LIMIT_RESUME_ACTIVITY.switched,
+              turnId: "previous",
+              payload: { messageId: "auto" },
+            },
+          ],
+          messages: [{ id: "auto", role: "user", createdAt: STOPPED }],
+        }),
+        true,
+        "claudeAgent",
+        [candidate],
+      ),
+    ).toBeNull();
+  });
+
+  it("leaves ineligible, handled and user-replied turns alone", () => {
+    for (const overrides of [
+      { archived: true },
+      { crewMember: true },
+      { pendingRequest: true },
+      { sessionStatus: "running" },
+      { sessionStatus: "starting" },
+      { sessionInstanceId: "previous" },
+      { activities: [] },
+      { messages: [{ id: "reply", role: "user", createdAt: RESET }] },
+      {
+        activities: [
+          limitError(),
+          { kind: LIMIT_RESUME_ACTIVITY.resumed, turnId: TURN, payload: {} },
+        ],
+      },
+      {
+        activities: [
+          limitError(),
+          { kind: LIMIT_RESUME_ACTIVITY.switched, turnId: TURN, payload: {} },
+        ],
+      },
+    ]) {
+      expect(switchAt(facts(overrides), true, "claudeAgent", [candidate])).toBeNull();
+    }
+    expect(switchAt(facts(), false, "claudeAgent", [candidate])).toBeNull();
+    expect(switchAt(facts(), true, "codex", [candidate])).toBeNull();
+  });
+
+  it("does not resume after a switch was recorded for the same turn", () => {
+    expect(
+      decideLimitResume(
+        facts({
+          activities: [
+            limitError(),
+            { kind: LIMIT_RESUME_ACTIVITY.switched, turnId: TURN, payload: {} },
+          ],
+        }),
+        FIRE_AT,
+      ),
+    ).toEqual({ kind: "done" });
   });
 });

@@ -24,7 +24,7 @@ pub fn lines(
 ) -> Vec<Line<'static>> {
     let ctx = Ctx::new(th, sym, input.tick, input.animations);
     let room = width.saturating_sub(2).max(8);
-    let mut out = head(&ctx, View::Workflow, room);
+    let mut out = head(&ctx, View::Workflow, room, input.assistant_enabled);
     if input.loading {
         out.extend(say(
             &ctx,

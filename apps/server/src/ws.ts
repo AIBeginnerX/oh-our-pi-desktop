@@ -22,6 +22,7 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   type AuthEnvironmentScope,
+  AssistantInboxRpcError,
   AuthOrchestrationOperateScope,
   AuthReviewWriteScope,
   CommandId,
@@ -109,7 +110,7 @@ import * as ProviderSessionDirectory from "./provider/Services/ProviderSessionDi
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import { ProviderAuthService } from "./provider/Services/ProviderAuthService.ts";
 import { ProviderInstanceRegistry } from "./provider/Services/ProviderInstanceRegistry.ts";
-import { layer as npmCliLayer, NpmCliInstallation } from "./provider/NpmCliInstallation.ts";
+import { layer as npmCliLayer } from "./provider/NpmCliInstallation.ts";
 import { makeProviderInstallation } from "./provider/providerInstallation.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
@@ -122,6 +123,8 @@ import { buildThreadHandoffSeed } from "./orchestration/threadHandoffSeed.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { withTerminalOutputWindow } from "./terminal/OutputProtocol.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
+import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
+import { InboxError } from "./assistantInbox/Connector.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -224,6 +227,9 @@ import {
 } from "./ws.shellStream.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
+
+const isInboxError = Schema.is(InboxError);
+const isThreadHandoffSeedError = Schema.is(OrchestrationGetThreadHandoffSeedError);
 
 const PUBLIC_TASK_RESULT_READ_DEFECT = new Error("task result read unavailable");
 const PUBLIC_TASK_RESULT_WRITE_UNCONFIRMED = new TaskResultRejectedError({
@@ -411,6 +417,7 @@ const makeWsRpcLayer = (
       const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
       const terminalManager = yield* TerminalManager.TerminalManager;
       const previewManager = yield* PreviewManager.PreviewManager;
+      const assistantInbox = yield* AssistantInbox;
       const deviceService = yield* DeviceService.DeviceService;
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
@@ -762,6 +769,13 @@ const makeWsRpcLayer = (
           };
         });
 
+      const inboxRpcError = (error: unknown) =>
+        new AssistantInboxRpcError({
+          code: isInboxError(error) ? error.code : "internal_error",
+        });
+      const inboxRpc = <A, E>(method: string, effect: Effect.Effect<A, E>) =>
+        observeRpcEffect(method, effect.pipe(Effect.mapError(inboxRpcError)));
+
       const handlers = WsRpcGroup.of({
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           observeRpcEffect(
@@ -947,7 +961,7 @@ const makeWsRpcLayer = (
               };
             }).pipe(
               Effect.mapError((cause) =>
-                Schema.is(OrchestrationGetThreadHandoffSeedError)(cause)
+                isThreadHandoffSeedError(cause)
                   ? cause
                   : new OrchestrationGetThreadHandoffSeedError({
                       message: "Failed to build handoff seed",
@@ -2843,6 +2857,48 @@ const makeWsRpcLayer = (
           observeRpcStream(WS_METHODS.subscribePreviewEvents, previewManager.events, {
             "rpc.aggregate": "preview",
           }),
+        [WS_METHODS.assistantInboxStatus]: () =>
+          inboxRpc(
+            WS_METHODS.assistantInboxStatus,
+            Effect.succeed({ enabled: assistantInbox.enabled }),
+          ),
+        [WS_METHODS.assistantInboxSubscribe]: (input) =>
+          observeRpcStream(
+            WS_METHODS.assistantInboxSubscribe,
+            assistantInbox.subscribe(input).pipe(Stream.mapError(inboxRpcError)),
+          ),
+        [WS_METHODS.assistantInboxSend]: (input) =>
+          inboxRpc(WS_METHODS.assistantInboxSend, assistantInbox.panelSend(input)),
+        [WS_METHODS.assistantInboxAnswer]: (input) =>
+          inboxRpc(WS_METHODS.assistantInboxAnswer, assistantInbox.panelAnswer(input)),
+        [WS_METHODS.assistantInboxCancel]: (input) =>
+          inboxRpc(WS_METHODS.assistantInboxCancel, assistantInbox.panelCancel(input.exchangeId)),
+        [WS_METHODS.assistantInboxAccountsList]: () =>
+          inboxRpc(WS_METHODS.assistantInboxAccountsList, assistantInbox.panelAccounts()),
+        [WS_METHODS.assistantInboxAccountsAdd]: (input) =>
+          inboxRpc(WS_METHODS.assistantInboxAccountsAdd, assistantInbox.accountAdd(input)),
+        [WS_METHODS.assistantInboxAccountsRemove]: (input) =>
+          inboxRpc(WS_METHODS.assistantInboxAccountsRemove, assistantInbox.accountRemove(input)),
+        [WS_METHODS.assistantInboxAccountsSetDefault]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantInboxAccountsSetDefault,
+            assistantInbox.accountSetDefault(input.accountKey),
+          ),
+        [WS_METHODS.assistantInboxAccountsLoginStart]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantInboxAccountsLoginStart,
+            assistantInbox.accountLoginStart(input),
+          ),
+        [WS_METHODS.assistantInboxAccountsLoginFinish]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantInboxAccountsLoginFinish,
+            assistantInbox.accountLoginFinish(input),
+          ),
+        [WS_METHODS.assistantInboxAccountsLogout]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantInboxAccountsLogout,
+            assistantInbox.accountLogout(input.accountKey),
+          ),
         [WS_METHODS.deviceConfigure]: (input) =>
           observeRpcEffect(WS_METHODS.deviceConfigure, deviceService.configure(input), {
             "rpc.aggregate": "device",

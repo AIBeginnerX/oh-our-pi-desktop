@@ -46,6 +46,7 @@ import {
 } from "./ClaudeAdapter.results.ts";
 
 export interface makeClaudeRuntimeEmittersDeps {
+  readonly configDir: string;
   readonly nowIso: Effect.Effect<string>;
   readonly randomUUIDv4: Effect.Effect<string, ProviderAdapterRequestError>;
   readonly makeEventStamp: () => Effect.Effect<
@@ -84,6 +85,7 @@ export const makeClaudeRuntimeEmitters = (deps: makeClaudeRuntimeEmittersDeps) =
 
   const resumeCursorOf = (context: ClaudeSessionContext) => ({
     threadId: context.session.threadId,
+    configDir: deps.configDir,
     ...(context.resumeSessionId ? { resume: context.resumeSessionId } : {}),
     ...(context.lastAssistantUuid ? { resumeSessionAt: context.lastAssistantUuid } : {}),
     turnCount: context.turnStartMessageIds.length,

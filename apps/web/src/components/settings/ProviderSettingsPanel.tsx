@@ -31,6 +31,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
 import { isElectron } from "../../env";
+import { useT } from "../../i18n";
 import { usePrimarySessionState } from "../../environments/primary";
 import {
   useEnvironmentSettings,
@@ -76,6 +77,7 @@ import {
   NumberFieldInput,
 } from "../ui/number-field";
 import { ScrollArea } from "../ui/scroll-area";
+import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -596,6 +598,7 @@ export function EnvironmentProviderSettings({
    */
   readonly readOnly?: boolean;
 }) {
+  const t = useT();
   const settings = useEnvironmentSettings(environmentId);
   // Provider instances hold per-machine credentials and binaries, so this
   // page always edits exactly the environment it displays.
@@ -1176,6 +1179,20 @@ export function EnvironmentProviderSettings({
             )}
           </div>
         </SettingsGroup>
+        <SettingsRow
+          title={t("Switch accounts when a usage limit is reached")}
+          description={t(
+            "When two or more Claude accounts are configured, continue a limited conversation on another account with available usage.",
+          )}
+          control={
+            <Switch
+              checked={settings.switchAccountOnLimit}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateSettings({ switchAccountOnLimit: checked })}
+              aria-label={t("Switch accounts when a usage limit is reached")}
+            />
+          }
+        />
       </SettingsSection>
 
       <UsageProviderSettings

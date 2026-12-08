@@ -161,4 +161,68 @@ it.layer(NodeServices.layer)("limit resume", (it) => {
         }
       }),
   );
+  it.effect(
+    "commits the account switch and continuation together and rejects a second resume",
+    () =>
+      Effect.gen(function* () {
+        const readModel = yield* readModelWithThread;
+        const fromInstanceId = ProviderInstanceId.make("claudeAgent");
+        const toInstanceId = ProviderInstanceId.make("claude-work");
+        const turnId = turnStartCommand.limitResume.turnId;
+        const thread = {
+          ...readModel.threads[0]!,
+          modelSelection: { instanceId: fromInstanceId, model: "claude-sonnet" },
+          latestTurn: {
+            turnId,
+            state: "error" as const,
+            requestedAt: createdAt,
+            startedAt: createdAt,
+            completedAt: createdAt,
+            assistantMessageId: null,
+          },
+        };
+        const events = yield* decideOrchestrationCommand({
+          command: {
+            ...turnStartCommand,
+            modelSelection: { ...thread.modelSelection, instanceId: toInstanceId },
+            limitResume: {
+              turnId,
+              switchAccount: { fromInstanceId, toInstanceId, displayName: "Work" },
+            },
+          },
+          readModel: { ...readModel, threads: [thread] },
+        });
+        expect(events).toMatchObject([
+          {
+            type: "thread.activity-appended",
+            payload: {
+              activity: {
+                kind: "usage-limit.switched",
+                summary: "Switched to Work after the usage limit",
+                payload: { turnId, messageId, fromInstanceId, toInstanceId },
+              },
+            },
+          },
+          { type: "thread.message-sent" },
+          {
+            type: "thread.turn-start-requested",
+            payload: { modelSelection: { instanceId: toInstanceId } },
+          },
+        ]);
+        const switchEvent = "type" in events ? events : events[0];
+        if (
+          switchEvent?.type !== "thread.activity-appended" ||
+          !("activity" in switchEvent.payload)
+        )
+          throw new Error("Expected switch activity");
+        const failure = yield* decideOrchestrationCommand({
+          command: turnStartCommand,
+          readModel: {
+            ...readModel,
+            threads: [{ ...thread, activities: [switchEvent.payload.activity] }],
+          },
+        }).pipe(Effect.flip);
+        expect(failure._tag).toBe("OrchestrationCommandInvariantError");
+      }),
+  );
 });

@@ -25,6 +25,7 @@ import * as Path from "effect/Path";
 import { ARENA_SKILL_MARKDOWN } from "./bundled/arenaSkill.ts";
 import { CREATE_VERIFICATION_SKILL_MARKDOWN } from "./bundled/createVerificationSkill.ts";
 import { DEEP_RESEARCH_SKILL_MARKDOWN } from "./bundled/deepResearchSkill.ts";
+import { DEV_TEAM_SKILL_MARKDOWN } from "./bundled/devTeamSkill.ts";
 import { HANDOFF_SKILL_MARKDOWN } from "./bundled/handoffSkill.ts";
 import { MAINTAIN_VERIFICATION_SKILL_MARKDOWN } from "./bundled/maintainVerificationSkill.ts";
 import { PAPER_ANALYSIS_SKILL_MARKDOWN } from "./bundled/paperAnalysisSkill.ts";
@@ -45,6 +46,7 @@ export const BUNDLED_SKILLS: ReadonlyArray<BundledSkill> = [
   { name: "retro", markdown: RETRO_SKILL_MARKDOWN },
   { name: "paper-analysis", markdown: PAPER_ANALYSIS_SKILL_MARKDOWN },
   { name: "deep-research", markdown: DEEP_RESEARCH_SKILL_MARKDOWN },
+  { name: "dev-team", markdown: DEV_TEAM_SKILL_MARKDOWN },
 ];
 
 const TARGETS: ReadonlyArray<BundledSkillTarget> = ["claude", "agents"];

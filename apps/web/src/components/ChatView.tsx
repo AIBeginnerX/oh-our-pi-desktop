@@ -86,6 +86,8 @@ const PreviewPanel = lazy(() =>
 
 const DiffPanel = lazy(() => import("./DiffPanel"));
 
+const AssistantInboxPanel = lazy(() => import("./AssistantInboxPanel"));
+
 const DevicePanel = lazy(() =>
   import("./device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
@@ -99,6 +101,7 @@ export default function ChatView(props: ChatViewProps) {
     terminalUiState,
     rightPanelOpen,
     activeRightPanelSurface,
+    assistantInboxEnabled,
     shouldUseRightPanelSheet,
     panelAnimationsActive,
     rightPanelMaximized,
@@ -333,6 +336,7 @@ export default function ChatView(props: ChatViewProps) {
     terminalsAndScripts,
   });
   const {
+    addAssistantSurface,
     toggleRightPanel,
     toggleRightPanelMaximized,
     splitPanelTerminal,
@@ -650,6 +654,15 @@ export default function ChatView(props: ChatViewProps) {
             : (activeLatestTurn?.startedAt ?? activeLatestTurn?.requestedAt ?? null)
         }
       />
+    ) : renderedRightPanelSurface?.kind === "assistant" ? (
+      assistantInboxEnabled && rightPanelOpen && activeRightPanelSurface?.kind === "assistant" ? (
+        <Suspense fallback={null}>
+          <AssistantInboxPanel
+            key={activeThreadRef.environmentId}
+            environmentId={activeThreadRef.environmentId}
+          />
+        </Suspense>
+      ) : null
     ) : renderedRightPanelSurface?.kind === "device" ? (
       <Suspense fallback={null}>
         <DevicePanel
@@ -840,11 +853,13 @@ export default function ChatView(props: ChatViewProps) {
                   setThreadErrorBannerDismissTick((tick) => tick + 1);
                 }}
               />
-              <LimitResumeBanner
-                environmentId={activeThread.environmentId}
-                threadId={activeThread.id}
-                providers={providerStatuses}
-              />
+              {isServerThread ? (
+                <LimitResumeBanner
+                  environmentId={activeThread.environmentId}
+                  threadId={activeThread.id}
+                  providers={providerStatuses}
+                />
+              ) : null}
             </div>
             {/* Messages Wrapper */}
             <div className="relative flex min-h-0 flex-1 flex-col bg-background">
@@ -886,6 +901,7 @@ export default function ChatView(props: ChatViewProps) {
                 }
                 routeThreadKey={displayedTimelineKey}
                 displayThreadKey={displayedTimelineKey}
+                subscribeToThread={isServerThread}
                 onOpenTurnDiff={paintOnlyDisplayedTimeline ? noopHeldTurnDiff : onOpenTurnDiff}
                 supportsConversationRollback={
                   !paintOnlyDisplayedTimeline && supportsConversationRollback
@@ -1370,6 +1386,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddWorkflows={addWorkflowsSurface}
           workflowsAvailable={workflowsSurfaceAvailable}
           onAddDevice={addDeviceSurface}
+          onAddAssistant={addAssistantSurface}
           onAddChat={() => useRightPanelStore.getState().open(activeThreadRef, "chat")}
           browserAvailable={isPreviewSupportedInRuntime()}
           terminalAvailable={activeProject !== null}
@@ -1430,6 +1447,7 @@ export default function ChatView(props: ChatViewProps) {
             onAddWorkflows={addWorkflowsSurface}
             workflowsAvailable={workflowsSurfaceAvailable}
             onAddDevice={addDeviceSurface}
+            onAddAssistant={addAssistantSurface}
             onAddChat={() => useRightPanelStore.getState().open(activeThreadRef, "chat")}
             browserAvailable={isPreviewSupportedInRuntime()}
             terminalAvailable={activeProject !== null}

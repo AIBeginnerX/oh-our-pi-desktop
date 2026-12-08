@@ -153,7 +153,7 @@ describe("BundledSkills", () => {
   );
 
   it.effect(
-    "ships paper-analysis and deep-research as on-demand skills with their upstream MIT licenses",
+    "ships paper-analysis, deep-research, and dev-team with their upstream MIT licenses",
     () =>
       Effect.gen(function* () {
         const cases = [
@@ -169,6 +169,11 @@ describe("BundledSkills", () => {
               ["deep-research-skills-LICENSE", "Copyright (c) 2026 Lan Zheng"],
               ["last30days-LICENSE", "Copyright (c) 2026 Matt Van Horn"],
             ],
+          },
+          {
+            name: "dev-team",
+            credit: "Adapted from affaan-m/ECC by Affaan Mustafa (MIT)",
+            licenses: [["ecc-LICENSE", "Copyright (c) 2026 Affaan Mustafa"]],
           },
         ] as const;
         const home = yield* tempHome;
@@ -202,6 +207,16 @@ describe("BundledSkills", () => {
             assert.include(license, 'THE SOFTWARE IS PROVIDED "AS IS"');
           }
         }
+        // dev-team carries its primary model and the full upstream notice in the installed copy.
+        const devTeam = yield* Effect.promise(() =>
+          NodeFSP.readFile(
+            NodePath.join(home, ".agents", "skills", "dev-team", "SKILL.md"),
+            "utf8",
+          ),
+        );
+        assert.include(devTeam, "\n주 모델: Claude (Claude Code).");
+        assert.include(devTeam, "> Copyright (c) 2026 Affaan Mustafa");
+        assert.include(devTeam, "> Permission is hereby granted, free of charge");
         const discovered = yield* discoverClaudeSkills({ homePath: "" }, undefined, {
           CLAUDE_CONFIG_DIR: NodePath.join(home, ".claude"),
         });

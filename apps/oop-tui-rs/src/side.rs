@@ -2,7 +2,6 @@
 //! `workflow_panel` / `agents_panel` / `savvy_panel` / `files_panel` (each starts with its own tab bar). This builds their input
 //! from the app and says whether the view is moving, so the clock redraws it only then.
 
-use crate::agents_panel;
 use crate::app::{Active, App, LinkStatus, Side};
 use crate::files_panel;
 use crate::flow::{CrewRoleModel, FlowInput, Waiting, model_label};
@@ -11,6 +10,7 @@ use crate::panels_common::{fill, s};
 use crate::savvy_panel;
 use crate::text::{iso_now, parse_iso_ms};
 use crate::workflow_panel;
+use crate::{agents_panel, assistant_panel};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -23,6 +23,7 @@ impl Side {
             Side::Agents => View::Agents,
             Side::Savvy => View::Savvy,
             Side::Files => View::Files,
+            Side::Assistant => View::Assistant,
         }
     }
 
@@ -32,12 +33,13 @@ impl Side {
             View::Agents => Side::Agents,
             View::Savvy => Side::Savvy,
             View::Files => Side::Files,
+            View::Assistant => Side::Assistant,
         }
     }
 
     /// The tab after this one, round to the first.
-    pub fn next(self) -> Side {
-        let all = View::ALL;
+    pub fn next(self, assistant_enabled: bool) -> Side {
+        let all = View::shown(assistant_enabled);
         let at = all.iter().position(|v| *v == self.view()).unwrap_or(0);
         Side::of(all[(at + 1) % all.len()])
     }
@@ -53,6 +55,7 @@ impl Side {
             Side::Agents => "/panel off",
             Side::Savvy => "/savvy",
             Side::Files => "/files",
+            Side::Assistant => "/assistant",
         }
     }
 }
@@ -98,6 +101,7 @@ fn with_input<R>(app: &App, f: impl FnOnce(&FlowInput) -> R) -> R {
         now_ms: parse_iso_ms(&iso_now()).unwrap_or(0),
         tick: app.tick,
         animations: app.settings.animations,
+        assistant_enabled: app.assistant_enabled,
         pinned: app.pinned_flow.clone(),
         online: app.link == LinkStatus::Online,
         scroll: Some(&app.panel_scroll),
@@ -243,7 +247,7 @@ pub fn flow_ids(app: &App) -> (Vec<String>, Option<usize>) {
 
 /// Something in the view moves with the clock (a running agent), so it is redrawn on the tick.
 pub fn is_live(app: &App) -> bool {
-    if !app.side_shown() {
+    if !app.side_shown() || app.side_view == Side::Assistant {
         return false;
     }
     with_input(app, |input| match app.side_view {
@@ -251,6 +255,7 @@ pub fn is_live(app: &App) -> bool {
         Side::Agents => agents_panel::is_live(input),
         Side::Savvy => savvy_panel::is_live(input),
         Side::Files => files_panel::is_live(input),
+        Side::Assistant => false,
     })
 }
 
@@ -263,15 +268,18 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     if inner.width < 8 || inner.height < 2 {
         return;
     }
-    let lines = with_input(app, |input| {
-        let (w, h) = (usize::from(inner.width), usize::from(inner.height));
-        match app.side_view {
+    let (w, h) = (usize::from(inner.width), usize::from(inner.height));
+    let lines = if app.side_view == Side::Assistant {
+        assistant_panel::lines(app, w, h)
+    } else {
+        with_input(app, |input| match app.side_view {
             Side::Workflow => workflow_panel::lines(input, w, h, &app.theme, &app.sym),
             Side::Agents => agents_panel::lines(input, w, h, &app.theme, &app.sym),
             Side::Savvy => savvy_panel::lines(input, w, h, &app.theme, &app.sym),
             Side::Files => files_panel::lines(input, w, h, &app.theme, &app.sym),
-        }
-    });
+            Side::Assistant => unreachable!(),
+        })
+    };
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -292,6 +300,7 @@ mod tests {
                 Side::Agents => agents_panel::lines(input, 48, 60, th, sym),
                 Side::Savvy => savvy_panel::lines(input, 48, 60, th, sym),
                 Side::Files => files_panel::lines(input, 48, 60, th, sym),
+                Side::Assistant => assistant_panel::lines(app, 48, 60),
             };
             crate::panels_common::plain(&rows).join("\n")
         })

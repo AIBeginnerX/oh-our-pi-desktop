@@ -2017,6 +2017,65 @@ put(
   ].map((thread) => ({ thread, expected: selectPromptSuggestion(thread) })),
 );
 
+const inboxMethods = contracts.WS_METHODS;
+const inboxResult = (method, value) =>
+  roundTrip(contracts.WsRpcGroup.requests.get(method).successSchema, value, method);
+const inboxExchange = { exchangeId: "exchange-1", threadId: "thread-1", status: "needs_input" };
+const inboxCard = {
+  n: 3,
+  kind: "choice",
+  text: "Choose a time",
+  options: ["Morning", "Evening"],
+  multiple: false,
+};
+const inboxAccount = {
+  accountKey: "account-1",
+  label: "Personal",
+  connectorLabel: "Assistant",
+  loggedIn: true,
+  isDefault: true,
+  autoWake: false,
+  exchange: inboxExchange,
+};
+put("rpc/assistant-inbox.responses.json", {
+  status: [false, true].map((enabled) =>
+    inboxResult(inboxMethods.assistantInboxStatus, { enabled }),
+  ),
+  accounts: inboxResult(inboxMethods.assistantInboxAccountsList, [inboxAccount]),
+  snapshot: roundTrip(
+    contracts.AssistantInboxUpdate,
+    {
+      type: "snapshot",
+      entries: [
+        { n: 1, kind: "sent", text: "Find a time" },
+        { n: 2, kind: "progress", text: "Looking for openings", cardN: null, state: null },
+        { n: 3, kind: "card", cardN: 3 },
+      ],
+      cards: [inboxCard],
+      exchange: inboxExchange,
+      error: "view_unavailable",
+      more: false,
+      nextAfter: 3,
+    },
+    "assistant inbox snapshot",
+  ),
+  delta: roundTrip(
+    contracts.AssistantInboxUpdate,
+    {
+      type: "delta",
+      entries: [{ n: 4, kind: "reply", text: "There is a morning opening." }],
+      cards: [],
+      exchange: { ...inboxExchange, status: "replied" },
+      more: false,
+      nextAfter: 4,
+    },
+    "assistant inbox delta",
+  ),
+  send: inboxResult(inboxMethods.assistantInboxSend, { result: "accepted", sentN: 1 }),
+  answer: inboxResult(inboxMethods.assistantInboxAnswer, { result: "unknown", sentN: null }),
+  cancel: inboxResult(inboxMethods.assistantInboxCancel, { ...inboxExchange, status: "cancelled" }),
+});
+
 const wanted = new Set(files.keys());
 const present = [];
 const walk = (dir, prefix = "") => {

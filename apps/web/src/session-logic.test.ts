@@ -482,6 +482,17 @@ describe("workEntryIndicatesToolNeutralStatus", () => {
 });
 
 describe("deriveWorkLogEntries", () => {
+  it("keeps the account switch summary in the thread timeline", () => {
+    const activity = makeActivity({
+      kind: "usage-limit.switched",
+      summary: "Switched to Claude Work after the usage limit",
+      tone: "info",
+      payload: { fromInstanceId: "claudeAgent", toInstanceId: "work" },
+    });
+    const entries = deriveWorkLogEntries([activity]);
+    expect(entries).toMatchObject([{ label: activity.summary, sourceActivityKind: activity.kind }]);
+  });
+
   it("folds a crew task's checklist progress row into the task's one row", () => {
     const crew = {
       taskId: "crew-task-1",

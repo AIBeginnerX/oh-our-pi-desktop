@@ -157,6 +157,13 @@ pub const COMMANDS: &[Command] = &[
         "오른쪽 패널에 작업 파일 표시",
     ),
     cmd(
+        "assistant",
+        &[],
+        Some("[on|off|send|answer|account|cancel]"),
+        "Open the Assistant inbox or act on the selected account",
+        "비서 받은편지함 열기 또는 선택한 계정에서 작업하기",
+    ),
+    cmd(
         "replay",
         &[],
         None,

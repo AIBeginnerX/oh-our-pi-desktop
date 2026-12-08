@@ -1558,6 +1558,7 @@ export const ServerSettings = Schema.Struct({
    * reset; see `limitResume.ts` in the shared package. Off for every thread not listed.
    */
   limitResumeThreads: Schema.Array(ThreadId).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  switchAccountOnLimit: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   threadPullRequestAutoFix: ThreadPullRequestAutoFixSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -1917,6 +1918,7 @@ export const ServerSettingsPatch = Schema.Struct({
   threadPullRequestAutoFix: Schema.optionalKey(ThreadPullRequestAutoFixSettings),
   continueUnfinishedPlans: Schema.optionalKey(Schema.Boolean),
   claudePromptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
+  switchAccountOnLimit: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

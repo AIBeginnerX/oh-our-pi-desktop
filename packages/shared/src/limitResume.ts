@@ -1,4 +1,8 @@
-import { USAGE_LIMIT_ERROR_CODE, type ServerProviderUsageWindow } from "@t3tools/contracts";
+import {
+  USAGE_LIMIT_ERROR_CODE,
+  type ServerProvider,
+  type ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 
 /**
  * A thread listed in `limitResumeThreads` continues by itself, once, after the usage limit that
@@ -14,6 +18,7 @@ export const LIMIT_RESUME_ACTIVITY = {
   resumed: "usage-limit.resumed",
   /** The reset passed too long ago to continue. Payload: `turnId`, `resetsAt`. */
   expired: "usage-limit.expired",
+  switched: "usage-limit.switched",
 } as const;
 
 /** The only text sent. */
@@ -43,6 +48,16 @@ const wordsOf = (text: string) =>
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
+function windowAppliesToModel(
+  window: Pick<ServerProviderUsageWindow, "modelFamilies">,
+  modelWords: ReadonlySet<string>,
+): boolean {
+  return (
+    window.modelFamilies === undefined ||
+    window.modelFamilies.some((family) => modelWords.has(wordsOf(family)[0] ?? ""))
+  );
+}
+
 /**
  * The latest reset, in epoch milliseconds, among the full windows that name one; null when none.
  * A reset already behind the clock still counts: only the latest matters, and the resume waits
@@ -61,12 +76,7 @@ export function latestFullWindowReset(
     if (window.usedPercent < 100 || window.resetsAt === undefined) continue;
     const resetsAt = Date.parse(window.resetsAt);
     if (!Number.isFinite(resetsAt)) continue;
-    if (
-      window.modelFamilies !== undefined &&
-      !window.modelFamilies.some((family) => words.has(wordsOf(family)[0] ?? ""))
-    ) {
-      continue;
-    }
+    if (!windowAppliesToModel(window, words)) continue;
     if (latest === null || resetsAt > latest) latest = resetsAt;
   }
   return latest;
@@ -193,7 +203,8 @@ export function decideLimitResume(facts: LimitResumeFacts, now: number): LimitRe
   for (const activity of facts.activities) {
     if (
       activity.kind !== LIMIT_RESUME_ACTIVITY.resumed &&
-      activity.kind !== LIMIT_RESUME_ACTIVITY.expired
+      activity.kind !== LIMIT_RESUME_ACTIVITY.expired &&
+      activity.kind !== LIMIT_RESUME_ACTIVITY.switched
     ) {
       continue;
     }
@@ -260,4 +271,100 @@ export function decideLimitResume(facts: LimitResumeFacts, now: number): LimitRe
   return now >= at
     ? { kind: "fire", turnId: turn.turnId, resetsAt: limit.resetsAt }
     : { kind: "armed", turnId: turn.turnId, at, resetsAt: limit.resetsAt };
+}
+
+/** Try an alternate Claude subscription before waiting for the current account's reset. */
+export function decideAccountSwitch<
+  Provider extends Pick<
+    ServerProvider,
+    "instanceId" | "driver" | "enabled" | "status" | "auth" | "usageLimits"
+  >,
+>(
+  facts: LimitResumeFacts,
+  enabled: boolean,
+  driver: string,
+  providers: ReadonlyArray<Provider>,
+  now: number,
+): Provider | null {
+  if (!enabled || driver !== "claudeAgent") return null;
+  // Waiting on this account is limitResume's call; switching only asks whether this account is
+  // still limited now and whether the turn stopped recently, so a long weekly window that rules
+  // out waiting does not rule out switching, and the grace after a reset is not a limit.
+  const eligibility = decideLimitResume({ ...facts, enabled: true }, now);
+  if (
+    eligibility.kind !== "armed" &&
+    eligibility.kind !== "unknown-reset" &&
+    eligibility.kind !== "expired"
+  )
+    return null;
+  const turn = facts.latestTurn;
+  if (turn === null) return null;
+  if (now - Date.parse(turn.completedAt ?? turn.requestedAt) > LIMIT_RESUME_MAX_LATE_MS) {
+    return null;
+  }
+  if (eligibility.kind !== "unknown-reset") {
+    const heldUntil = Math.max(
+      Date.parse(eligibility.resetsAt),
+      latestFullWindowReset(facts.windows, facts.model) ?? 0,
+    );
+    if (now >= heldUntil) return null;
+  }
+
+  // If the automatic turn also hits a limit, keep the new account and allow the usual reset wait.
+  const lastUserMessage = facts.messages.findLast((message) => message.role === "user");
+  if (
+    lastUserMessage &&
+    facts.activities.some(
+      (activity) =>
+        activity.kind === LIMIT_RESUME_ACTIVITY.switched &&
+        read(activity.payload, "messageId") === lastUserMessage.id,
+    )
+  )
+    return null;
+
+  return pickAccountSwitchTarget(providers, {
+    currentInstanceId: facts.modelInstanceId,
+    driver,
+    model: facts.model,
+  });
+}
+
+/** Prefer a ready account with known quota for the model, then one with unknown usage. */
+export function pickAccountSwitchTarget<
+  Provider extends Pick<
+    ServerProvider,
+    "instanceId" | "driver" | "enabled" | "status" | "auth" | "usageLimits"
+  >,
+>(
+  providers: ReadonlyArray<Provider>,
+  {
+    currentInstanceId,
+    driver,
+    model,
+  }: {
+    readonly currentInstanceId: string;
+    readonly driver: string;
+    readonly model: string;
+  },
+): Provider | null {
+  const modelWords = new Set(wordsOf(model));
+  let unknownUsage: Provider | null = null;
+  for (const provider of providers) {
+    if (
+      provider.instanceId === currentInstanceId ||
+      provider.driver !== driver ||
+      !provider.enabled ||
+      provider.status !== "ready" ||
+      provider.auth.status !== "authenticated"
+    )
+      continue;
+
+    const limits = provider.usageLimits;
+    const windows =
+      limits?.windows.filter((window) => windowAppliesToModel(window, modelWords)) ?? [];
+    if (windows.some((window) => window.usedPercent >= 100)) continue;
+    if (!limits?.unavailable && windows.length > 0) return provider;
+    unknownUsage ??= provider;
+  }
+  return unknownUsage;
 }

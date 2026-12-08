@@ -3,6 +3,7 @@
 
 mod agents_panel;
 mod app;
+mod assistant_panel;
 mod chart;
 mod checkpoints;
 mod cli_config;
@@ -828,6 +829,8 @@ async fn run(
             if let Err(error) = terminal.draw(|frame| ui::draw(frame, &app)) {
                 break Err(error.to_string());
             }
+            app.probe_assistant_status();
+            assistant_panel::sync(&mut app);
             dirty = false;
             last_draw = std::time::Instant::now();
         }

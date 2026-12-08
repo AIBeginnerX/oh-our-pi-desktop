@@ -1,0 +1,98 @@
+{
+  "status": [
+    {
+      "enabled": false
+    },
+    {
+      "enabled": true
+    }
+  ],
+  "accounts": [
+    {
+      "accountKey": "account-1",
+      "label": "Personal",
+      "connectorLabel": "Assistant",
+      "loggedIn": true,
+      "isDefault": true,
+      "autoWake": false,
+      "exchange": {
+        "exchangeId": "exchange-1",
+        "threadId": "thread-1",
+        "status": "needs_input"
+      }
+    }
+  ],
+  "snapshot": {
+    "type": "snapshot",
+    "entries": [
+      {
+        "n": 1,
+        "kind": "sent",
+        "text": "Find a time"
+      },
+      {
+        "n": 2,
+        "kind": "progress",
+        "text": "Looking for openings",
+        "state": null,
+        "cardN": null
+      },
+      {
+        "n": 3,
+        "kind": "card",
+        "cardN": 3
+      }
+    ],
+    "cards": [
+      {
+        "n": 3,
+        "kind": "choice",
+        "text": "Choose a time",
+        "options": [
+          "Morning",
+          "Evening"
+        ],
+        "multiple": false
+      }
+    ],
+    "exchange": {
+      "exchangeId": "exchange-1",
+      "threadId": "thread-1",
+      "status": "needs_input"
+    },
+    "error": "view_unavailable",
+    "more": false,
+    "nextAfter": 3
+  },
+  "delta": {
+    "type": "delta",
+    "entries": [
+      {
+        "n": 4,
+        "kind": "reply",
+        "text": "There is a morning opening."
+      }
+    ],
+    "cards": [],
+    "exchange": {
+      "exchangeId": "exchange-1",
+      "threadId": "thread-1",
+      "status": "replied"
+    },
+    "more": false,
+    "nextAfter": 4
+  },
+  "send": {
+    "result": "accepted",
+    "sentN": 1
+  },
+  "answer": {
+    "result": "unknown",
+    "sentN": null
+  },
+  "cancel": {
+    "exchangeId": "exchange-1",
+    "threadId": "thread-1",
+    "status": "cancelled"
+  }
+}

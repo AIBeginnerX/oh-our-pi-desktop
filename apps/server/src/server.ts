@@ -82,6 +82,7 @@ import { ProviderAuthServiceLive } from "./provider/Layers/ProviderAuthService.t
 import { CodexInstallation } from "./provider/CodexInstallation.ts";
 import { layer as npmCliLayer, NpmCliInstallation } from "./provider/NpmCliInstallation.ts";
 import { AntigravityInstallation } from "./provider/AntigravityInstallation.ts";
+import { AccountSwitchProbe } from "./provider/Services/AccountSwitchProbe.ts";
 import { ProviderInstanceRegistry } from "./provider/Services/ProviderInstanceRegistry.ts";
 import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
 import { ProviderCapacityLive } from "./provider/Layers/ProviderCapacity.ts";
@@ -126,6 +127,9 @@ import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletion
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
 import * as ThreadGoalReactor from "./orchestration/ThreadGoalReactor.ts";
 import * as PullRequestAutoFixReactor from "./orchestration/PullRequestAutoFixReactor.ts";
+import * as AssistantInbox from "./assistantInbox/AssistantInbox.ts";
+import * as AssistantInboxWakeReactor from "./assistantInbox/WakeReactor.ts";
+import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
 import * as ThreadLimitResumeReactor from "./orchestration/ThreadLimitResumeReactor.ts";
 import * as ThreadPlanContinuationReactor from "./orchestration/ThreadPlanContinuationReactor.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
@@ -336,6 +340,10 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(PullRequestAutoFixReactor.layer),
   Layer.provideMerge(ThreadPlanContinuationReactor.layer),
   Layer.provideMerge(ThreadLimitResumeReactor.layer),
+  Layer.provideMerge(
+    AssistantInboxWakeReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
+  ),
+  Layer.provideMerge(AssistantInbox.layer),
   Layer.provideMerge(PullRequestSyncReactor.layer),
   Layer.provideMerge(ThreadPullRequestReactor.layer),
   Layer.provideMerge(AgentAwarenessRelay.layer.pipe(Layer.provide(ServerSecretStore.layer))),
@@ -702,6 +710,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // `providerInstances` hydration merges `settings.providers.<kind>`
   // with explicit `providerInstances` entries on boot.
   Layer.provideMerge(ProviderInstanceRegistryHydrationLive),
+  Layer.provideMerge(AccountSwitchProbe.layer),
 ).pipe(
   Layer.provideMerge(
     Layer.mergeAll(AntigravityInstallation.layer, CodexInstallation.layer, npmCliLayer),

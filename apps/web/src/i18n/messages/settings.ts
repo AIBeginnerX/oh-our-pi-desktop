@@ -1,6 +1,19 @@
 import type { MessageCatalog } from "./types";
 
 export const SETTINGS_MESSAGES: MessageCatalog = {
+  "Switch accounts when a usage limit is reached": {
+    ko: "사용 한도에 걸리면 다른 계정으로 전환",
+    ja: "使用上限に達したらアカウントを切り替える",
+    "zh-CN": "达到使用上限时切换账号",
+    es: "Cambiar de cuenta al alcanzar un límite de uso",
+  },
+  "When two or more Claude accounts are configured, continue a limited conversation on another account with available usage.":
+    {
+      ko: "Claude 계정을 두 개 이상 등록했을 때, 한도에 걸린 대화를 한도가 남은 다른 계정으로 옮겨 이어 갑니다.",
+      ja: "Claude アカウントを 2 つ以上設定している場合、使用上限に達した会話を利用枠が残っている別のアカウントで続けます。",
+      "zh-CN": "配置两个或更多 Claude 账号后，达到使用上限的对话可转到仍有可用额度的账号继续。",
+      es: "Si hay dos o más cuentas de Claude configuradas, continúa la conversación en otra cuenta con cuota disponible.",
+    },
   "Transcript view": {
     ko: "대화 표시 모드",
     ja: "会話の表示モード",

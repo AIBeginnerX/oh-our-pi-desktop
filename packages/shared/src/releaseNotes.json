@@ -1,6 +1,28 @@
 {
   "versions": [
     {
+      "version": "0.0.169",
+      "date": "2026-12-08",
+      "highlights": [
+        {
+          "en": "New Assistant inbox: connect a personal AI assistant service, the kind that books, orders, calls or researches for you, through a connector you install on the host. Agents can hand it an errand, and the thread that asked continues when the assistant replies. Read and answer the same conversation in the right panel or the terminal app's Assistant tab, and manage accounts in Settings > Integrations. OOP ships no connector for any service; see the Assistant inbox guide to set one up.",
+          "ko": "새 기능 어시스턴트 받은편지함: 예약·주문·전화·조사를 대신 해 주는 개인 AI 비서 서비스를, 호스트에 직접 설치한 커넥터로 연결합니다. 에이전트가 비서에게 일을 맡기면, 비서가 답할 때 맡긴 스레드가 이어서 작업합니다. 같은 대화를 오른쪽 패널이나 터미널 앱의 Assistant 탭에서 직접 읽고 답할 수 있고, 계정은 설정 → 통합에서 관리합니다. OOP는 특정 서비스용 커넥터를 포함하지 않으니, 설정 방법은 어시스턴트 받은편지함 안내서를 참고하세요."
+        },
+        {
+          "en": "With two Claude subscriptions, a chat can continue on the other one when it hits a usage limit. Turn on Switch accounts when a usage limit is reached in Settings > Providers: OOP moves the thread to another signed-in Claude account with usage left and sends \"continue\". The model picker can also move a thread between Claude accounts by hand, and the conversation comes along.",
+          "ko": "Claude 구독이 둘이면 사용 한도에 걸린 채팅을 다른 계정에서 이어 갈 수 있습니다. 설정 → 공급자에서 사용 한도에 걸리면 다른 계정으로 전환을 켜면, OOP가 사용량이 남은 다른 Claude 계정으로 스레드를 옮기고 \"continue\"를 보냅니다. 모델 선택기에서 Claude 계정 사이로 스레드를 직접 옮길 수도 있고, 대화 내용도 함께 옮겨집니다."
+        },
+        {
+          "en": "A new bundled skill, dev-team, reviews a proposal from four roles at once: product, architecture, development and QA. It sums up where they agree, where they pull apart and what blocks the work, and can turn the agreed scope into crew tasks. Install it from Settings or /skills in the terminal app, then run /dev-team with a topic.",
+          "ko": "새 번들 스킬 dev-team은 제품·설계·개발·QA 네 역할의 시각으로 제안을 동시에 검토합니다. 의견이 일치하는 점, 엇갈리는 점, 작업을 막는 문제를 정리하고, 합의된 범위를 크루 작업으로 나눌 수도 있습니다. 설정이나 터미널 앱의 /skills에서 설치한 뒤 /dev-team 뒤에 주제를 적어 실행합니다."
+        },
+        {
+          "en": "Fixes: an open new-chat draft no longer asks the server for its not-yet-created thread several times a second.",
+          "ko": "수정 사항: 새 채팅 초안을 열어 두면 아직 만들어지지 않은 스레드를 서버에 1초에 여러 번 다시 요청하던 문제를 고쳤습니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.168",
       "date": "2026-12-03",
       "highlights": [

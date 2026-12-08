@@ -42,6 +42,7 @@ pub struct FlowInput<'a> {
     /// 250 ms animation tick; picks the spinner glyph of a running mark.
     pub tick: usize,
     pub animations: bool,
+    pub assistant_enabled: bool,
     /// The flow the user picked with `/dag-workflow N`; `None` follows the live one.
     pub pinned: Option<String>,
     /// False while the server cannot be reached: what is drawn is the last that arrived.

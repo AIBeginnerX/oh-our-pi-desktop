@@ -293,6 +293,76 @@ fn lookup(key: &str, ko: bool) -> &'static str {
             "Usage: /dag-workflow [on|off], /savvy [on|off], /files [on|off]",
             "사용법: /dag-workflow [on|off], /savvy [on|off], /files [on|off]",
         ),
+        "assistant.tab" => pick("Assistant", "비서"),
+        "assistant.usage" => pick(
+            "/assistant [on|off|send <text>|answer <card> <choice>|account <label-or-key>|cancel]",
+            "/assistant [on|off|send <메시지>|answer <카드 번호> <선택 번호>|account <이름 또는 키>|cancel]",
+        ),
+        "assistant.unavailable" => pick(
+            "The Assistant inbox is unavailable.",
+            "비서 받은편지함을 사용할 수 없습니다.",
+        ),
+        "assistant.openFirst" => pick(
+            "Open the Assistant panel first.",
+            "먼저 비서 패널을 여세요.",
+        ),
+        "assistant.account" => pick("Account", "계정"),
+        "assistant.accounts" => pick("Accounts", "계정 목록"),
+        "assistant.noAccounts" => pick(
+            "Add an account in web settings.",
+            "웹 설정에서 계정을 추가하세요.",
+        ),
+        "assistant.signIn" => pick("Sign in from web settings.", "웹 설정에서 로그인하세요."),
+        "assistant.loading" => pick("Loading inbox…", "받은편지함을 불러오는 중…"),
+        "assistant.empty" => pick("No messages yet.", "아직 메시지가 없습니다."),
+        "assistant.me" => pick("Me", "나"),
+        "assistant.reply" => pick("Assistant", "어시스턴트"),
+        "assistant.answerElsewhere" => pick(
+            "Answer in the web panel or app.",
+            "웹 패널이나 앱에서 답하세요.",
+        ),
+        "assistant.accountsFailed" => {
+            pick("Could not load accounts.", "계정을 불러오지 못했습니다.")
+        }
+        "assistant.streamFailed" => pick(
+            "The inbox stream stopped. Reopen the panel to retry.",
+            "받은편지함 연결이 끊겼습니다. 패널을 다시 여세요.",
+        ),
+        "assistant.unknownAccount" => pick(
+            "Choose an account by its unique label or key.",
+            "고유한 이름 또는 키로 계정을 선택하세요.",
+        ),
+        "assistant.closedCard" => {
+            pick("That card is no longer open.", "열려 있는 카드가 아닙니다.")
+        }
+        "assistant.invalidChoice" => pick(
+            "Choose a number shown on the card.",
+            "카드에 표시된 선택지 번호를 입력하세요.",
+        ),
+        "assistant.noExchange" => pick(
+            "There is no active exchange to cancel.",
+            "취소할 진행 중인 대화가 없습니다.",
+        ),
+        "assistant.accepted" => pick("Accepted by the assistant.", "비서가 요청을 접수했습니다."),
+        "assistant.cancelled" => pick("Exchange cancelled.", "진행 중인 대화를 취소했습니다."),
+        "assistant.cancelFailed" => pick(
+            "Could not cancel the exchange.",
+            "진행 중인 대화를 취소하지 못했습니다.",
+        ),
+        "assistant.sendFailed" => pick(
+            "Could not deliver the message or answer.",
+            "메시지 또는 답변을 전달하지 못했습니다.",
+        ),
+        "assistant.exchange.sending" => pick("Sending", "보내는 중"),
+        "assistant.exchange.waiting" => pick("Waiting", "기다리는 중"),
+        "assistant.exchange.send_unknown" => pick("Delivery unclear", "전달 여부 불확실"),
+        "assistant.exchange.needs_input" => pick("Needs input", "입력 필요"),
+        "assistant.exchange.replied" => pick("Replied", "응답 받음"),
+        "assistant.exchange.mixed" => pick("Also sent from the app", "앱에서도 보냄"),
+        "assistant.exchange.done" => pick("Done", "완료"),
+        "assistant.exchange.failed" => pick("Failed", "실패"),
+        "assistant.exchange.cancelled" => pick("Cancelled", "취소됨"),
+        "assistant.exchange.orphaned" => pick("Disconnected", "연결 끊김"),
         "notice.panelOn" => pick("The side panel is open.", "오른쪽 패널을 열었습니다."),
         "notice.panelOff" => pick(
             "The side panel is closed (Ctrl-G or /panel opens it).",

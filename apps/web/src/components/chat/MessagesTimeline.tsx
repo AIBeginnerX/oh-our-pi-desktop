@@ -335,6 +335,7 @@ interface MessagesTimelineProps {
    * projection and list extraData — do not remount on this value.
    */
   displayThreadKey?: string;
+  subscribeToThread?: boolean;
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
   supportsConversationRollback: boolean;
   onRevertToTurnCount: (targetTurnCount: number, messageId: MessageId) => void;
@@ -414,6 +415,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   turnDiffSummaries,
   routeThreadKey,
   displayThreadKey,
+  subscribeToThread = true,
   onOpenTurnDiff,
   supportsConversationRollback,
   onRevertToTurnCount,
@@ -694,8 +696,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [liveAgentTaskKey],
   );
   const displayedThreadRef = useMemo(
-    () => parseScopedThreadKey(listIdentityKey),
-    [listIdentityKey],
+    () => (subscribeToThread ? parseScopedThreadKey(listIdentityKey) : null),
+    [listIdentityKey, subscribeToThread],
   );
   const activities = useThreadActivities(displayedThreadRef);
   const projectId = useThreadDetailValue(displayedThreadRef, selectThreadProjectId);

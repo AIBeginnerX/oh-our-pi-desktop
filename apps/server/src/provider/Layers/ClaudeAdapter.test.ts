@@ -111,6 +111,7 @@ import type {
   ProviderSubmissionRoutePreview,
 } from "../Services/ProviderAdapter.ts";
 import type { ClaudeScopedLimitNames } from "./claudeUsageLimits.ts";
+import { claudeProjectSlug } from "./ClaudeAdapter.transcript.ts";
 import {
   makeClaudeAdapter,
   T3_CODE_TOOL_TIMEOUT_MS,
@@ -290,6 +291,8 @@ function makeHarness(config?: {
   /** Wire the production settings reader, so tests can set `agentInstructions`. */
   readonly readAgentInstructions?: boolean;
   readonly promptSuggestionsEnabled?: ClaudeAdapterLiveOptions["promptSuggestionsEnabled"];
+  readonly claudeConfigDirs?: ClaudeAdapterLiveOptions["claudeConfigDirs"];
+  readonly endLimitedTurn?: ClaudeAdapterLiveOptions["endLimitedTurn"];
 }) {
   const query = new FakeClaudeQuery();
   const queries = [query];
@@ -308,6 +311,8 @@ function makeHarness(config?: {
     ...(config?.getSessionMessages ? { getSessionMessages: config.getSessionMessages } : {}),
     ...(config?.forkSession ? { forkSession: config.forkSession } : {}),
     ...(config?.isShuttingDown ? { isShuttingDown: config.isShuttingDown } : {}),
+    ...(config?.claudeConfigDirs ? { claudeConfigDirs: config.claudeConfigDirs } : {}),
+    ...(config?.endLimitedTurn ? { endLimitedTurn: config.endLimitedTurn } : {}),
     ...(config?.promptSuggestionsEnabled
       ? { promptSuggestionsEnabled: config.promptSuggestionsEnabled }
       : {}),
@@ -443,6 +448,9 @@ async function readPromptMessages(
 const THREAD_ID = ThreadId.make("thread-claude-1");
 const RESUME_THREAD_ID = ThreadId.make("thread-claude-resume");
 const SYNTHETIC_SUBAGENT_MODEL = "claude-synthetic-subagent[expanded]";
+const DEFAULT_CLAUDE_CONFIG_DIR = NodePath.resolve(
+  process.env.CLAUDE_CONFIG_DIR?.trim() || NodePath.join(NodeOS.homedir(), ".claude"),
+);
 const CLAUDE_ORIGINAL_SESSION_ID = "550e8400-e29b-41d4-a716-446655440010";
 const CLAUDE_FORK_SESSION_ID = "550e8400-e29b-41d4-a716-446655440020";
 
@@ -7490,100 +7498,264 @@ describe("ClaudeAdapterLive", () => {
       return { runtimeEvents, runtimeEventsFiber, drainSdkMessages };
     });
 
-  it.effect("surfaces a rejected Claude usage limit once per turn", () => {
-    const harness = makeHarness();
+  it.effect.each([false, true])(
+    "ends a parked turn once (result already queued: %s)",
+    (queueResult) => {
+      const harness = makeHarness({
+        endLimitedTurn: ({ threadId }) => Effect.succeed(threadId === THREAD_ID),
+        getSessionMessages: async () => [],
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const settled = yield* Deferred.make<"parked" | "closed">();
+        const nextCompleted = yield* Deferred.make<void>();
+        const events: ProviderRuntimeEvent[] = [];
+        const first = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const turn = yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "hello",
+          attachments: [],
+        });
+        yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.gen(function* () {
+            events.push(event);
+            if (event.type === "session.exited") yield* Deferred.succeed(settled, "closed");
+            if (event.type === "turn.completed" && event.turnId !== turn.turnId) {
+              yield* Deferred.succeed(nextCompleted, undefined);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+        harness.query.onIdle = () => Deferred.doneUnsafe(settled, Effect.succeed("parked"));
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const resetsAt = Math.floor(nowMs / 1000) + 3600;
+        const lateResult = {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-limit",
+          uuid: "late-result",
+        } as unknown as SDKMessage;
+        harness.query.emit({
+          type: "rate_limit_event",
+          rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt },
+          session_id: "sdk-session-limit",
+          uuid: "rate-limit-rejected",
+        } as unknown as SDKMessage);
+        if (queueResult) {
+          harness.query.emit(lateResult);
+          harness.query.finish();
+        }
+
+        assert.equal(yield* Deferred.await(settled), "closed");
+        assert.equal(harness.query.closeCalls, 1);
+        assert.isFalse(
+          (yield* adapter.listSessions()).some((session) => session.status === "running"),
+        );
+
+        yield* adapter.startSession({
+          threadId: first.threadId,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const next = yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "next",
+          attachments: [],
+        });
+        assert.lengthOf(harness.queries, 2);
+        harness.queries[1]?.emit({
+          ...lateResult,
+          uuid: "00000000-0000-4000-8000-000000000001",
+          session_id: "next-session",
+        });
+        yield* Deferred.await(nextCompleted);
+
+        assert.deepEqual(
+          events
+            .filter((event) => event.type === "runtime.warning")
+            .map((event) => event.payload.message),
+          ["Claude usage limit reached. Continuing this turn on another Claude account."],
+        );
+        const failures = events.filter((event) => event.type === "runtime.error");
+        assert.lengthOf(failures, 1);
+        assert.equal(failures[0]?.turnId, turn.turnId);
+        assert.equal(failures[0]?.payload.code, "usage_limit");
+        assert.equal(
+          failures[0]?.payload.resetsAt,
+          DateTime.formatIso(DateTime.makeUnsafe(resetsAt * 1000)),
+        );
+        assert.deepEqual(
+          events
+            .filter((event) => event.type === "turn.completed")
+            .map((event) => [event.turnId, event.payload.state]),
+          [
+            [turn.turnId, "failed"],
+            [next.turnId, "completed"],
+          ],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("keeps a turn parked when its rejected window has already reset", () => {
+    let probed = 0;
+    const harness = makeHarness({
+      endLimitedTurn: () =>
+        Effect.sync(() => {
+          probed += 1;
+          return true;
+        }),
+    });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       const { runtimeEvents, runtimeEventsFiber, drainSdkMessages } =
         yield* observeUsageLimitEvents(adapter, harness.query);
-
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: ProviderDriverKind.make("claudeAgent"),
         runtimeMode: "full-access",
       });
-
       yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hello", attachments: [] });
 
-      // resetsAt is epoch seconds, so the window reopens 4h 1m30s out.
+      // The server would refuse to switch an account whose reset has passed.
+      yield* TestClock.adjust("1 hour");
       const nowMs = yield* Clock.currentTimeMillis;
-      const rateLimitInfo = {
-        status: "rejected",
-        rateLimitType: "five_hour",
-        utilization: 1,
-        resetsAt: Math.floor(nowMs / 1000) + 4 * 60 * 60 + 90,
-      };
-      const rejected = {
+      harness.query.emit({
         type: "rate_limit_event",
-        rate_limit_info: rateLimitInfo,
+        rate_limit_info: {
+          status: "rejected",
+          rateLimitType: "five_hour",
+          resetsAt: Math.floor(nowMs / 1000) - 1,
+        },
         session_id: "sdk-session-limit",
-        uuid: "rate-limit-rejected",
-      };
-      // Sibling fields drift while the window is parked, so the same rendered
-      // line can arrive more than once inside one turn.
-      harness.query.emit(rejected as unknown as SDKMessage);
-      yield* drainSdkMessages;
-      // The repeat lands minutes later, so the remaining wait has visibly
-      // shrunk. Deduping on the rendered row would let that drift through.
-      yield* TestClock.adjust("5 minutes");
-      harness.query.emit(rejected as unknown as SDKMessage);
-      yield* drainSdkMessages;
-
-      const usageLimitRows = () =>
-        runtimeEvents
-          .filter((event) => event.type === "runtime.warning")
-          .map((event) => (event.type === "runtime.warning" ? event.payload.message : ""));
-      assert.equal(usageLimitRows().length, 1);
-      // A wait, not a wall clock: the server renders this row but clients read
-      // it from other timezones. Reading resetsAt as milliseconds would put the
-      // window minutes out instead of hours, so the hour also pins the scale.
-      assert.match(
-        usageLimitRows()[0] ?? "",
-        /^Claude usage limit reached\. This turn is paused until the 5-hour limit resets in 4h( \d{1,2}m)?\.$/,
-      );
-      // The exact instant still rides along for clients that want to render it.
-      assert.deepEqual(
-        runtimeEvents.find((event) => event.type === "runtime.warning")?.payload.detail,
-        rateLimitInfo,
-      );
-      // The raw telemetry event still flows for every copy.
-      assert.equal(
-        runtimeEvents.filter((event) => event.type === "account.rate-limits.updated").length,
-        2,
-      );
-
-      // Same window, drifting siblings: still the one pause.
-      harness.query.emit({
-        ...rejected,
-        rate_limit_info: { ...rateLimitInfo, utilization: 0.99 },
-        uuid: "rate-limit-rejected-drift",
+        uuid: "rate-limit-rejected-past",
       } as unknown as SDKMessage);
       yield* drainSdkMessages;
-      assert.equal(usageLimitRows().length, 1);
 
-      // Retrying inside the same window renders the identical line. Staying
-      // quiet there would put the new turn right back to a silent spin.
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-limit",
-        uuid: "result-limit",
-      } as unknown as SDKMessage);
-      yield* drainSdkMessages;
-      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "retry", attachments: [] });
-      harness.query.emit(rejected as unknown as SDKMessage);
-      yield* drainSdkMessages;
-
-      assert.equal(usageLimitRows().length, 2);
-
+      assert.equal(probed, 0);
+      assert.isFalse(
+        runtimeEvents.some(
+          (event) =>
+            event.type === "runtime.warning" && event.payload.message.includes("another Claude"),
+        ),
+      );
+      assert.isFalse(runtimeEvents.some((event) => event.type === "turn.completed"));
+      assert.equal((yield* adapter.listSessions())[0]?.status, "running");
       runtimeEventsFiber.interruptUnsafe();
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "keeps a rejected Claude turn parked with one pause notice when the probe declines",
+    () => {
+      const harness = makeHarness({ endLimitedTurn: () => Effect.succeed(false) });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const { runtimeEvents, runtimeEventsFiber, drainSdkMessages } =
+          yield* observeUsageLimitEvents(adapter, harness.query);
+
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hello", attachments: [] });
+
+        // resetsAt is epoch seconds, so the window reopens 4h 1m30s out.
+        const nowMs = yield* Clock.currentTimeMillis;
+        const rateLimitInfo = {
+          status: "rejected",
+          rateLimitType: "five_hour",
+          utilization: 1,
+          resetsAt: Math.floor(nowMs / 1000) + 4 * 60 * 60 + 90,
+        };
+        const rejected = {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimitInfo,
+          session_id: "sdk-session-limit",
+          uuid: "rate-limit-rejected",
+        };
+        // Sibling fields drift while the window is parked, so the same rendered
+        // line can arrive more than once inside one turn.
+        harness.query.emit(rejected as unknown as SDKMessage);
+        yield* drainSdkMessages;
+        // The repeat lands minutes later, so the remaining wait has visibly
+        // shrunk. Deduping on the rendered row would let that drift through.
+        yield* TestClock.adjust("5 minutes");
+        harness.query.emit(rejected as unknown as SDKMessage);
+        yield* drainSdkMessages;
+
+        const usageLimitRows = () =>
+          runtimeEvents
+            .filter((event) => event.type === "runtime.warning")
+            .map((event) => (event.type === "runtime.warning" ? event.payload.message : ""));
+        assert.equal(usageLimitRows().length, 1);
+        // A wait, not a wall clock: the server renders this row but clients read
+        // it from other timezones. Reading resetsAt as milliseconds would put the
+        // window minutes out instead of hours, so the hour also pins the scale.
+        assert.match(
+          usageLimitRows()[0] ?? "",
+          /^Claude usage limit reached\. This turn is paused until the 5-hour limit resets in 4h( \d{1,2}m)?\.$/,
+        );
+        // The exact instant still rides along for clients that want to render it.
+        assert.deepEqual(
+          runtimeEvents.find((event) => event.type === "runtime.warning")?.payload.detail,
+          rateLimitInfo,
+        );
+        // The raw telemetry event still flows for every copy.
+        assert.equal(
+          runtimeEvents.filter((event) => event.type === "account.rate-limits.updated").length,
+          2,
+        );
+
+        // Same window, drifting siblings: still the one pause.
+        harness.query.emit({
+          ...rejected,
+          rate_limit_info: { ...rateLimitInfo, utilization: 0.99 },
+          uuid: "rate-limit-rejected-drift",
+        } as unknown as SDKMessage);
+        yield* drainSdkMessages;
+        assert.equal(usageLimitRows().length, 1);
+        assert.isFalse(runtimeEvents.some((event) => event.type === "turn.completed"));
+        assert.equal((yield* adapter.listSessions())[0]?.status, "running");
+
+        // Retrying inside the same window renders the identical line. Staying
+        // quiet there would put the new turn right back to a silent spin.
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-limit",
+          uuid: "result-limit",
+        } as unknown as SDKMessage);
+        yield* drainSdkMessages;
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "retry", attachments: [] });
+        harness.query.emit(rejected as unknown as SDKMessage);
+        yield* drainSdkMessages;
+
+        assert.equal(usageLimitRows().length, 2);
+
+        runtimeEventsFiber.interruptUnsafe();
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("keeps allowed and malformed Claude rate-limit events out of the work log", () => {
     const harness = makeHarness();
@@ -9241,6 +9413,119 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it("matches Claude project slugs for Unicode and long paths", () => {
+    assert.equal(claudeProjectSlug("/repo/한 글"), "-repo----");
+    assert.equal(claudeProjectSlug("/" + "a".repeat(201)), "-" + "a".repeat(199) + "-85qkr6");
+  });
+
+  it.effect("copies only the Claude transcript when resuming across config directories", () =>
+    Effect.gen(function* () {
+      const root = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-transcript-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+      );
+      const cwd = NodePath.join(root, "repo with spaces");
+      const source = NodePath.join(root, "source");
+      const target = NodePath.join(root, "target");
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = source;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        }),
+      );
+      const id = "550e8400-e29b-41d4-a716-446655440000";
+      const relative = NodePath.join("projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), id + ".jsonl");
+      const srcFile = NodePath.join(source, relative);
+      const dstFile = NodePath.join(target, relative);
+      NodeFS.mkdirSync(cwd);
+      NodeFS.mkdirSync(NodePath.dirname(srcFile), { recursive: true });
+      NodeFS.writeFileSync(srcFile, '{"type":"user"}\n');
+      NodeFS.writeFileSync(NodePath.join(NodePath.dirname(srcFile), "unrelated.jsonl"), "{}");
+      const harness = makeHarness({
+        claudeConfig: { homePath: target },
+        environment: { ...process.env, CLAUDE_CONFIG_DIR: target },
+      });
+      yield* Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const input = { threadId: THREAD_ID, cwd, runtimeMode: "full-access" } as const;
+        const session = yield* adapter.startSession({ ...input, resumeCursor: { resume: id } });
+        assert.deepEqual(session.resumeCursor, {
+          threadId: THREAD_ID,
+          resume: id,
+          configDir: target,
+          turnCount: 0,
+        });
+        assert.equal(NodeFS.readFileSync(dstFile, "utf8"), '{"type":"user"}\n');
+        assert.deepEqual(NodeFS.readdirSync(NodePath.dirname(dstFile)), [id + ".jsonl"]);
+        // An old cursor without a recorded dir never replaces a transcript already here.
+        NodeFS.writeFileSync(dstFile, '{"type":"assistant"}\n');
+        yield* adapter.startSession({ ...input, resumeCursor: { resume: id } });
+        assert.equal(NodeFS.readFileSync(dstFile, "utf8"), '{"type":"assistant"}\n');
+        // Switching back: the account that wrote last holds the full history, so it wins.
+        NodeFS.appendFileSync(srcFile, '{"type":"assistant","on":"other account"}\n');
+        const resumeCursor = { resume: id, configDir: source };
+        yield* adapter.startSession({ ...input, resumeCursor });
+        assert.equal(NodeFS.readFileSync(dstFile, "utf8"), NodeFS.readFileSync(srcFile, "utf8"));
+        assert.deepEqual(NodeFS.readdirSync(NodePath.dirname(dstFile)), [id + ".jsonl"]);
+        // The account that ran last lost its copy: never resume the older one left here.
+        const stale = NodeFS.readFileSync(dstFile, "utf8");
+        NodeFS.unlinkSync(srcFile);
+        const failure = yield* adapter.startSession({ ...input, resumeCursor }).pipe(Effect.flip);
+        assert.match(failure.message, /latest transcript is missing/);
+        assert.equal(NodeFS.readFileSync(dstFile, "utf8"), stale);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("finds an older cursor's transcript in another Claude account's directory", () =>
+    Effect.gen(function* () {
+      const root = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-transcript-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+      );
+      const cwd = NodePath.join(root, "repo");
+      const defaultDir = NodePath.join(root, "default");
+      const personal = NodePath.join(root, "personal");
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = defaultDir;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        }),
+      );
+      const id = "550e8400-e29b-41d4-a716-446655440001";
+      const relative = NodePath.join("projects", claudeProjectSlug(cwd), id + ".jsonl");
+      NodeFS.mkdirSync(cwd);
+      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(personal, relative)), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(personal, relative), '{"type":"user"}\n');
+      // The thread started on the personal account before cursors recorded their directory,
+      // and now resumes on the default account.
+      const harness = makeHarness({
+        environment: { ...process.env, CLAUDE_CONFIG_DIR: defaultDir },
+        claudeConfigDirs: Effect.succeed([defaultDir, personal]),
+      });
+      yield* Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const input = { threadId: THREAD_ID, cwd, runtimeMode: "full-access" } as const;
+        yield* adapter.startSession({ ...input, resumeCursor: { resume: id } });
+        assert.equal(
+          NodeFS.readFileSync(NodePath.join(defaultDir, relative), "utf8"),
+          '{"type":"user"}\n',
+        );
+        // No account has it: the resume is left to Claude, as before.
+        const missing = "550e8400-e29b-41d4-a716-446655440002";
+        yield* adapter.startSession({ ...input, resumeCursor: { resume: missing } });
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("passes Claude resume ids without pinning a stale assistant checkpoint", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -9263,6 +9548,7 @@ describe("ClaudeAdapterLive", () => {
         threadId: RESUME_THREAD_ID,
         resume: "550e8400-e29b-41d4-a716-446655440000",
         resumeSessionAt: "assistant-99",
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         turnCount: 3,
       });
 
@@ -9647,6 +9933,7 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(forkOptions?.resumeSessionAt, undefined);
       assert.equal(forkOptions?.forkSession, undefined);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: "550e8400-e29b-41d4-a716-446655440020",
         turnCount: 1,
@@ -9772,6 +10059,7 @@ describe("ClaudeAdapterLive", () => {
         [CLAUDE_ORIGINAL_SESSION_ID, { upToMessageId: "compact-boundary" }],
       ]);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 1,
@@ -9831,6 +10119,7 @@ describe("ClaudeAdapterLive", () => {
 
       yield* adapter.rollbackThread(session.threadId, 1);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 1,
@@ -9896,6 +10185,7 @@ describe("ClaudeAdapterLive", () => {
 
       yield* adapter.rollbackThread(session.threadId, 1);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 1,
@@ -9986,6 +10276,7 @@ describe("ClaudeAdapterLive", () => {
         [CLAUDE_ORIGINAL_SESSION_ID, { upToMessageId: "assistant-1-final" }],
       ]);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 1,
@@ -10047,6 +10338,7 @@ describe("ClaudeAdapterLive", () => {
       const snapshot = yield* adapter.rollbackThread(session.threadId, 2);
       assert.equal(snapshot.turns.length, 1);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 1,
@@ -10124,6 +10416,7 @@ describe("ClaudeAdapterLive", () => {
       const snapshot = yield* adapter.rollbackThread(session.threadId, 1);
       assert.equal(snapshot.turns.length, 2);
       assert.deepEqual((yield* adapter.listSessions())[0]?.resumeCursor, {
+        configDir: DEFAULT_CLAUDE_CONFIG_DIR,
         threadId: session.threadId,
         resume: CLAUDE_FORK_SESSION_ID,
         turnCount: 2,

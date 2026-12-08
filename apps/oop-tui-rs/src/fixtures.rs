@@ -176,3 +176,46 @@ fn a_mode_event_after_the_snapshot_changes_the_conversation() {
     conversation.apply(&serde_json::json!({"kind": "event", "event": event}));
     assert_eq!(conversation.thread.runtime_mode, wanted);
 }
+
+#[test]
+fn assistant_inbox_responses_decode_from_contract_fixtures() {
+    use crate::assistant_panel::{Account, Delivery, Exchange, Inbox, SendResult, Status, Update};
+    let values = json(&dir("rpc").join("assistant-inbox.responses.json"));
+    let status: Vec<Status> = serde_json::from_value(values["status"].clone()).unwrap();
+    assert_eq!(
+        status
+            .iter()
+            .map(|status| status.enabled)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    let accounts: Vec<Account> = serde_json::from_value(values["accounts"].clone()).unwrap();
+    assert_eq!(accounts[0].account_key, "account-1");
+    assert!(accounts[0].is_default && accounts[0].logged_in);
+
+    let update = |name: &str| serde_json::from_value::<Update>(values[name].clone()).unwrap();
+    let mut inbox = None;
+    Inbox::apply(&mut inbox, update("snapshot"));
+    let snapshot = inbox.as_ref().unwrap();
+    assert_eq!(snapshot.latest.cards[0].options, ["Morning", "Evening"]);
+    assert_eq!(
+        snapshot.latest.exchange.as_ref().unwrap().status,
+        "needs_input"
+    );
+    assert_eq!(snapshot.latest.error.as_deref(), Some("view_unavailable"));
+    Inbox::apply(&mut inbox, update("delta"));
+    let inbox = inbox.unwrap();
+    assert_eq!(inbox.entries.len(), 4);
+    assert!(inbox.latest.cards.is_empty() && inbox.latest.error.is_none());
+
+    let delivery = |name: &str| {
+        serde_json::from_value::<SendResult>(values[name].clone())
+            .unwrap()
+            .result
+    };
+    assert!(matches!(delivery("send"), Delivery::Accepted));
+    assert!(matches!(delivery("answer"), Delivery::Unknown));
+    let cancel: Exchange = serde_json::from_value(values["cancel"].clone()).unwrap();
+    assert_eq!(cancel.exchange_id, "exchange-1");
+    assert_eq!(cancel.status, "cancelled");
+}

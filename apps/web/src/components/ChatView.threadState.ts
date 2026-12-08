@@ -36,11 +36,11 @@ import { useUiStateStore } from "../uiStateStore";
 import { type ChatMessage } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { useT } from "../i18n";
+import { useAssistantInboxEnabled } from "../state/assistantInbox";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../rightPanelLayout";
 import {
   selectActiveRightPanel,
-  selectActiveRightPanelSurface,
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../rightPanelStore";
@@ -664,12 +664,33 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
       useDiffPanelStore.getState().selectGitScope(activeThreadRef, "unstaged");
     }
   }, [activeThreadRef, diffOpen]);
-  const rightPanelState = useRightPanelStore((state) =>
+  const assistantInboxEnabled = useAssistantInboxEnabled(activeThreadRef?.environmentId ?? null);
+  const storedRightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
-  const activeRightPanelSurface = useRightPanelStore((state) =>
-    selectActiveRightPanelSurface(state.byThreadKey, activeThreadRef),
-  );
+  const rightPanelState = useMemo(() => {
+    if (
+      assistantInboxEnabled ||
+      !storedRightPanelState.surfaces.some((surface) => surface.kind === "assistant")
+    ) {
+      return storedRightPanelState;
+    }
+    const surfaces = storedRightPanelState.surfaces.filter(
+      (surface) => surface.kind !== "assistant",
+    );
+    return {
+      ...storedRightPanelState,
+      surfaces,
+      activeSurfaceId:
+        storedRightPanelState.activeSurfaceId === "assistant"
+          ? (surfaces.at(-1)?.id ?? null)
+          : storedRightPanelState.activeSurfaceId,
+    };
+  }, [assistantInboxEnabled, storedRightPanelState]);
+  const activeRightPanelSurface = rightPanelState.isOpen
+    ? (rightPanelState.surfaces.find((surface) => surface.id === rightPanelState.activeSurfaceId) ??
+      null)
+    : null;
   const activePreviewState = useThreadPreviewState(activeThreadRef);
   const activePreviewServerEpoch = activePreviewState.serverEpoch;
   const resolvePreviewRuntimeTabId = useMemo(
@@ -851,6 +872,7 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
     shouldUseRightPanelSheet,
     activePreviewMiniPlayer,
     activeRightPanelSurface,
+    assistantInboxEnabled,
     setMaximizedRightPanelThreadKey,
     previewPanelOpen,
     activePreviewState,

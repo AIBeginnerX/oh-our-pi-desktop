@@ -70,6 +70,7 @@ export type TurnAdmission =
   | { readonly _tag: "Admitted"; readonly turnId: TurnId; readonly resumeCursor: unknown };
 
 export interface ClaudeResumeState {
+  readonly configDir?: string;
   readonly threadId?: ThreadId;
   readonly resume?: string;
   readonly resumeSessionAt?: string;

@@ -29,10 +29,20 @@ custom setting changes `CLAUDE_CONFIG_DIR`, leaving `HOME` and the system keycha
 location intact. Use the same variable for the login command. Setting `HOME`
 instead can put credentials where this provider will not find them.
 
-Check the account reported in provider settings after signing in. Existing
-threads can switch only between Claude instances with the same config directory.
-Separate account directories stay isolated, including their local conversation
-state. Claude does not have Codex's shared-home and shadow-home arrangement.
+Check the account reported in provider settings after signing in. A thread can
+move to another Claude instance from the model picker and keep its conversation:
+OOP copies that one conversation's transcript into the other config directory.
+Logins and other settings stay separate.
+
+### Continue on another subscription
+
+Turn on **Switch accounts when a usage limit is reached** in **Settings > Providers**.
+When a turn fails on a Claude usage limit, OOP moves the thread to another signed-in
+Claude instance that is not at its limit and sends `continue`. The thread stays on
+that account. When no other account has usage left, nothing changes.
+This applies only to Claude.
+With this setting on, OOP ends a turn waiting for a limit reset only when another
+Claude account has usage left for the thread’s model and can take over.
 
 For presets that differ only in API keys or endpoints, use the instance's
 **Environment variables**. Variable assignments do not belong in **Launch arguments**.

@@ -66,7 +66,7 @@ import { ServerConfig } from "../../config.ts";
 import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import { isServerShuttingDown } from "../../serverShutdown.ts";
 import { resolveClaudeSdkExecutablePath } from "../Drivers/ClaudeExecutable.ts";
-import { makeClaudeEnvironment } from "../Drivers/ClaudeHome.ts";
+import { makeClaudeEnvironment, resolveClaudeHomePath } from "../Drivers/ClaudeHome.ts";
 import { discoverClaudeSkills } from "../Drivers/ClaudeSkills.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import {
@@ -152,12 +152,21 @@ import {
   isClaudeHumanTurnStart,
   remapClaudeForkTurnBoundaries,
 } from "./ClaudeAdapter.history.ts";
+import { migrateClaudeTranscript } from "./ClaudeAdapter.transcript.ts";
 import { makeClaudeRuntimeEmitters } from "./ClaudeAdapter.runtime.ts";
 import { makeClaudeMessageHandlers } from "./ClaudeAdapter.messages.ts";
-import { makeClaudeSystemHandlers } from "./ClaudeAdapter.system.ts";
+import {
+  makeClaudeSystemHandlers,
+  type makeClaudeSystemHandlersDeps,
+} from "./ClaudeAdapter.system.ts";
 
 export interface ClaudeAdapterLiveOptions {
   readonly instanceId?: ProviderInstanceId;
+  /** Every Claude instance's config dir; searched for transcripts an older cursor does not place. */
+  readonly claudeConfigDirs?: Effect.Effect<ReadonlyArray<string>>;
+  /** End a turn blocked by a rejected usage-limit window as a usage-limited failure
+   * so the server can continue it on another account instead of waiting in the SDK. */
+  readonly endLimitedTurn?: makeClaudeSystemHandlersDeps["endLimitedTurn"];
   readonly environment?: NodeJS.ProcessEnv;
   readonly createQuery?: (input: {
     readonly prompt: AsyncIterable<SDKUserMessage>;
@@ -207,6 +216,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, options?.environment).pipe(
     Effect.provideService(Path.Path, path),
   );
+  const configDir = yield* resolveClaudeHomePath(claudeSettings, claudeEnvironment);
+  const defaultConfigDir = yield* resolveClaudeHomePath({ homePath: "" }, process.env);
   const claudeSdkExecutablePath = yield* resolveClaudeSdkExecutablePath(
     claudeSettings.binaryPath,
     claudeEnvironment,
@@ -312,6 +323,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     emitClaudeTaskPlanUpdated,
     completeTurn,
   } = makeClaudeRuntimeEmitters({
+    configDir,
     nowIso,
     randomUUIDv4,
     makeEventStamp,
@@ -347,6 +359,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const promptSuggestionsEnabled = options?.promptSuggestionsEnabled ?? Effect.succeed(true);
   const { runSdkStream } = makeClaudeSystemHandlers({
     promptSuggestionsEnabled,
+    ...(options?.endLimitedTurn ? { endLimitedTurn: options.endLimitedTurn } : {}),
     makeEventStamp,
     offerRuntimeEvent,
     logNativeSdkMessage,
@@ -390,7 +403,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
     } else if (hasClaudeUsageLimit(turn)) {
-      // A closed SDK stream cannot resume the parked turn or send a result.
+      // The stream is closed or we stopped consuming it to allow an account switch.
       yield* emitRuntimeError(context, CLAUDE_USAGE_LIMIT_FAILURE, undefined, {
         target: turn,
         usageLimit: claudeUsageLimitReset(turn),
@@ -566,6 +579,43 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
 
+      const resumeState = readClaudeResumeState(input.resumeCursor);
+      const existingResumeSessionId = resumeState?.resume;
+      // A cursor names the account dir that wrote it; older cursors did not, so any Claude
+      // account's dir may hold the transcript.
+      const recordedDir = resumeState?.configDir;
+      const sourceDirs = (
+        recordedDir !== undefined
+          ? [recordedDir]
+          : [
+              ...new Set([
+                defaultConfigDir,
+                ...(options?.claudeConfigDirs ? yield* options.claudeConfigDirs : []),
+              ]),
+            ]
+      ).filter((dir) => dir !== configDir);
+      if (existingResumeSessionId && sourceDirs.length > 0) {
+        yield* Effect.tryPromise({
+          try: () =>
+            migrateClaudeTranscript({
+              sourceDirs,
+              targetDir: configDir,
+              cwd: input.cwd ?? process.cwd(),
+              sessionId: existingResumeSessionId,
+              sourceIsLatest: recordedDir !== undefined,
+            }),
+          catch: (cause) =>
+            new ProviderAdapterProcessError({
+              provider: PROVIDER,
+              threadId: input.threadId,
+              detail: `Could not move the Claude conversation to this account: ${
+                cause instanceof Error ? cause.message : String(cause)
+              }`,
+              cause,
+            }),
+        });
+      }
+
       const existingContext = sessions.get(input.threadId);
       if (existingContext) {
         yield* Effect.logWarning("claude.session.replacing", {
@@ -579,9 +629,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       const startedAt = yield* nowIso;
-      const resumeState = readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
-      const existingResumeSessionId = resumeState?.resume;
       const newSessionId = existingResumeSessionId === undefined ? yield* randomUUIDv4 : undefined;
       const sessionId = existingResumeSessionId ?? newSessionId;
 
@@ -1237,6 +1285,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
         ...(threadId ? { threadId } : {}),
         resumeCursor: {
+          configDir,
           ...(threadId ? { threadId } : {}),
           ...(sessionId ? { resume: sessionId } : {}),
           ...(resumeState?.resumeSessionAt ? { resumeSessionAt: resumeState.resumeSessionAt } : {}),
@@ -1933,6 +1982,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         resumeCursor: fork
           ? {
               resume: fork.sessionId,
+              configDir,
               turnCount: retainedCount,
               turnStartMessageIds: retainedBoundaries,
             }

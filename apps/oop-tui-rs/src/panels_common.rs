@@ -391,11 +391,22 @@ pub enum View {
     Agents,
     Savvy,
     Files,
+    Assistant,
 }
 
 impl View {
     /// The tabs in the order the bar shows them.
-    pub const ALL: [View; 4] = [View::Workflow, View::Agents, View::Savvy, View::Files];
+    const ALL: [View; 5] = [
+        View::Workflow,
+        View::Agents,
+        View::Savvy,
+        View::Files,
+        View::Assistant,
+    ];
+
+    pub fn shown(assistant_enabled: bool) -> &'static [View] {
+        &Self::ALL[..if assistant_enabled { 5 } else { 4 }]
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -403,45 +414,62 @@ impl View {
             View::Agents => "Agents",
             View::Savvy => "Savvy",
             View::Files => "Files",
+            View::Assistant => crate::i18n::tr("assistant.tab"),
         }
     }
 }
 
-const TAB_GAP: usize = 3;
+fn tab_title(view: View, compact: bool) -> &'static str {
+    if compact && view == View::Workflow {
+        "Flow"
+    } else {
+        view.title()
+    }
+}
+
+fn compact_tabs(room: usize, assistant_enabled: bool) -> bool {
+    assistant_enabled && room < 45
+}
 
 /// Which tab a click `offset` cells into the tab bar (after the margin) lands on; the gaps between
 /// the titles are no tab.
-pub fn tab_at(offset: usize) -> Option<View> {
+pub fn tab_at(offset: usize, room: usize, assistant_enabled: bool) -> Option<View> {
+    let compact = compact_tabs(room, assistant_enabled);
     let mut start = 0;
-    for view in View::ALL {
-        let end = start + width(view.title());
+    for &view in View::shown(assistant_enabled) {
+        let end = start + width(tab_title(view, compact));
         if offset >= start && offset < end {
             return Some(view);
         }
-        start = end + TAB_GAP;
+        start = end + if compact { 1 } else { 3 };
     }
     None
 }
 
 /// What every view of the panel starts with: the tab bar (the view shown lit and underlined) and
 /// a rule under it, inside a one-cell margin. `room` is the width left for text.
-pub fn head(ctx: &Ctx, view: View, room: usize) -> Vec<Row> {
-    let gap = format!(" {} ", ctx.g.separator);
+pub fn head(ctx: &Ctx, view: View, room: usize, assistant_enabled: bool) -> Vec<Row> {
+    let compact = compact_tabs(room, assistant_enabled);
+    let gap = if compact {
+        " ".to_string()
+    } else {
+        format!(" {} ", ctx.g.separator)
+    };
     let mut bar: Row = Vec::new();
     let (mut before, mut lit) = (0, 0);
-    for (i, tab) in View::ALL.iter().enumerate() {
-        let title = tab.title();
+    for (i, &tab) in View::shown(assistant_enabled).iter().enumerate() {
+        let title = tab_title(tab, compact);
         if i > 0 {
             bar.push(sp(gap.clone(), ctx.dim()));
         }
-        if *tab == view {
+        if tab == view {
             lit = width(title);
         } else if lit == 0 {
             before += width(title) + width(&gap);
         }
         bar.push(sp(
             title,
-            if *tab == view {
+            if tab == view {
                 ctx.accent().add_modifier(Modifier::BOLD)
             } else {
                 ctx.dim()
@@ -765,6 +793,7 @@ pub mod scenes {
             now_ms: ms(now_sec),
             tick: 0,
             animations: false,
+            assistant_enabled: false,
             pinned: None,
             online: true,
             scroll: None,
@@ -934,8 +963,8 @@ mod tests {
     #[test]
     fn every_tab_lights_its_own_title_and_the_bar_fits_the_narrowest_panel() {
         let ctx = Ctx::new(&LAVENDER, &UNICODE, 0, false);
-        for view in View::ALL {
-            let rows = head(&ctx, view, 33);
+        for &view in View::shown(false) {
+            let rows = head(&ctx, view, 33, false);
             let bar: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
             let rule: String = rows[1].iter().map(|s| s.content.as_ref()).collect();
             assert_eq!(bar, " Workflow │ Agents │ Savvy │ Files");
@@ -951,6 +980,23 @@ mod tests {
     }
 
     #[test]
+    fn assistant_tab_requires_capability_and_fits_the_narrow_panel() {
+        let ctx = Ctx::new(&LAVENDER, &UNICODE, 0, false);
+        for enabled in [false, true] {
+            let rows = head(&ctx, View::Files, 33, enabled);
+            assert_eq!(
+                rows[0]
+                    .iter()
+                    .any(|span| span.content == View::Assistant.title()),
+                enabled
+            );
+        }
+        assert_eq!(tab_at(24, 33, true), Some(View::Assistant));
+        assert_eq!(tab_at(36, 50, false), None);
+        assert_eq!(tab_at(36, 50, true), Some(View::Assistant));
+    }
+
+    #[test]
     fn a_click_lands_on_the_title_under_it_and_the_gaps_are_no_tab() {
         let title_starts = [
             (0, View::Workflow),
@@ -959,15 +1005,18 @@ mod tests {
             (28, View::Files),
         ];
         for (start, view) in title_starts {
-            assert_eq!(tab_at(start), Some(view));
-            assert_eq!(tab_at(start + width(view.title()) - 1), Some(view));
+            assert_eq!(tab_at(start, 33, false), Some(view));
             assert_eq!(
-                tab_at(start + width(view.title())),
+                tab_at(start + width(view.title()) - 1, 33, false),
+                Some(view)
+            );
+            assert_eq!(
+                tab_at(start + width(view.title()), 33, false),
                 None,
                 "the gap after {view:?}"
             );
         }
-        assert_eq!(tab_at(33), None);
-        assert_eq!(tab_at(500), None);
+        assert_eq!(tab_at(33, 33, false), None);
+        assert_eq!(tab_at(500, 33, false), None);
     }
 }

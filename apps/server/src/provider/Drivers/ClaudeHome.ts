@@ -1,20 +1,21 @@
 import * as NodeOS from "node:os";
 
-import type { ClaudeSettings } from "@t3tools/contracts";
+import { ClaudeSettings, type ProviderInstanceEnvironment } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { expandHomePath } from "../../pathExpansion.ts";
+import { makeProviderProcessEnvironment } from "../ProviderInstanceEnvironment.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
+const decodeUnknownClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
 /**
  * Resolve the Claude config directory the CLI would use: the instance's
  * `homePath` (exported as `CLAUDE_CONFIG_DIR`), then an inherited
- * `CLAUDE_CONFIG_DIR`, then Claude's default `~/.claude`. Empty must not
- * fall back to bare `$HOME` — that leftover from the old HOME override
- * produced a different continuation group than an explicit `~/.claude`.
+ * `CLAUDE_CONFIG_DIR`, then Claude's default `~/.claude`.
  */
 export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function* (
   config: Pick<ClaudeSettings, "homePath">,
@@ -31,6 +32,29 @@ export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function
     return path.resolve(inherited);
   }
   return path.resolve(path.join(NodeOS.homedir(), ".claude"));
+});
+
+/**
+ * Every listed Claude instance's config dir, resolved the way that instance launches Claude:
+ * its own variables can set `CLAUDE_CONFIG_DIR` as well as its `homePath`. An entry whose
+ * config does not decode is skipped.
+ */
+export const resolveClaudeConfigDirs = Effect.fn("resolveClaudeConfigDirs")(function* (
+  instances: ReadonlyArray<{
+    readonly config?: unknown;
+    readonly environment?: ProviderInstanceEnvironment | undefined;
+  }>,
+  baseEnv: NodeJS.ProcessEnv,
+): Effect.fn.Return<ReadonlyArray<string>, never, Path.Path> {
+  const dirs = yield* Effect.forEach(instances, (entry) =>
+    Effect.try(() => decodeUnknownClaudeSettings(entry.config ?? {})).pipe(
+      Effect.flatMap((config) =>
+        resolveClaudeHomePath(config, makeProviderProcessEnvironment(entry.environment, baseEnv)),
+      ),
+      Effect.option,
+    ),
+  );
+  return dirs.flatMap((dir) => (Option.isSome(dir) ? [dir.value] : []));
 });
 
 export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function* (
@@ -53,15 +77,8 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   };
 });
 
-export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationGroupKey")(
-  function* (
-    config: Pick<ClaudeSettings, "homePath">,
-    environment?: NodeJS.ProcessEnv,
-  ): Effect.fn.Return<string, never, Path.Path> {
-    const resolvedHomePath = yield* resolveClaudeHomePath(config, environment);
-    return `claude:home:${resolvedHomePath}`;
-  },
-);
+/** Claude accounts can share session context by migrating their transcripts. */
+export const makeClaudeContinuationGroupKey = () => Effect.succeed("claude:shared");
 
 export const makeClaudeCapabilitiesCacheKey = Effect.fn("makeClaudeCapabilitiesCacheKey")(
   function* (

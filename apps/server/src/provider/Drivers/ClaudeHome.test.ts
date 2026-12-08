@@ -2,19 +2,47 @@ import * as NodeOS from "node:os";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { ProviderInstanceEnvironment } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import {
   claudeSignedOutMessage,
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
+  resolveClaudeConfigDirs,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 
+const decodeEnvironment = Schema.decodeUnknownSync(ProviderInstanceEnvironment);
+
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
+    it.effect("finds each account's dir from its homePath or its own CLAUDE_CONFIG_DIR", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const dirs = yield* resolveClaudeConfigDirs(
+          [
+            { config: {} },
+            { config: { homePath: "/accounts/a" } },
+            {
+              config: {},
+              environment: decodeEnvironment([{ name: "CLAUDE_CONFIG_DIR", value: "/accounts/b" }]),
+            },
+            { config: { homePath: 42 } },
+          ],
+          { CLAUDE_CONFIG_DIR: "/accounts/default" },
+        );
+        expect(dirs).toEqual([
+          path.resolve("/accounts/default"),
+          path.resolve("/accounts/a"),
+          path.resolve("/accounts/b"),
+        ]);
+      }),
+    );
+
     it.effect("treats empty, ~/.claude, and the expanded default as the same Claude home", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -25,26 +53,28 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         expect(yield* resolveClaudeHomePath({ homePath: resolved })).toBe(resolved);
         expect(yield* makeClaudeEnvironment({ homePath: "" })).toBe(process.env);
 
-        const key = `claude:home:${resolved}`;
-        expect(yield* makeClaudeContinuationGroupKey({ homePath: "" })).toBe(key);
-        expect(yield* makeClaudeContinuationGroupKey({ homePath: "~/.claude" })).toBe(key);
-        expect(yield* makeClaudeContinuationGroupKey({ homePath: resolved })).toBe(key);
+        const key = "claude:shared";
+        expect(yield* makeClaudeContinuationGroupKey()).toBe(key);
+        expect(yield* makeClaudeContinuationGroupKey()).toBe(key);
+        expect(yield* makeClaudeContinuationGroupKey()).toBe(key);
       }),
     );
 
-    it.effect("resolves configured Claude HOME and stamps continuation/cache keys with it", () =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const homePath = "~/.claude-work";
-        const resolved = path.resolve(NodeOS.homedir(), ".claude-work");
+    it.effect(
+      "resolves configured Claude HOME and keeps continuation shared and separates the cache",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const homePath = "~/.claude-work";
+          const resolved = path.resolve(NodeOS.homedir(), ".claude-work");
 
-        expect(yield* resolveClaudeHomePath({ homePath })).toBe(resolved);
-        expect((yield* makeClaudeEnvironment({ homePath })).CLAUDE_CONFIG_DIR).toBe(resolved);
-        expect(yield* makeClaudeContinuationGroupKey({ homePath })).toBe(`claude:home:${resolved}`);
-        expect(yield* makeClaudeCapabilitiesCacheKey({ binaryPath: "claude", homePath })).toBe(
-          `claude\0${resolved}\0`,
-        );
-      }),
+          expect(yield* resolveClaudeHomePath({ homePath })).toBe(resolved);
+          expect((yield* makeClaudeEnvironment({ homePath })).CLAUDE_CONFIG_DIR).toBe(resolved);
+          expect(yield* makeClaudeContinuationGroupKey()).toBe("claude:shared");
+          expect(yield* makeClaudeCapabilitiesCacheKey({ binaryPath: "claude", homePath })).toBe(
+            `claude\0${resolved}\0`,
+          );
+        }),
     );
 
     it.effect("uses inherited CLAUDE_CONFIG_DIR when homePath is empty", () =>
@@ -54,9 +84,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         const environment = { CLAUDE_CONFIG_DIR: inherited };
 
         expect(yield* resolveClaudeHomePath({ homePath: "" }, environment)).toBe(inherited);
-        expect(yield* makeClaudeContinuationGroupKey({ homePath: "" }, environment)).toBe(
-          `claude:home:${inherited}`,
-        );
+        expect(yield* makeClaudeContinuationGroupKey()).toBe("claude:shared");
 
         const explicit = path.resolve(NodeOS.homedir(), ".claude-work");
         expect(yield* resolveClaudeHomePath({ homePath: "~/.claude-work" }, environment)).toBe(

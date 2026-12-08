@@ -994,7 +994,7 @@ pub fn lines(
 ) -> Vec<Line<'static>> {
     let ctx = Ctx::new(th, sym, input.tick, input.animations);
     let room = width.saturating_sub(2).max(8);
-    let mut out = head(&ctx, View::Savvy, room);
+    let mut out = head(&ctx, View::Savvy, room, input.assistant_enabled);
     if !input.online {
         out.push(margin(clip(
             vec![sp(

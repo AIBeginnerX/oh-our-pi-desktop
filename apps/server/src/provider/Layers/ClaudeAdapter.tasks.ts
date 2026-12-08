@@ -37,6 +37,7 @@ export function readClaudeResumeState(resumeCursor: unknown): ClaudeResumeState 
     threadId?: unknown;
     resume?: unknown;
     sessionId?: unknown;
+    configDir?: unknown;
     resumeSessionAt?: unknown;
     turnCount?: unknown;
     turnStartMessageIds?: unknown;
@@ -66,6 +67,9 @@ export function readClaudeResumeState(resumeCursor: unknown): ClaudeResumeState 
   return {
     ...(threadId ? { threadId } : {}),
     ...(resume ? { resume } : {}),
+    ...(typeof cursor.configDir === "string" && cursor.configDir
+      ? { configDir: cursor.configDir }
+      : {}),
     ...(resumeSessionAt ? { resumeSessionAt } : {}),
     ...(turnStartMessageIds ? { turnStartMessageIds } : {}),
     ...(turnCountValue !== undefined && Number.isInteger(turnCountValue) && turnCountValue >= 0

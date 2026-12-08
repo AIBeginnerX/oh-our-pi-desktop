@@ -1,4 +1,5 @@
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
@@ -10,6 +11,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Headers from "effect/unstable/http/Headers";
 import { Rpc, RpcGroup, RpcMessage, RpcSchema, RpcServer } from "effect/unstable/rpc";
@@ -76,6 +78,46 @@ describe("RPC authorization scopes", () => {
         }
       }
     }).pipe(Effect.scoped, Effect.provide(layer));
+  });
+
+  it("separates inbox reads, panel actions, and credential management", () => {
+    const expected = {
+      "assistantInbox.status": AuthOrchestrationReadScope,
+      "assistantInbox.subscribe": AuthOrchestrationReadScope,
+      "assistantInbox.accounts.list": AuthOrchestrationReadScope,
+      "assistantInbox.send": AuthOrchestrationOperateScope,
+      "assistantInbox.answer": AuthOrchestrationOperateScope,
+      "assistantInbox.cancel": AuthOrchestrationOperateScope,
+      "assistantInbox.accounts.add": AuthAccessWriteScope,
+      "assistantInbox.accounts.remove": AuthAccessWriteScope,
+      "assistantInbox.accounts.setDefault": AuthAccessWriteScope,
+      "assistantInbox.accounts.loginStart": AuthAccessWriteScope,
+      "assistantInbox.accounts.loginFinish": AuthAccessWriteScope,
+      "assistantInbox.accounts.logout": AuthAccessWriteScope,
+    };
+    expect(
+      Object.fromEntries(
+        [...WsRpcGroup.requests.keys()]
+          .filter((tag) => tag.startsWith("assistantInbox."))
+          .map((tag) => [tag, requiredScopeForRpcMethod(tag)]),
+      ),
+    ).toEqual(expected);
+  });
+
+  it("uses a fixed wire defect for malformed secret-bearing inbox requests", () => {
+    for (const method of [
+      WS_METHODS.assistantInboxAnswer,
+      WS_METHODS.assistantInboxAccountsLoginStart,
+      WS_METHODS.assistantInboxAccountsLoginFinish,
+    ]) {
+      const rpc = WsRpcGroup.requests.get(method)!;
+      // RpcGroup erases the concrete schema. These defect codecs use no services.
+      const defect = rpc.defectSchema as Schema.Codec<unknown>;
+      const encode = Schema.encodeUnknownSync(Schema.toCodecJson(defect));
+      expect(encode("Invalid payload containing submitted input")).toBe(
+        "Invalid assistant inbox request.",
+      );
+    }
   });
 
   it("authorizes background policy reporting and observation deliberately", () => {

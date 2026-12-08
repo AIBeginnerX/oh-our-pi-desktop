@@ -3,6 +3,7 @@ import {
   EventId,
   MessageId,
   ORCHESTRATION_WS_METHODS,
+  OrchestrationGetSnapshotError,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -138,6 +139,7 @@ function awaitThreadState(
 
 const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (options?: {
   readonly onStreamFailure?: Effect.Effect<void>;
+  readonly subscriptionError?: OrchestrationGetSnapshotError;
   readonly cached?: OrchestrationThread;
   readonly httpSnapshot?: Option.Option<OrchestrationThreadDetailSnapshot>;
   readonly completionMarker?: boolean;
@@ -147,6 +149,8 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   readonly removeThread?: Persistence.EnvironmentCacheStore["Service"]["removeThread"];
 }) {
   const inputs = yield* Queue.unbounded<TestThreadInput>();
+  const shell = yield* SubscriptionRef.make<{ id: ThreadId } | null>(null);
+  const subscriptionError = yield* Ref.make(options?.subscriptionError);
   const observed = yield* Queue.unbounded<EnvironmentThreadState>();
   const latest = yield* Ref.make<EnvironmentThreadState>(EMPTY_ENVIRONMENT_THREAD_STATE);
   const stateChangeCount = yield* Ref.make(0);
@@ -188,8 +192,9 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
         Ref.updateAndGet(subscriptionCount, (count) => count + 1).pipe(
           Effect.andThen(Ref.set(lastSubscribeAfterSequence, input.afterSequence)),
           Effect.andThen(Ref.set(lastRequestCompletionMarker, input.requestCompletionMarker)),
-          Effect.as(
-            streamFrom(inputs).pipe(
+          Effect.andThen(Ref.get(subscriptionError)),
+          Effect.map((error) =>
+            (error === undefined ? streamFrom(inputs) : Stream.fail(error)).pipe(
               Stream.filter(
                 (item) =>
                   item.kind !== "event" ||
@@ -260,7 +265,10 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     clearVcsRefs: () => Effect.void,
     clear: () => Effect.void,
   });
-  const threadState = yield* makeEnvironmentThreadState(THREAD_ID, options?.resumeCache).pipe(
+  const threadState = yield* makeEnvironmentThreadState(THREAD_ID, options?.resumeCache, {
+    read: SubscriptionRef.get(shell),
+    changes: SubscriptionRef.changes(shell),
+  }).pipe(
     Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     Effect.provideService(Persistence.EnvironmentCacheStore, cache),
     Effect.provideService(ThreadSnapshotLoader, snapshotLoader),
@@ -282,6 +290,8 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   return {
     threadState,
     inputs,
+    shell,
+    subscriptionError,
     observed,
     latest,
     stateChangeCount,
@@ -929,24 +939,54 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("waits for the shell before retrying a missing thread", () =>
+    Effect.gen(function* () {
+      // The empty HTTP result leaves existence to the socket subscription.
+      const harness = yield* makeHarness({
+        subscriptionError: new OrchestrationGetSnapshotError({
+          message: `Thread ${THREAD_ID} was not found`,
+          cause: THREAD_ID,
+        }),
+      });
+      const result = yield* awaitThreadState(
+        harness.observed,
+        (state) => state.status === "deleted" || Option.isSome(state.error),
+      );
+
+      yield* TestClock.adjust("1 second");
+      yield* harness.replaceSession;
+      yield* TestClock.adjust(0);
+      expect(yield* Ref.get(harness.loaderCalls)).toBe(1);
+      expect(yield* Ref.get(harness.subscriptionCount)).toBe(1);
+      expect(result.status).toBe("deleted");
+      expect(Option.isNone(result.error)).toBe(true);
+
+      yield* Ref.set(harness.subscriptionError, undefined);
+      yield* Queue.offer(harness.inputs, snapshot(BASE_THREAD));
+      yield* SubscriptionRef.set(harness.shell, { id: THREAD_ID });
+      yield* TestClock.adjust(0);
+      expect(yield* Ref.get(harness.subscriptionCount)).toBe(2);
+      const live = yield* awaitThreadState(harness.observed, (state) => state.status === "live");
+      expect(Option.getOrThrow(live.data)).toEqual(BASE_THREAD);
+    }),
+  );
+
   it.effect("recovers from a transient domain failure without replacing the session", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
-      yield* Queue.offer(harness.inputs, new Error("thread not found yet"));
+      const error = new OrchestrationGetSnapshotError({
+        message: `Failed to load thread ${THREAD_ID}`,
+        cause: new Error("Temporary database failure"),
+      });
+      yield* Queue.offer(harness.inputs, error);
 
       const failed = yield* awaitThreadState(harness.observed, (value) =>
         Option.isSome(value.error),
       );
-      expect(Option.getOrThrow(failed.error)).toBe("thread not found yet");
+      expect(Option.getOrThrow(failed.error)).toBe(error.message);
       expect(yield* Ref.get(harness.subscriptionCount)).toBe(1);
 
       yield* TestClock.adjust("250 millis");
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if ((yield* Ref.get(harness.subscriptionCount)) >= 2) {
-          break;
-        }
-        yield* Effect.yieldNow;
-      }
       yield* Queue.offer(
         harness.inputs,
         snapshot({

@@ -64,7 +64,7 @@ struct Inner {
     closed: watch::Sender<Option<String>>,
 }
 
-struct PendingCall {
+pub(crate) struct PendingCall {
     rpc: Rpc,
     id: String,
 }
@@ -83,13 +83,13 @@ pub struct Rpc {
 /// A live subscription. Dropping it tells the server to stop sending.
 pub struct RpcStream {
     pub rx: mpsc::UnboundedReceiver<StreamMsg>,
-    id: String,
-    rpc: Rpc,
+    pending: PendingCall,
 }
 
-impl Drop for RpcStream {
-    fn drop(&mut self) {
-        self.rpc.interrupt_pending(&self.id);
+impl RpcStream {
+    /// Lets an owner retain the subscription while another task reads its messages.
+    pub(crate) fn into_parts(self) -> (PendingCall, mpsc::UnboundedReceiver<StreamMsg>) {
+        (self.pending, self.rx)
     }
 }
 
@@ -303,8 +303,10 @@ impl Rpc {
         }
         RpcStream {
             rx,
-            id,
-            rpc: self.clone(),
+            pending: PendingCall {
+                id,
+                rpc: self.clone(),
+            },
         }
     }
 

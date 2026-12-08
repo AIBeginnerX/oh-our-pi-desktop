@@ -22,7 +22,7 @@ import {
   threadPullRequestKeysEqual,
 } from "@t3tools/shared/threadPullRequests";
 import { LIMIT_RESUME_ACTIVITY } from "@t3tools/shared/limitResume";
-import { isCrewMemberThread } from "@t3tools/shared/crew";
+import { isCrewMemberThread, isCrewThreadTitle } from "@t3tools/shared/crew";
 import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
 import { canonicalizeProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
 import * as DateTime from "effect/DateTime";
@@ -48,6 +48,10 @@ import {
   requireThreadAbsent,
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
+import {
+  ASSISTANT_WAKE_COMMAND_PREFIX,
+  ASSISTANT_WAKE_MESSAGE_PREFIX,
+} from "../assistantInbox/wakeIdentity.ts";
 import { projectEvent } from "./projector.ts";
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
@@ -1562,11 +1566,28 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       const resume = command.limitResume;
+      const accountSwitch = resume?.switchAccount;
       if (resume) {
         const latest = targetThread.latestTurn;
         if (
           latest?.state !== "error" ||
           latest.turnId !== resume.turnId ||
+          (accountSwitch !== undefined &&
+            (targetThread.archivedAt !== null ||
+              isCrewThreadTitle(targetThread.title) ||
+              isCrewMemberThread(targetThread) ||
+              targetThread.modelSelection.instanceId !== accountSwitch.fromInstanceId ||
+              command.modelSelection?.instanceId !== accountSwitch.toInstanceId ||
+              accountSwitch.fromInstanceId === accountSwitch.toInstanceId ||
+              targetThread.activities.some(
+                (activity) =>
+                  activity.turnId === resume.turnId &&
+                  activity.kind === LIMIT_RESUME_ACTIVITY.resumed,
+              ))) ||
+          targetThread.activities.some(
+            (activity) =>
+              activity.turnId === resume.turnId && activity.kind === LIMIT_RESUME_ACTIVITY.switched,
+          ) ||
           isThreadRunning(targetThread) ||
           openRequests(targetThread).size > 0 ||
           hasQueuedTurnStartForThread(targetThread, yield* nowIso) ||
@@ -1582,12 +1603,23 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           });
         }
       }
-      // Recheck the target after the MCP handler's durable pending-turn lookup.
+      const assistantWake =
+        command.message.messageId.startsWith(ASSISTANT_WAKE_MESSAGE_PREFIX) &&
+        command.commandId === `${ASSISTANT_WAKE_COMMAND_PREFIX}${command.message.messageId}`;
+      if (assistantWake) {
+        yield* requireThreadNotArchived({ readModel, command, threadId: command.threadId });
+      }
+      // Recheck after the reactor or MCP handler's durable pending-turn lookup.
       if (
-        command.commandId === `${THREAD_MESSAGE_COMMAND_PREFIX}${command.message.messageId}` &&
+        (assistantWake ||
+          command.commandId === `${THREAD_MESSAGE_COMMAND_PREFIX}${command.message.messageId}`) &&
         (isThreadRunning(targetThread) ||
           openRequests(targetThread).size > 0 ||
-          hasQueuedTurnStartForThread(targetThread, yield* nowIso))
+          hasQueuedTurnStartForThread(targetThread, yield* nowIso) ||
+          (assistantWake &&
+            (isCrewMemberThread(targetThread) ||
+              command.runtimeMode !== targetThread.runtimeMode ||
+              command.interactionMode !== targetThread.interactionMode)))
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -1725,7 +1757,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      if (resume?.resetsAt !== undefined) {
+      if (resume && (accountSwitch || resume.resetsAt !== undefined)) {
         const base = yield* withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
@@ -1740,13 +1772,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             activity: {
               id: base.eventId,
               tone: "info",
-              kind: LIMIT_RESUME_ACTIVITY.resumed,
-              summary: "Continuing after the usage limit reset",
+              kind: accountSwitch ? LIMIT_RESUME_ACTIVITY.switched : LIMIT_RESUME_ACTIVITY.resumed,
+              summary: accountSwitch
+                ? `Switched to ${accountSwitch.displayName} after the usage limit`
+                : "Continuing after the usage limit reset",
               turnId: resume.turnId,
               createdAt: command.createdAt,
               payload: {
                 turnId: resume.turnId,
-                resetsAt: resume.resetsAt,
+                ...(accountSwitch
+                  ? {
+                      fromInstanceId: accountSwitch.fromInstanceId,
+                      toInstanceId: accountSwitch.toInstanceId,
+                    }
+                  : { resetsAt: resume.resetsAt }),
                 messageId: command.message.messageId,
               },
             },

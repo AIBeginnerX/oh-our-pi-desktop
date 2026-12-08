@@ -15,6 +15,9 @@ import { McpProtocol, McpSchema, McpServer, Tool } from "effect/unstable/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { McpCapabilityUnavailableError, PreviewAutomationError } from "@t3tools/contracts";
 
+import { AssistantInbox } from "../assistantInbox/AssistantInbox.ts";
+import { AssistantInboxToolkitHandlersLive } from "./toolkits/assistantInbox/handlers.ts";
+import { AssistantInboxToolkit } from "./toolkits/assistantInbox/tools.ts";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
@@ -749,6 +752,18 @@ const ThreadsToolkitRegistrationLive = McpServer.toolkit(ThreadsToolkit).pipe(
   Layer.provide(ProjectionTurnRepositoryLive),
 );
 
+export const AssistantInboxToolkitRegistrationLive = Layer.unwrap(
+  Effect.gen(function* () {
+    const inbox = yield* Effect.serviceOption(AssistantInbox);
+    if (Option.isNone(inbox) || !inbox.value.enabled) return Layer.empty;
+    return McpServer.toolkit(AssistantInboxToolkit).pipe(
+      Layer.provide(AssistantInboxToolkitHandlersLive),
+      Layer.provide(ProjectionTurnRepositoryLive),
+      Layer.provide(Layer.succeed(AssistantInbox, inbox.value)),
+    );
+  }),
+);
+
 export const OutsideToolkitRegistrationLive = McpServer.toolkit(OutsideToolkit).pipe(
   Layer.provide(OutsideToolkitHandlersLive),
   Layer.provide(ProjectionTurnRepositoryLive),
@@ -784,7 +799,13 @@ export const layer = thenRegisterToolkit(
         MemoryToolkitRegistrationLive,
         thenRegisterToolkit(
           ThreadsToolkitRegistrationLive,
-          thenRegisterToolkit(OutsideToolkitRegistrationLive, DeviceToolkitRegistrationLive),
+          thenRegisterToolkit(
+            OutsideToolkitRegistrationLive,
+            thenRegisterToolkit(
+              DeviceToolkitRegistrationLive,
+              AssistantInboxToolkitRegistrationLive,
+            ),
+          ),
         ),
       ),
     ),

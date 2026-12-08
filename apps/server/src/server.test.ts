@@ -139,6 +139,7 @@ const encodeTestJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unk
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
+import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { upstreamsLayer as GatewayUpstreamsLayer } from "./gateway/Gateway.ts";
 import {
@@ -1391,6 +1392,12 @@ const buildAppUnderTest = (options?: {
               currentReadiness: () => Effect.succeed(null),
               sessionsForThread: () => Effect.succeed([]),
               ...options?.layers?.deviceService,
+            }),
+            // Off, as on a host without a connector registry.
+            Layer.mock(AssistantInbox)({
+              enabled: false,
+              autoWakeEnabled: () => false,
+              repository: {} as AssistantInbox["Service"]["repository"],
             }),
             GatewayUpstreamsLayer.pipe(Layer.provide(FetchHttpClient.layer)),
           ),

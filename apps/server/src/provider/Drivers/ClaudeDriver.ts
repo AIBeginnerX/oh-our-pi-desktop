@@ -22,6 +22,7 @@ import * as Duration from "effect/Duration";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/unstable/http";
@@ -51,6 +52,10 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "../ProviderDriver.ts";
+import {
+  AccountSwitchProbe,
+  type AccountSwitchProbeInput,
+} from "../Services/AccountSwitchProbe.ts";
 import { withInstanceIdentity } from "./instanceIdentity.ts";
 import { makeProviderProcessEnvironment } from "../ProviderInstanceEnvironment.ts";
 import { makeUsageLookupCache } from "../providerUsageLimits.ts";
@@ -70,6 +75,7 @@ import {
 import {
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
+  resolveClaudeConfigDirs,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { discoverClaudeSkills } from "./ClaudeSkills.ts";
@@ -142,6 +148,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       const httpClient = yield* HttpClient.HttpClient;
       const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
       const serverSettings = yield* ServerSettingsService;
+      const switchProbe = yield* Effect.serviceOption(AccountSwitchProbe);
       const eventLoggers = yield* ProviderEventLoggers;
       const modelManifest = yield* ModelManifest.ModelManifest;
       const modelCatalog = modelManifest.current.pipe(Effect.map(resolveClaudeModelCatalog));
@@ -168,10 +175,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
           Effect.provideService(Path.Path, path),
         ),
       );
-      const continuationGroupKey = yield* makeClaudeContinuationGroupKey(
-        effectiveConfig,
-        processEnv,
-      );
+      const continuationGroupKey = yield* makeClaudeContinuationGroupKey();
       const configDir = yield* resolveClaudeHomePath(effectiveConfig, processEnv);
       const accountConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(
         effectiveConfig.homePath.trim() || processEnv.CLAUDE_CONFIG_DIR?.trim()
@@ -195,6 +199,25 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         modelCatalog,
         scopedLimitNames,
         agentInstructions: makeAgentInstructionsReader(serverSettings),
+        claudeConfigDirs: serverSettings.getSettings.pipe(
+          Effect.flatMap((settings) =>
+            resolveClaudeConfigDirs(
+              [
+                { config: settings.providers.claudeAgent },
+                ...Object.values(settings.providerInstances).filter(
+                  (entry) => entry.driver === DRIVER_KIND,
+                ),
+              ],
+              process.env,
+            ),
+          ),
+          Effect.provideService(Path.Path, path),
+          Effect.orElseSucceed((): ReadonlyArray<string> => []),
+        ),
+        endLimitedTurn: (input: Omit<AccountSwitchProbeInput, "instanceId">) =>
+          Option.isSome(switchProbe)
+            ? switchProbe.value.canSwitch({ ...input, instanceId })
+            : Effect.succeed(false),
         promptSuggestionsEnabled: serverSettings.getSettings.pipe(
           Effect.map((settings) => settings.claudePromptSuggestionsEnabled),
           Effect.orElseSucceed(() => false),

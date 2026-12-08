@@ -115,6 +115,9 @@ fn items(app: &App) -> Vec<&'static Command> {
     match app.input.slash_query() {
         Some(word) if app.composer.slash.dismissed.as_ref() != Some(&word) => {
             slash::matches(slash::COMMANDS, &word)
+                .into_iter()
+                .filter(|command| app.assistant_enabled || command.name != "assistant")
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -671,6 +674,7 @@ mod tests {
     fn a_slash_opens_the_list_above_the_box_and_typing_filters_it() {
         let mut app = app();
         type_text(&mut app, "/");
+        let count = items(&app).len();
         let rows = screen(&app, 100, 30);
         let (title, composer) = (row_of(&rows, "Commands"), row_of(&rows, " Message "));
         assert!(title < composer);
@@ -683,7 +687,7 @@ mod tests {
                 && rows[title + 1].contains("Choose the model")
         );
         assert!(
-            rows[title].contains(&format!("1/{}", slash::COMMANDS.len())),
+            rows[title].contains(&format!("1/{count}")),
             "a long list says where it is: {}",
             rows[title]
         );
@@ -697,15 +701,25 @@ mod tests {
     }
 
     #[test]
+    fn assistant_command_is_listed_only_when_the_inbox_is_enabled() {
+        let mut app = app();
+        type_text(&mut app, "/assistant");
+        assert!(items(&app).is_empty());
+        app.assistant_enabled = true;
+        assert_eq!(items(&app)[0].name, "assistant");
+    }
+
+    #[test]
     fn the_list_is_clipped_and_scrolls_with_the_highlight() {
         let mut app = app();
         type_text(&mut app, "/");
+        let count = items(&app).len();
         for _ in 0..9 {
             key(&mut app, KeyCode::Down);
         }
         let rows = screen(&app, 100, 30);
         let title = row_of(&rows, "Commands");
-        assert!(rows[title].contains(&format!("10/{}", slash::COMMANDS.len())));
+        assert!(rows[title].contains(&format!("10/{count}")));
         let last = row_of(&rows, " Message ") - 2;
         assert!(rows[last].contains("/provider"), "{}", rows[last]);
         assert!(
@@ -713,7 +727,7 @@ mod tests {
             "the first rows scrolled away"
         );
         // wrapping round, and a short screen leaves the list what room there is
-        for _ in 9..slash::COMMANDS.len() {
+        for _ in 9..count {
             key(&mut app, KeyCode::Down);
         }
         assert_eq!(highlighted(&app).unwrap().name, "model");

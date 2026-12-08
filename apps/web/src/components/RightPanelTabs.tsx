@@ -128,6 +128,7 @@ interface RightPanelTabsProps {
   onAddAgents: () => void;
   onAddWorkflows: () => void;
   onAddDevice: () => void;
+  onAddAssistant?: (() => void) | undefined;
   onAddChat?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
@@ -320,6 +321,23 @@ function SurfaceMenuItem(props: {
   return <DisabledReasonTooltip reason={props.disabledReason} trigger={item} />;
 }
 
+function assistantLauncherActions(t: ReturnType<typeof useT>, onClick: (() => void) | undefined) {
+  return onClick
+    ? [
+        {
+          label: t("Assistant inbox"),
+          description: t("Read and reply to assistant messages."),
+          icon: MessagesSquare,
+          shortcut: "",
+          available: true,
+          disabledReason: "",
+          onClick,
+          badgeCount: 0,
+        },
+      ]
+    : [];
+}
+
 function chatLauncherActions(t: ReturnType<typeof useT>, onClick: (() => void) | undefined) {
   return onClick
     ? ([
@@ -356,6 +374,7 @@ function RightPanelEmptyState(props: {
   onAddAgents: () => void;
   onAddWorkflows: () => void;
   onAddDevice: () => void;
+  onAddAssistant?: (() => void) | undefined;
   onAddChat?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
@@ -463,6 +482,7 @@ function RightPanelEmptyState(props: {
       onClick: props.onAddDevice,
       badgeCount: 0,
     },
+    ...assistantLauncherActions(t, props.onAddAssistant),
     ...chatLauncherActions(t, props.onAddChat),
   ] as const;
 
@@ -693,6 +713,8 @@ function surfaceTitle(
       return "Workflows";
     case "chat":
       return t("Chat beside");
+    case "assistant":
+      return t("Assistant inbox");
     case "device":
       return surface.title ?? surface.target?.name ?? "Device";
     case "preview": {
@@ -782,6 +804,8 @@ function SurfaceIcon({
     case "workflows":
       return <Workflow className="size-3 shrink-0" />;
     case "chat":
+      return <MessagesSquare className="size-3 shrink-0" />;
+    case "assistant":
       return <MessagesSquare className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
@@ -1038,6 +1062,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       disabledReason: SURFACE_DISABLED_REASONS.device,
       onClick: props.onAddDevice,
     },
+    ...assistantLauncherActions(t, props.onAddAssistant),
     ...chatLauncherActions(t, props.onAddChat),
   ] as const;
 
@@ -1548,6 +1573,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             onAddAgents={props.onAddAgents}
             onAddWorkflows={props.onAddWorkflows}
             onAddDevice={props.onAddDevice}
+            onAddAssistant={props.onAddAssistant}
             onAddChat={props.onAddChat}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}

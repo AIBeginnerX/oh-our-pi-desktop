@@ -15,7 +15,7 @@ use serde_json::Value;
 
 impl App {
     fn flip_side(&mut self) {
-        self.side_view = self.side_view.next();
+        self.side_view = self.side_view.next(self.assistant_enabled);
     }
 
     /// A click on a title of the panel's tab bar shows that view.
@@ -27,7 +27,11 @@ impl App {
         }
         let offset = usize::from(column.saturating_sub(rect.x + 2));
         if column >= rect.x + 2
-            && let Some(view) = crate::panels_common::tab_at(offset)
+            && let Some(view) = crate::panels_common::tab_at(
+                offset,
+                usize::from(rect.width.saturating_sub(3)),
+                self.assistant_enabled,
+            )
         {
             self.side_view = Side::of(view);
             self.panel_scroll.set(0);
