@@ -11,10 +11,13 @@ export function classifyInboxSendResult(
     | { readonly _tag: "Success"; readonly value: { readonly result: SendStatus } }
     | { readonly _tag: "Failure"; readonly cause: Cause.Cause<unknown> },
 ): SendStatus {
-  if (result._tag === "Success") return result.value.result;
+  return result._tag === "Success" ? result.value.result : classifyInboxSendFailure(result.cause);
+}
+
+export function classifyInboxSendFailure(cause: Cause.Cause<unknown>) {
   // Only a server-declared rejection proves it is safe to restore the draft.
-  return result.cause.reasons.length > 0 &&
-    result.cause.reasons.every(
+  return cause.reasons.length > 0 &&
+    cause.reasons.every(
       (reason) =>
         Cause.isFailReason(reason) &&
         (isInboxRefusal(reason.error) || isAuthorizationRefusal(reason.error)),

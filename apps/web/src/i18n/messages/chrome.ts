@@ -15,12 +15,21 @@ export const CHROME_MESSAGES: MessageCatalog = {
     es: "No se pudo guardar la vista de la conversación",
   },
   Settings: { ko: "설정", ja: "設定", "zh-CN": "设置", es: "Configuración" },
-  "Mobile connections are off. Allowing them lets paired phones reach this computer over your network. OOP will restart once.":
+  "Mobile connections are off. Allowing them lets paired phones reach this computer through a relay or Tailscale Serve. OOP will restart once.":
     {
-      ko: "모바일 연결이 꺼져 있습니다. 허용하면 페어링된 휴대폰이 네트워크를 통해 이 컴퓨터에 접속할 수 있습니다. OOP가 한 번 재시작됩니다.",
-      ja: "モバイル接続はオフです。許可すると、ペアリング済みのスマートフォンがネットワーク経由でこのコンピューターに接続できます。OOPが一度再起動します。",
-      "zh-CN": "手机连接已关闭。允许后，已配对的手机可以通过网络访问此计算机。OOP 将重启一次。",
-      es: "Las conexiones móviles están desactivadas. Al permitirlas, los teléfonos vinculados podrán acceder a este equipo por la red. OOP se reiniciará una vez.",
+      ko: "모바일 연결이 꺼져 있습니다. 허용하면 페어링된 휴대폰이 릴레이 또는 Tailscale Serve를 통해 이 컴퓨터에 접속할 수 있습니다. OOP가 한 번 재시작됩니다.",
+      ja: "モバイル接続はオフです。許可すると、ペアリング済みのスマートフォンがリレーまたはTailscale Serve経由でこのコンピューターに接続できます。OOPが一度再起動します。",
+      "zh-CN":
+        "手机连接已关闭。允许后，已配对的手机可以通过中继或 Tailscale Serve 访问此计算机。OOP 将重启一次。",
+      es: "Las conexiones móviles están desactivadas. Al permitirlas, los teléfonos vinculados podrán acceder a este equipo mediante un relé o Tailscale Serve. OOP se reiniciará una vez.",
+    },
+  "Remote access is on, but no relay or Tailscale Serve address is set up yet. Set up a relay below, or turn on Tailscale Serve or direct access on your network in Settings → Connections.":
+    {
+      ko: "원격 접속은 켜져 있지만 릴레이나 Tailscale Serve 주소가 아직 설정되지 않았습니다. 아래에서 릴레이를 설정하거나, 설정 → 연결에서 Tailscale Serve 또는 같은 네트워크 직접 접속을 켜세요.",
+      ja: "リモートアクセスはオンですが、リレーまたはTailscale Serveのアドレスがまだ設定されていません。下でリレーを設定するか、設定 → 接続でTailscale Serveまたは同一ネットワークでの直接アクセスをオンにしてください。",
+      "zh-CN":
+        "远程访问已开启，但尚未设置中继或 Tailscale Serve 地址。请在下方设置中继，或在“设置 → 连接”中开启 Tailscale Serve 或同一网络直连。",
+      es: "El acceso remoto está activado, pero aún no hay una dirección de relé o Tailscale Serve. Configura un relé abajo, o activa Tailscale Serve o el acceso directo en tu red en Ajustes → Conexiones.",
     },
   "Restarting…": {
     ko: "재시작 중…",

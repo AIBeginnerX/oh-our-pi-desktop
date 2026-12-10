@@ -73,6 +73,10 @@ import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
 import { getTriggerDisplayModelLabel } from "./chat/providerIconUtils";
 import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../providerInstances";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
+import { useEnvironmentAccessTier } from "../state/session";
+import { tierCanOperate } from "./chat/runtimeModeCeiling.logic";
+import { useEnvironmentThreadProposals } from "../state/threadProposals";
+import { threadHasWaitingProposal } from "./chat/threadProposals.logic";
 import { InlineButton } from "./ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { MiddleTruncate } from "./ui/middle-truncate";
@@ -242,7 +246,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // Same semantics as the legacy sidebar (never-visited counts as read):
   // switching sidebars must not light up every historical thread as unread.
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveSidebarThreadStatus(thread);
+  // A suggestion from another device waits only for a session that can approve it.
+  const accessTier = useEnvironmentAccessTier(thread.environmentId);
+  const hasPendingProposals = threadHasWaitingProposal(
+    useEnvironmentThreadProposals(thread.environmentId),
+    thread.id,
+    accessTier,
+  );
+  // Settle, snooze, pin and rename are server commands that need operate; a device without it
+  // is not shown them. An unloaded session counts as operating, so rows do not flash.
+  const canOperate = tierCanOperate(accessTier);
+  const settlementSupported = props.settlementSupported && canOperate;
+  const snoozeSupported = props.snoozeSupported && canOperate;
+  const pinningSupported = props.pinningSupported && canOperate;
+  const status = resolveSidebarThreadStatus({ ...thread, hasPendingProposals });
   // A woken thread reappears at its original position (the sort is
   // deliberately static), so the pill has to carry the weight. Snoozing is
   // an explicit act, so the pill clears only when the user re-engages:
@@ -298,31 +315,37 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 icon: "input" as const,
                 className: "text-indigo-600 dark:text-indigo-300",
               }
-            : status === "failed"
+            : status === "suggestion"
               ? {
-                  label: t("Failed"),
-                  icon: "failed" as const,
-                  className: "text-red-700 dark:text-red-300",
+                  label: t("Suggestion"),
+                  icon: "input" as const,
+                  className: "text-info-foreground",
                 }
-              : status === "stopped"
+              : status === "failed"
                 ? {
-                    label: t("Stopped"),
-                    icon: "stopped" as const,
-                    className: "text-muted-foreground",
+                    label: t("Failed"),
+                    icon: "failed" as const,
+                    className: "text-red-700 dark:text-red-300",
                   }
-                : isWoke
+                : status === "stopped"
                   ? {
-                      label: t("Woke"),
-                      icon: "woke" as const,
-                      className: "text-warning-foreground",
+                      label: t("Stopped"),
+                      icon: "stopped" as const,
+                      className: "text-muted-foreground",
                     }
-                  : isUnread
+                  : isWoke
                     ? {
-                        label: t("Response finished"),
-                        icon: "done" as const,
-                        className: "text-muted-foreground",
+                        label: t("Woke"),
+                        icon: "woke" as const,
+                        className: "text-warning-foreground",
                       }
-                    : null;
+                    : isUnread
+                      ? {
+                          label: t("Response finished"),
+                          icon: "done" as const,
+                          className: "text-muted-foreground",
+                        }
+                      : null;
   const isWokeStatus = topStatus?.icon === "woke";
 
   const branchMismatch = resolveLocalCheckoutBranchMismatch({
@@ -407,9 +430,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       }
       if ((event.target as HTMLElement).closest("button, a, input")) return;
       event.preventDefault();
+      if (!canOperate) return;
       onStartRename(threadRef, thread.title);
     },
-    [isRenaming, onStartRename, thread.title, threadRef],
+    [canOperate, isRenaming, onStartRename, thread.title, threadRef],
   );
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const fileDropHandlers = useMemo(
@@ -502,8 +526,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const [snoozeMenuOpenRaw, setSnoozeMenuOpen] = useState(false);
   // Snooze is offered only where it can succeed: capability-gated and never
   // on blocked-on-you work or queued turns (the server rejects both).
-  const showSnoozeButton =
-    props.snoozeSupported && canSnooze(thread, { now: new Date().toISOString() });
+  const showSnoozeButton = snoozeSupported && canSnooze(thread, { now: new Date().toISOString() });
   // If the thread becomes blocked while the popover is open, the button
   // unmounts without firing onOpenChange(false). Deriving the flag keeps a
   // stale true from permanently hiding the status label / pinning the
@@ -708,7 +731,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const showPin =
     props.isPinned && (!sortable?.isDragging || (props.dragOverPinned && props.dropVerb === null));
   const pinIndicator = showPin ? (
-    props.pinningSupported && !sortable?.isDragging ? (
+    pinningSupported && !sortable?.isDragging ? (
       <Tooltip>
         <TooltipTrigger
           render={
@@ -850,7 +873,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                   )}
                 </span>
                 {variantAction === "unsnooze" ? (
-                  !props.snoozeSupported ? null : (
+                  !snoozeSupported ? null : (
                     <button
                       type="button"
                       aria-label={t("Wake thread now")}
@@ -863,7 +886,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       <AlarmClockOffIcon className="mb-px size-3" />
                     </button>
                   )
-                ) : !props.settlementSupported ? null : variantAction === "unsettle" ? (
+                ) : !settlementSupported ? null : variantAction === "unsettle" ? (
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -1041,7 +1064,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       threadTimeLabel(thread)
                     )}
                   </span>
-                  {props.settlementSupported || showSnoozeButton || hasUnsentDraft ? (
+                  {settlementSupported || showSnoozeButton || hasUnsentDraft ? (
                     <span
                       className={cn(
                         // focus-visible, not focus-within: a mouse click leaves
@@ -1078,7 +1101,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                           timestampFormat={props.timestampFormat}
                         />
                       ) : null}
-                      {props.settlementSupported ? (
+                      {settlementSupported ? (
                         <Tooltip>
                           <TooltipTrigger
                             render={

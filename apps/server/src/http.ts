@@ -29,6 +29,8 @@ import { OtlpTracer, OtlpSerialization } from "effect/unstable/observability";
 
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, resolveAsset } from "./assets/AssetAccess.ts";
+import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
+import { loadReadOnlySessionPolicy } from "./workspace/loadReadOnlySessionPolicy.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
@@ -428,6 +430,22 @@ export const assetRouteLayer = HttpRouter.add(
     );
     if (!asset) {
       return HttpServerResponse.text("Not Found", { status: 404 });
+    }
+    // A token issued to a session without operate also names the siblings of its file, so each
+    // file served is judged under that session's read policy again, failing closed.
+    if (asset.kind === "file" && "readOnlySessionRoot" in asset) {
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const relative = path.relative(asset.readOnlySessionRoot, asset.path);
+      const readable =
+        yield* (yield* WorkspaceEntries.WorkspaceEntries).readablePathsForReadOnlySession({
+          cwd: asset.readOnlySessionRoot,
+          paths: [relative],
+          policy: yield* loadReadOnlySessionPolicy(config),
+        });
+      if (!readable.has(relative)) {
+        return HttpServerResponse.text("Not Found", { status: 404 });
+      }
     }
     if (asset.kind === "github-media") {
       return yield* githubMediaResponse(asset, request.headers).pipe(

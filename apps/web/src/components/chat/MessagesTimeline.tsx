@@ -1,5 +1,7 @@
 import { SuggestedTaskCard } from "./SuggestedTaskCard";
 import { useThreadActivities, useThreadDetailValue } from "../../state/entities";
+import { useEnvironmentAccessTier } from "../../state/session";
+import { tierCanOperate } from "./runtimeModeCeiling.logic";
 import {
   TimelineRowSharedState,
   TimelineRowActivityState,
@@ -1957,6 +1959,10 @@ function RevertUserMessageButton({
 }) {
   const ctx = use(TimelineRowCtx);
   const activity = use(TimelineRowActivityCtx);
+  // Editing from a message rewrites the thread on the computer; a device that cannot operate has
+  // nothing to do with it.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(ctx.activeThreadEnvironmentId));
+  if (!canOperate) return null;
 
   return (
     <Tooltip>

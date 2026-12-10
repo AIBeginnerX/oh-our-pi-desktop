@@ -435,7 +435,7 @@ fn the_box_names_provider_model_auth_folder_and_crew_one_to_a_row() {
     // a public screen: the account's e-mail is never drawn
     assert!(!rows.iter().any(|r| r.contains("me@example.com")));
     // the state and the mode moved under the wordmark; no thread title, no address
-    assert!(rows[4].starts_with("● ") && rows[5].starts_with(tr("mode.full-access")));
+    assert!(rows[4].starts_with("● ") && rows[5].starts_with(tr("mode.auto")));
     assert!(!rows[..9].iter().any(|r| r.contains("안녕 스레드")));
     assert!(rows[0].contains('╭') && rows[6].contains('╰'));
 }

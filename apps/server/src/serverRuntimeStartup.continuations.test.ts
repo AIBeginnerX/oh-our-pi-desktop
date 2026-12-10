@@ -23,6 +23,7 @@ import {
   type ProjectSkillVersionRef,
   TextGenerationError,
   ThreadId,
+  ThreadProposalId,
   TurnId,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
@@ -78,6 +79,9 @@ import { layer as projectSkillRepositoryLayer } from "./persistence/ProjectSkill
 import { layer as projectSkillTrialRepositoryLayer } from "./persistence/ProjectSkillTrials.ts";
 import { ProjectSkillTrialDelivery } from "./skills/ProjectSkillTrialDelivery.ts";
 import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
+import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
+import { makeRepository as makeInboxRepository } from "./assistantInbox/Repository.ts";
+import * as ThreadProposals from "./persistence/ThreadProposals.ts";
 import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
 import { OrchestrationEventStore } from "./persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionTurnRepository } from "./persistence/Services/ProjectionTurns.ts";
@@ -437,6 +441,7 @@ const makeSupplyLayer = (input: SupplyInput = {}) => {
     Layer.provideMerge(projectMemoryRepositoryLayer),
     Layer.provideMerge(projectMemorySendLedgerLayer),
     Layer.provideMerge(projectMemorySendGateLayer),
+    Layer.provideMerge(ThreadProposals.layer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
   );
@@ -1184,6 +1189,166 @@ it.effect("fails a stored pending turn start that no session claims, without res
       assert.equal(handles.counts.startSession, startsBefore);
     }).pipe(Effect.provide(supply));
   }),
+);
+
+// A proposal claimed for approval has no result if the process ended before the turn start
+// returned. Startup decides it from the thread: the message is there, or nothing ran.
+it.effect("settles proposals left accepting by the thread's own message", () =>
+  Effect.gen(function* () {
+    const { supply } = makeSupplyLayer();
+    return yield* Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const proposals = yield* ThreadProposals.ThreadProposals;
+      const started = ThreadId.make("proposal-recovery-started");
+      const lost = ThreadId.make("proposal-recovery-lost");
+      yield* seedPendingTurnStartWithoutSession(engine, started, null);
+      yield* seedPendingTurnStartWithoutSession(engine, lost, null);
+
+      const submit = (proposalId: string, threadId: ThreadId) =>
+        Effect.gen(function* () {
+          const id = ThreadProposalId.make(proposalId);
+          yield* proposals.submit({
+            proposalId: id,
+            threadId,
+            text: "suggestion",
+            sessionId: "session-1",
+            label: "Kitchen iPad",
+            pairedAt: createdAt,
+          });
+          assert.isTrue(yield* proposals.claim({ proposalId: id, threadId }));
+          return id;
+        });
+      const startedId = yield* submit("proposal-started", started);
+      const lostId = yield* submit("proposal-lost", lost);
+      yield* engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`proposal:${startedId}`),
+        threadId: started,
+        message: {
+          messageId: MessageId.make(`proposal:${startedId}`),
+          role: "user",
+          text: "suggestion",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt,
+      });
+
+      yield* ServerRuntimeStartup.reconcileThreadProposals;
+
+      const statusOf = (id: ThreadProposalId) =>
+        proposals.get(id).pipe(Effect.map((row) => Option.map(row, (r) => r.status)));
+      assert.deepStrictEqual(yield* statusOf(startedId), Option.some("accepted"));
+      assert.deepStrictEqual(yield* statusOf(lostId), Option.some("pending"));
+    }).pipe(Effect.provide(supply));
+  }),
+);
+
+// An assistant card claimed for approval is judged by the wake-up message its exchange recorded.
+it.effect(
+  "settles assistant cards left accepting by the event log, not by an earlier attempt's message",
+  () =>
+    Effect.gen(function* () {
+      const { supply } = makeSupplyLayer();
+      return yield* Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const proposals = yield* ThreadProposals.ThreadProposals;
+        const started = ThreadId.make("assistant-recovery-started");
+        const lost = ThreadId.make("assistant-recovery-lost");
+        yield* seedPendingTurnStartWithoutSession(engine, started, null);
+        yield* seedPendingTurnStartWithoutSession(engine, lost, null);
+        const stale = ThreadId.make("assistant-recovery-stale");
+        yield* seedPendingTurnStartWithoutSession(engine, stale, null);
+        const wakeMessage = (exchangeId: string) => `server:assistant:wake:${exchangeId}:1`;
+        const settled: string[] = [];
+        const cleared: string[] = [];
+        const real = yield* makeInboxRepository;
+        const inbox = {
+          repository: {
+            // The card is for reply 2. An earlier attempt (reply 1, settled) still names its own
+            // message id on the exchange when the process died right after the claim.
+            load: (id: string) =>
+              Effect.succeed(
+                id === "exchange-stale"
+                  ? {
+                      id,
+                      wake_message_id: wakeMessage(id),
+                      wake_reply_n: 1,
+                      woken_n: 1,
+                    }
+                  : { id, wake_message_id: wakeMessage(id), wake_reply_n: 2, woken_n: 0 },
+              ),
+            wakeWasAccepted: real.wakeWasAccepted,
+            settleWake: (id: string) => Effect.sync(() => void settled.push(id)),
+            clearBusyWakeAttempt: (id: string) => Effect.sync(() => void cleared.push(id)),
+          },
+        } as never;
+
+        const raise = (exchangeId: string, threadId: ThreadId) =>
+          Effect.gen(function* () {
+            const offered = yield* proposals.offerAssistant({
+              threadId,
+              exchangeId,
+              accountKey: `connector:${exchangeId}`,
+              replyN: 2,
+              accountLabel: "Home assistant",
+            });
+            if (offered._tag !== "created") return yield* Effect.die("card not raised");
+            const id = offered.proposal.proposalId;
+            assert.isTrue(yield* proposals.claim({ proposalId: id, threadId }));
+            return id;
+          });
+        const startedId = yield* raise("exchange-started", started);
+        const lostId = yield* raise("exchange-lost", lost);
+        const staleId = yield* raise("exchange-stale", stale);
+        // The earlier attempt's turn did start; it must not be taken for this card's.
+        yield* engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(
+            `server:assistant:wake-approved-command:${wakeMessage("exchange-stale")}`,
+          ),
+          threadId: stale,
+          message: {
+            messageId: MessageId.make(wakeMessage("exchange-stale")),
+            role: "user",
+            text: "wake",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt,
+        });
+        yield* engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(
+            `server:assistant:wake-approved-command:${wakeMessage("exchange-started")}`,
+          ),
+          threadId: started,
+          message: {
+            messageId: MessageId.make(wakeMessage("exchange-started")),
+            role: "user",
+            text: "wake",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt,
+        });
+
+        yield* ServerRuntimeStartup.reconcileThreadProposals.pipe(
+          Effect.provideService(AssistantInbox, inbox),
+        );
+
+        const statusOf = (id: ThreadProposalId) =>
+          proposals.get(id).pipe(Effect.map((row) => Option.map(row, (r) => r.status)));
+        assert.deepStrictEqual(yield* statusOf(startedId), Option.some("accepted"));
+        assert.deepStrictEqual(yield* statusOf(lostId), Option.some("pending"));
+        assert.deepStrictEqual(yield* statusOf(staleId), Option.some("pending"));
+        assert.deepStrictEqual(settled, ["exchange-started"]);
+        assert.deepStrictEqual(cleared, ["exchange-lost"]);
+      }).pipe(Effect.provide(supply));
+    }),
 );
 
 it.effect("takes the conservative settle when the pending read fails (S2)", () =>

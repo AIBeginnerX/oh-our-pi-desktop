@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   deriveAuthClientMetadata,
   isDirectLocalHttpRequest,
+  isForwardedHttpsRequest,
   isLoopbackRemoteAddress,
   isRemoteReachableHost,
   resolveSessionCookieName,
@@ -110,6 +111,36 @@ describe("isDirectLocalHttpRequest", () => {
         source: { socket: { remoteAddress: "127.0.0.1" } },
       } as never),
     ).toBe(false);
+  });
+});
+
+describe("isForwardedHttpsRequest", () => {
+  const request = (remoteAddress: string | undefined, headers: Record<string, string>) =>
+    ({ headers, source: { socket: { remoteAddress } } }) as never;
+
+  it("trusts x-forwarded-proto https from a loopback peer", () => {
+    expect(isForwardedHttpsRequest(request("127.0.0.1", { "x-forwarded-proto": "https" }))).toBe(
+      true,
+    );
+    expect(isForwardedHttpsRequest(request("::1", { "x-forwarded-proto": "HTTPS, http" }))).toBe(
+      true,
+    );
+  });
+
+  it("does not trust the header from a non-loopback or unknown peer", () => {
+    expect(isForwardedHttpsRequest(request("192.168.1.20", { "x-forwarded-proto": "https" }))).toBe(
+      false,
+    );
+    expect(isForwardedHttpsRequest(request(undefined, { "x-forwarded-proto": "https" }))).toBe(
+      false,
+    );
+  });
+
+  it("is false for a loopback peer without an https proto", () => {
+    expect(isForwardedHttpsRequest(request("127.0.0.1", {}))).toBe(false);
+    expect(isForwardedHttpsRequest(request("127.0.0.1", { "x-forwarded-proto": "http" }))).toBe(
+      false,
+    );
   });
 });
 

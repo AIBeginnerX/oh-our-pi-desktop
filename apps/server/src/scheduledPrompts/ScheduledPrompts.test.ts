@@ -490,6 +490,23 @@ it.layer(Layer.empty)("Scheduled prompts", (it) => {
     }).pipe(Effect.provide(testLayer)),
   );
 
+  it.effect.each(["full-access", "auto"] as const)(
+    "starts a thread without its own mode in the server default mode (%s)",
+    (defaultRuntimeMode) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(target);
+        yield* createProject;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        yield* runOccurrence(
+          schedules,
+          { ...DEFAULT_SERVER_SETTINGS, scheduledPrompts: [schedules], defaultRuntimeMode },
+          target,
+        );
+        const thread = Option.getOrThrow(yield* snapshots.getThreadDetailById(threadId));
+        assert.equal(thread.runtimeMode, defaultRuntimeMode);
+      }).pipe(Effect.provide(testLayer)),
+  );
+
   it("notices a changed day list, date or mode but not an equivalent day list", () => {
     assert.isTrue(isSameSchedule(schedules, { ...schedules, title: "Renamed" }));
     assert.isTrue(

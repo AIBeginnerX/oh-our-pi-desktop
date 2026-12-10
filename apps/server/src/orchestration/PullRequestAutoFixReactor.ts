@@ -25,6 +25,8 @@ import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { turnStartedByExternalText } from "../assistantInbox/externalTurn.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -51,6 +53,7 @@ const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const settingsService = yield* ServerSettingsService;
   const pullRequests = yield* PullRequestService;
+  const turns = yield* ProjectionTurnRepository;
   const crypto = yield* Crypto.Crypto;
   const uuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -189,6 +192,14 @@ const make = Effect.gen(function* () {
       pullRequestAutoFixDecision(current.link.snapshot?.checksState, current.progress) !==
         "inspect" ||
       current.progress.attemptedHeads.has(checks.headSha)
+    )
+      return;
+    // A turn that began from external assistant text is not followed by an automatic one; a
+    // person's next turn hands the thread back to this reactor.
+    const latestTurn = current.thread.latestTurn;
+    if (
+      latestTurn !== null &&
+      (yield* turnStartedByExternalText(turns, threadId, latestTurn.turnId))
     )
       return;
     const attempt = current.progress.attempts + 1;

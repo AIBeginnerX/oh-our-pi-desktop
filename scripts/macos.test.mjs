@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
+import { encodeTrustPolicyMarker } from "../apps/desktop/src/updates/LocalPkgTrustPolicy.ts";
 import {
   assertSeparatePaths,
   build,
@@ -26,6 +27,7 @@ import {
   RSYNC_EXCLUDES,
   runCommand,
   releaseVersion,
+  signedFeedTrustMarker,
   rustBuildEnvironment,
   upstreamVersion,
   runtimePaths,
@@ -1276,3 +1278,63 @@ NodeTest.test("final DMG verifier checks the local identity only when configured
     await NodeFSP.rm(root, { recursive: true, force: true });
   }
 });
+
+NodeTest.test(
+  "feed keys select the signed-feed marker for the desktop build, never a host marker",
+  async () => {
+    const keys = ["ab".repeat(32), "cd".repeat(32)];
+    // The spelling here and in the policy module must agree, or the artifact step would refuse the bundle.
+    NodeAssert.equal(
+      signedFeedTrustMarker(keys.join(",")),
+      encodeTrustPolicyMarker({ mode: "signed-feed", feedKeys: keys }),
+    );
+    NodeAssert.equal(signedFeedTrustMarker(undefined), undefined);
+    NodeAssert.equal(signedFeedTrustMarker("  "), undefined);
+    for (const bad of [
+      "AB".repeat(32),
+      "ab".repeat(31),
+      `${keys[0]},${keys[0]}`,
+      `${keys[0]},`,
+      ["a", "b", "c", "d"].map((digit) => digit.repeat(64)).join(","),
+      "nonsense",
+    ]) {
+      NodeAssert.throws(() => signedFeedTrustMarker(bad), /OOP_FEED_SIGNING_PUBLIC_KEYS/u);
+    }
+
+    const paths = { source: "/src", checkout: "/Users/test/checkout" };
+    const run = async (baseEnv) => {
+      const calls = [];
+      await build(
+        paths,
+        async (command, args, options) => calls.push({ command, args, options }),
+        baseEnv,
+      );
+      return calls[0].options.env;
+    };
+    const withKeys = await run({
+      PATH: "/usr/bin",
+      OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST: "untrusted-ambient-policy",
+      OOP_FEED_SIGNING_PUBLIC_KEYS: keys.join(","),
+    });
+    NodeAssert.equal(
+      withKeys.OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST,
+      signedFeedTrustMarker(keys.join(",")),
+    );
+    // Without keys the host's marker is still removed, so the build stays legacy-unsigned.
+    const without = await run({
+      PATH: "/usr/bin",
+      OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST: "untrusted-ambient-policy",
+    });
+    NodeAssert.equal(without.OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST, undefined);
+    // The keys stay in the environment, so the artifact builder sees them on the package path too.
+    NodeAssert.equal(
+      packagingEnvironment({ OOP_FEED_SIGNING_PUBLIC_KEYS: keys.join(",") })
+        .OOP_FEED_SIGNING_PUBLIC_KEYS,
+      keys.join(","),
+    );
+    await NodeAssert.rejects(
+      run({ PATH: "/usr/bin", OOP_FEED_SIGNING_PUBLIC_KEYS: "nonsense" }),
+      /OOP_FEED_SIGNING_PUBLIC_KEYS/u,
+    );
+  },
+);

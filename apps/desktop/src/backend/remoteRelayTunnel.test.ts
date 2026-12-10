@@ -73,6 +73,7 @@ async function startBackend() {
           host: request.headers.host,
           cookie: request.headers.cookie,
           forwardedHost: request.headers["x-forwarded-host"],
+          forwardedProto: request.headers["x-forwarded-proto"],
           forwarded: request.headers.forwarded,
           body: Buffer.concat(chunks).toString(),
         }),
@@ -155,6 +156,7 @@ describe("startRemoteRelayTunnel", () => {
       host: "oop-relay.example.workers.dev",
       cookie: "session=abc",
       forwardedHost: "oop-relay.example.workers.dev",
+      forwardedProto: "https",
       body: "hello",
     });
   });
@@ -188,6 +190,30 @@ describe("startRemoteRelayTunnel", () => {
       forwardedHost: "oop-relay.example.workers.dev",
     });
     expect(JSON.parse(body).forwarded).toBeUndefined();
+  });
+
+  it("stamps the relay scheme on tunnelled HTTP requests and drops a spoofed x-forwarded-proto", async () => {
+    const { relay } = startTunnel(await startBackend());
+    const id = 44;
+    const end = relay.nextFrame(OopRelayFrameKind.responseEnd, id);
+
+    relay.deliver(
+      encodeOopRelayJsonFrame(OopRelayFrameKind.requestHead, id, {
+        method: "GET",
+        path: "/api/auth/session",
+        headers: [["X-Forwarded-Proto", "http"]],
+      }),
+    );
+    relay.deliver(encodeOopRelayFrame(OopRelayFrameKind.requestEnd, id));
+
+    await end;
+    const body = relay.frames
+      .filter((frame) => frame.kind === OopRelayFrameKind.responseBody && frame.id === id)
+      .map((frame) => decodeOopRelayText(frame.payload))
+      .join("");
+
+    // The relay URL is https, so that is what the backend must see whatever the phone sent.
+    expect(JSON.parse(body).forwardedProto).toBe("https");
   });
 
   it("replays the phone's cookie on the backend WebSocket handshake", async () => {
@@ -251,6 +277,7 @@ describe("startRemoteRelayTunnel", () => {
           ["Cookie", "t3_session=abc"],
           ["Origin", "https://evil.example"],
           ["X-Forwarded-Host", "evil.example"],
+          ["X-Forwarded-Proto", "http"],
           ["Forwarded", "host=evil.example"],
         ],
       }),
@@ -258,6 +285,7 @@ describe("startRemoteRelayTunnel", () => {
 
     const headers = await upgrade;
     expect(headers["x-forwarded-host"]).toBe("oop-relay.example.workers.dev");
+    expect(headers["x-forwarded-proto"]).toBe("https");
     expect(headers.forwarded).toBeUndefined();
   });
 

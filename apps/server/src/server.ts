@@ -72,6 +72,7 @@ import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { ProviderSessionDirectoryLive } from "./provider/Layers/ProviderSessionDirectory.ts";
 import * as ProviderSafetyObservations from "./persistence/ProviderSafetyObservations.ts";
+import * as ThreadProposals from "./persistence/ThreadProposals.ts";
 import * as ProviderSessionRuntime from "./persistence/ProviderSessionRuntime.ts";
 import { ProviderAdapterRegistryLive } from "./provider/Layers/ProviderAdapterRegistry.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
@@ -128,6 +129,7 @@ import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReacto
 import * as ThreadGoalReactor from "./orchestration/ThreadGoalReactor.ts";
 import * as PullRequestAutoFixReactor from "./orchestration/PullRequestAutoFixReactor.ts";
 import * as AssistantInbox from "./assistantInbox/AssistantInbox.ts";
+import * as AssistantRoomReactor from "./assistantRoom/RoomReactor.ts";
 import * as AssistantInboxWakeReactor from "./assistantInbox/WakeReactor.ts";
 import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
 import * as ThreadLimitResumeReactor from "./orchestration/ThreadLimitResumeReactor.ts";
@@ -331,15 +333,22 @@ const PlatformServicesLive = NodeServices.layer;
 const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(OrchestrationReactorLive),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
+  Layer.provideMerge(AssistantRoomReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive))),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),
   Layer.provideMerge(StorageCleanup.layer),
   Layer.provideMerge(ThreadDeletionReactorLive),
   Layer.provideMerge(ThreadSettlementReactor.layer),
-  Layer.provideMerge(ThreadGoalReactor.layer),
-  Layer.provideMerge(PullRequestAutoFixReactor.layer),
-  Layer.provideMerge(ThreadPlanContinuationReactor.layer),
-  Layer.provideMerge(ThreadLimitResumeReactor.layer),
+  Layer.provideMerge(ThreadGoalReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive))),
+  Layer.provideMerge(
+    PullRequestAutoFixReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
+  ),
+  Layer.provideMerge(
+    ThreadPlanContinuationReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
+  ),
+  Layer.provideMerge(
+    ThreadLimitResumeReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
+  ),
   Layer.provideMerge(
     AssistantInboxWakeReactor.layer.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
   ),
@@ -749,6 +758,10 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   ),
 );
 
+// One instance for the WebSocket routes and startup reconciliation: its change stream is how an
+// operating session sees a proposal another device just made.
+const ThreadProposalsLayerLive = ThreadProposals.layer.pipe(Layer.provide(PersistenceLayerLive));
+
 const RuntimeDependenciesLive = RuntimeCoreDependenciesLive.pipe(
   // Misc.
   Layer.provideMerge(BackgroundLayerLive),
@@ -756,6 +769,7 @@ const RuntimeDependenciesLive = RuntimeCoreDependenciesLive.pipe(
   Layer.provideMerge(UsageLayerLive),
   Layer.provideMerge(ProjectMemoryLayerLive),
   Layer.provideMerge(ProjectMemorySendGateLayerLive),
+  Layer.provideMerge(ThreadProposalsLayerLive),
   Layer.provideMerge(TraceDiagnostics.layer),
   Layer.provideMerge(AnalyticsService.layer),
   Layer.provideMerge(ExternalLauncher.layer),

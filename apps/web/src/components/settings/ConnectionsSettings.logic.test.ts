@@ -1,12 +1,26 @@
-import type { AdvertisedEndpoint, DesktopWslState } from "@t3tools/contracts";
+import {
+  AuthStandardClientScopes,
+  AuthViewAndSuggestScopes,
+  type AdvertisedEndpoint,
+  type DesktopWslState,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { parseManualDesktopSshTarget } from "./ConnectionsSettings.helpers";
 import {
   applyWslEnableSelection,
+  exposureChangeKind,
+  exposureModeForLanSwitch,
+  exposureModeForRemoteSwitch,
+  isLanDirectMode,
+  isRemotePairingMode,
+  isTunnelOnlyWithoutEndpoint,
   isSavedSshHostSuggestion,
   findSshHostSuggestion,
   isQrShareableEndpoint,
+  isViewAndSuggestScopes,
   isWslSettingsRowVisible,
+  resolvePairingFullAccess,
+  resolvePairingLabel,
   selectQrEndpointOption,
   sshHostSuggestionKey,
 } from "./ConnectionsSettings.logic";
@@ -260,4 +274,143 @@ it("hides known hosts only at the same port and config hosts by alias", () => {
     true,
   );
   expect(isSavedSshHostSuggestion({ ...host, source: "ssh-config" }, saved)).toBe(true);
+});
+
+describe("exposure mode helpers", () => {
+  it("separates remote pairing from direct LAN access for each mode", () => {
+    expect(isRemotePairingMode("local-only")).toBe(false);
+    expect(isRemotePairingMode("tunnel-only")).toBe(true);
+    expect(isRemotePairingMode("network-accessible")).toBe(true);
+    expect(isLanDirectMode("local-only")).toBe(false);
+    expect(isLanDirectMode("tunnel-only")).toBe(false);
+    expect(isLanDirectMode("network-accessible")).toBe(true);
+  });
+
+  it("requests the mode each switch position means", () => {
+    expect(exposureModeForRemoteSwitch(true)).toBe("tunnel-only");
+    expect(exposureModeForRemoteSwitch(false)).toBe("local-only");
+    expect(exposureModeForLanSwitch(true)).toBe("network-accessible");
+    expect(exposureModeForLanSwitch(false)).toBe("tunnel-only");
+  });
+
+  it("tells the confirmation dialogs apart, including turning remote access off from LAN", () => {
+    expect(exposureChangeKind("local-only", "tunnel-only")).toBe("enable-remote");
+    expect(exposureChangeKind("tunnel-only", "network-accessible")).toBe("enable-lan");
+    expect(exposureChangeKind("network-accessible", "tunnel-only")).toBe("disable-lan");
+    expect(exposureChangeKind("network-accessible", "local-only")).toBe("disable-remote");
+    expect(exposureChangeKind("tunnel-only", "local-only")).toBe("disable-remote");
+  });
+
+  it("flags tunnel-only only when neither a relay nor Tailscale Serve is usable", () => {
+    const relay = {
+      id: "relay",
+      label: "Relay",
+      provider: { id: "cloudflare-relay", label: "Relay", kind: "tunnel", isAddon: false },
+      httpBaseUrl: "https://relay.example.com",
+      wsBaseUrl: "wss://relay.example.com",
+      reachability: "public",
+      compatibility: { hostedHttpsApp: "compatible", desktopApp: "compatible" },
+      source: "user",
+      status: "available",
+    } satisfies AdvertisedEndpoint;
+    expect(isTunnelOnlyWithoutEndpoint("tunnel-only", [])).toBe(true);
+    expect(isTunnelOnlyWithoutEndpoint("tunnel-only", [{ ...relay, status: "unavailable" }])).toBe(
+      true,
+    );
+    expect(isTunnelOnlyWithoutEndpoint("tunnel-only", [relay])).toBe(false);
+    expect(isTunnelOnlyWithoutEndpoint("network-accessible", [])).toBe(false);
+    expect(isTunnelOnlyWithoutEndpoint("local-only", [])).toBe(false);
+  });
+});
+
+describe("resolvePairingFullAccess", () => {
+  const operate = ["orchestration:read", "orchestration:operate"] as const;
+
+  it("sends nothing when the box is off", () => {
+    const choice = resolvePairingFullAccess({
+      requested: false,
+      scopes: operate,
+      sessionRuntimeModeCeiling: null,
+    });
+    expect(choice).toMatchObject({ checked: false, disabled: false, requestFullAccess: undefined });
+  });
+
+  it("sends true when the box is on", () => {
+    const choice = resolvePairingFullAccess({
+      requested: true,
+      scopes: operate,
+      sessionRuntimeModeCeiling: null,
+    });
+    expect(choice).toMatchObject({ checked: true, disabled: false, requestFullAccess: true });
+  });
+
+  it("is off and disabled for a read-only device even if it was requested", () => {
+    const choice = resolvePairingFullAccess({
+      requested: true,
+      scopes: ["orchestration:read"],
+      sessionRuntimeModeCeiling: null,
+    });
+    expect(choice).toMatchObject({ checked: false, disabled: true, requestFullAccess: undefined });
+    expect(choice.disabledReason).not.toBeNull();
+  });
+
+  it("cannot be turned on from a session that is itself limited", () => {
+    const choice = resolvePairingFullAccess({
+      requested: true,
+      scopes: operate,
+      sessionRuntimeModeCeiling: "auto",
+    });
+    expect(choice).toMatchObject({ checked: false, disabled: true, requestFullAccess: undefined });
+  });
+});
+
+describe("view and suggest pairing", () => {
+  it("recognises exactly the read and propose grant, in any order", () => {
+    expect(isViewAndSuggestScopes([...AuthViewAndSuggestScopes])).toBe(true);
+    expect(isViewAndSuggestScopes(["orchestration:propose", "orchestration:read"])).toBe(true);
+  });
+
+  it("does not recognise anything else", () => {
+    expect(isViewAndSuggestScopes([])).toBe(false);
+    expect(isViewAndSuggestScopes(["orchestration:read"])).toBe(false);
+    expect(isViewAndSuggestScopes(["orchestration:propose"])).toBe(false);
+    expect(isViewAndSuggestScopes([...AuthStandardClientScopes])).toBe(false);
+    expect(
+      isViewAndSuggestScopes([
+        "orchestration:read",
+        "orchestration:propose",
+        "orchestration:operate",
+      ]),
+    ).toBe(false);
+    expect(
+      isViewAndSuggestScopes(["orchestration:read", "orchestration:read", "orchestration:propose"]),
+    ).toBe(false);
+  });
+
+  it("requires a name for a view and suggest link, and only for it", () => {
+    const suggest = [...AuthViewAndSuggestScopes];
+    expect(resolvePairingLabel({ scopes: suggest, label: "" })).toMatchObject({ required: true });
+    expect(resolvePairingLabel({ scopes: suggest, label: "   " }).blockReason).not.toBeNull();
+    expect(resolvePairingLabel({ scopes: suggest, label: "Living room iPad" })).toEqual({
+      required: true,
+      blockReason: null,
+    });
+    expect(resolvePairingLabel({ scopes: [...AuthStandardClientScopes], label: "" })).toEqual({
+      required: false,
+      blockReason: null,
+    });
+    expect(
+      resolvePairingLabel({ scopes: ["orchestration:read"], label: "" }).blockReason,
+    ).toBeNull();
+  });
+
+  it("turns full access off and disables it, whatever was requested", () => {
+    const choice = resolvePairingFullAccess({
+      requested: true,
+      scopes: [...AuthViewAndSuggestScopes],
+      sessionRuntimeModeCeiling: null,
+    });
+    expect(choice).toMatchObject({ checked: false, disabled: true, requestFullAccess: undefined });
+    expect(choice.disabledReason).toMatch(/suggests messages/);
+  });
 });

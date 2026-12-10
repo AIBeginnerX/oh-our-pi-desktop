@@ -3,6 +3,7 @@ import {
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationProposeScope,
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
@@ -35,9 +36,10 @@ import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
-import { deriveAuthClientMetadata } from "./utils.ts";
+import { deriveAuthClientMetadata, isForwardedHttpsRequest } from "./utils.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
@@ -171,13 +173,25 @@ export function failEnvironmentInternal(reason: EnvironmentInternalErrorReason, 
   });
 }
 
-const appendSessionCookie = (cookieName: string, token: string, expiresAt: DateTime.DateTime) =>
+// `Secure` only when the request is known to have arrived over HTTPS; a plain
+// loopback or LAN HTTP origin would drop a Secure cookie.
+const sessionCookieOptions = (request: HttpServerRequest.HttpServerRequest) => ({
+  httpOnly: true,
+  path: "/",
+  sameSite: "lax" as const,
+  ...(isForwardedHttpsRequest(request) ? { secure: true } : {}),
+});
+
+const appendSessionCookie = (
+  request: HttpServerRequest.HttpServerRequest,
+  cookieName: string,
+  token: string,
+  expiresAt: DateTime.DateTime,
+) =>
   Effect.fromResult(
     Cookies.set(Cookies.empty, cookieName, token, {
+      ...sessionCookieOptions(request),
       expires: DateTime.toDate(expiresAt),
-      httpOnly: true,
-      path: "/",
-      sameSite: "lax",
     }),
   ).pipe(
     Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")),
@@ -253,7 +267,12 @@ export const authHttpApiLayer = HttpApiBuilder.group(
               result.sessionMethod === "browser-session-cookie" &&
               result.expiresAt
             ) {
-              yield* appendSessionCookie(sessions.cookieName, credential.token, result.expiresAt);
+              yield* appendSessionCookie(
+                request,
+                sessions.cookieName,
+                credential.token,
+                result.expiresAt,
+              );
               yield* appendCredentialResponseHeaders;
             }
             return result;
@@ -276,19 +295,17 @@ export const authHttpApiLayer = HttpApiBuilder.group(
             const cookieName = result.cookieName ?? sessions.cookieName;
             const selectedCookie = yield* Effect.fromResult(
               Cookies.set(Cookies.empty, cookieName, result.sessionToken, {
+                ...sessionCookieOptions(request),
                 expires: DateTime.toDate(result.response.expiresAt),
-                httpOnly: true,
-                path: "/",
-                sameSite: "lax",
               }),
             ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")));
             const sessionCookies = result.expireNormalCookie
               ? yield* Effect.fromResult(
-                  Cookies.expireCookie(selectedCookie, sessions.cookieName, {
-                    httpOnly: true,
-                    path: "/",
-                    sameSite: "lax",
-                  }),
+                  Cookies.expireCookie(
+                    selectedCookie,
+                    sessions.cookieName,
+                    sessionCookieOptions(request),
+                  ),
                 ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")))
               : selectedCookie;
 
@@ -323,6 +340,7 @@ export const authHttpApiLayer = HttpApiBuilder.group(
                     allowedScopes: new Set<AuthEnvironmentScope>([
                       AuthOrchestrationReadScope,
                       AuthOrchestrationOperateScope,
+                      AuthOrchestrationProposeScope,
                       AuthTerminalOperateScope,
                       AuthReviewWriteScope,
                       AuthAccessReadScope,
@@ -411,9 +429,34 @@ export const authHttpApiLayer = HttpApiBuilder.group(
               return yield* failEnvironmentInvalidRequest("invalid_scope");
             }
             for (const delegatedScope of delegatedScopes) {
-              if (!session.scopes.has(delegatedScope)) {
-                return yield* failEnvironmentScopeRequired(delegatedScope);
+              // The propose scope is in no bundle a session holds; whoever may operate may hand
+              // it to a "view and suggest" device.
+              const required =
+                delegatedScope === AuthOrchestrationProposeScope
+                  ? AuthOrchestrationOperateScope
+                  : delegatedScope;
+              if (!session.scopes.has(required)) {
+                return yield* failEnvironmentScopeRequired(required);
               }
+            }
+            const proposeViolation = PairingGrantStore.proposeLinkViolation({
+              scopes: delegatedScopes,
+              label: args.payload.label,
+              fullAccess: args.payload.fullAccess === true,
+            });
+            if (proposeViolation !== undefined) {
+              return yield* failEnvironmentInvalidRequest(
+                proposeViolation === "scopes" ? "invalid_scope" : "invalid_pairing_link",
+              );
+            }
+            // Full access means the paired device holds what this computer's own app holds, so
+            // only a session that holds it (terminals, no runtime mode ceiling) may hand it out.
+            if (
+              args.payload.fullAccess === true &&
+              (!session.scopes.has(AuthTerminalOperateScope) ||
+                session.runtimeModeCeiling !== undefined)
+            ) {
+              return yield* failEnvironmentScopeRequired(AuthTerminalOperateScope);
             }
             return yield* serverAuth.issuePairingCredential(args.payload);
           },

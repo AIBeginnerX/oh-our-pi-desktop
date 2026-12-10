@@ -9,6 +9,7 @@ import {
   EnvironmentHttpApi,
   EnvironmentHttpBadRequestError,
   EnvironmentHttpConflictError,
+  EnvironmentHttpForbiddenError,
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
   DESKTOP_UPDATE_RESTART_MARKER_FILE,
@@ -477,9 +478,26 @@ const makeCloudLinkProof = Effect.fn("environment.cloud.makeLinkProof")(function
   );
 });
 
+/**
+ * Changing which cloud account this environment trusts (link proof, relay config, unlink) is
+ * owner authority: a linked cloud mints credentials that carry no runtime mode ceiling, so a
+ * session paired with a ceiling must not be able to repoint that trust at its own key.
+ */
+export const requireUnrestrictedCloudSession = Effect.fn(
+  "environment.cloud.requireUnrestrictedSession",
+)(function* (scope: typeof AuthRelayWriteScope) {
+  const session = yield* requireEnvironmentScope(scope);
+  if (session.runtimeModeCeiling !== undefined) {
+    return yield* new EnvironmentHttpForbiddenError({
+      message: "A device paired without full access cannot change this environment's cloud link.",
+    });
+  }
+  return session;
+});
+
 const cloudLinkProofHandler = Effect.fn("environment.cloud.linkProof")(
   function* (dependencies: CloudHttpDependencies, request: RelayLinkProofRequest) {
-    yield* requireEnvironmentScope(AuthRelayWriteScope);
+    yield* requireUnrestrictedCloudSession(AuthRelayWriteScope);
     const httpRequest = yield* HttpServerRequest.HttpServerRequest;
     const requestUrl = requestAbsoluteUrl(httpRequest);
     if (requestUrl === null || hasForwardedAuthorityHeaders(httpRequest)) {
@@ -708,7 +726,7 @@ const applyCloudRelayConfig = Effect.fn("environment.cloud.applyRelayConfig")(fu
 
 const cloudRelayConfigHandler = Effect.fn("environment.cloud.relayConfig")(
   function* (dependencies: CloudHttpDependencies, payload: RelayEnvironmentConfigRequest) {
-    yield* requireEnvironmentScope(AuthRelayWriteScope);
+    yield* requireUnrestrictedCloudSession(AuthRelayWriteScope);
     const result = yield* applyCloudRelayConfig(dependencies, payload);
     if (payload.endpointRuntime?.providerKind === "cloudflare_tunnel") {
       const server = yield* HttpServer.HttpServer;
@@ -1315,7 +1333,7 @@ const cloudLinkStateHandler = Effect.fn("environment.cloud.linkState")(
 
 const cloudUnlinkHandler = Effect.fn("environment.cloud.unlink")(
   function* (dependencies: CloudHttpDependencies) {
-    yield* requireEnvironmentScope(AuthRelayWriteScope);
+    yield* requireUnrestrictedCloudSession(AuthRelayWriteScope);
     return yield* dependencies.endpointRuntime.withLinkStateLock(
       Effect.gen(function* () {
         const endpointRuntimeStatus = yield* dependencies.endpointRuntime.applyConfig(null);
@@ -1554,6 +1572,8 @@ const cloudMintCredentialHandler = Effect.fn("environment.cloud.mintCredential")
       ttl: Duration.minutes(2),
       label: "OOP Connect connect",
       proofKeyThumbprint: proof.clientProofKeyThumbprint,
+      // The owner's own signed-in cloud account, not a pairing choice; kept unrestricted.
+      fullAccess: true,
     });
     const responsePayload = {
       iss: `t3-env:${environmentId}`,

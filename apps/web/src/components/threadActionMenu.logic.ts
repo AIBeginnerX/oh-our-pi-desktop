@@ -60,7 +60,20 @@ export interface ThreadActionMenuState {
     readonly titleRegeneration: boolean;
   };
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
+  /**
+   * False for a device without operate scope: only the items that read or stay on this device
+   * remain. Omitted means true.
+   */
+  readonly canOperate?: boolean;
 }
+
+/** Items that need no operate scope: they read, navigate, or change only this device. */
+const READ_ONLY_ITEM_IDS: ReadonlySet<ThreadActionMenuId> = new Set([
+  "filter-by-project",
+  "project-settings",
+  "mark-unread",
+  "copy",
+]);
 
 /**
  * Single source for the per-thread action menu: the sidebar row's right-click
@@ -68,6 +81,18 @@ export interface ThreadActionMenuState {
  * Each surface supplies state for the actions it supports.
  */
 export function buildThreadActionMenuItems(
+  state: ThreadActionMenuState,
+): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
+  const items = buildAllThreadActionMenuItems(state);
+  if (state.canOperate !== false) return items;
+  const readOnly = items.filter((item) => READ_ONLY_ITEM_IDS.has(item.id));
+  // A separator leads nothing, so the first remaining item drops its own.
+  return readOnly.map((item, index) =>
+    index === 0 && item.separatorBefore ? { ...item, separatorBefore: false } : item,
+  );
+}
+
+function buildAllThreadActionMenuItems(
   state: ThreadActionMenuState,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   return [

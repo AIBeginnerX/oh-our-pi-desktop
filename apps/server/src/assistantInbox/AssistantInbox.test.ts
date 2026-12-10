@@ -31,6 +31,7 @@ import { decideOrchestrationCommand } from "../orchestration/decider.ts";
 import { createEmptyReadModel } from "../orchestration/projector.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ASSISTANT_WAKE_MESSAGE_PREFIX } from "./wakeIdentity.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import eventsMigration from "../persistence/Migrations/001_OrchestrationEvents.ts";
@@ -38,7 +39,16 @@ import receiptsMigration from "../persistence/Migrations/002_OrchestrationComman
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStore } from "../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
-import migration from "../persistence/Migrations/077_AssistantInbox.ts";
+import inboxMigration from "../persistence/Migrations/077_AssistantInbox.ts";
+import roomMigration from "../persistence/Migrations/078_AssistantRoom.ts";
+import proposalsMigration from "../persistence/Migrations/080_ThreadProposals.ts";
+import proposalSourcesMigration from "../persistence/Migrations/081_ThreadProposalSources.ts";
+import { make as makeThreadProposals, ThreadProposals } from "../persistence/ThreadProposals.ts";
+const migration = inboxMigration.pipe(
+  Effect.andThen(roomMigration),
+  Effect.andThen(proposalsMigration),
+  Effect.andThen(proposalSourcesMigration),
+);
 import { AssistantInbox, make } from "./AssistantInbox.ts";
 import { type Connector, inboxError, type Runner } from "./Connector.ts";
 import type { LedgerEntry } from "./Ledger.ts";
@@ -199,7 +209,7 @@ it.effect("frees rejected sends and holds unknown sends until the matching confi
 );
 
 it.effect(
-  "authorizes check, answer and cancel by thread, and only answers open plain choice cards",
+  "authorizes check and cancel by thread, and the agent-facing inbox never answers a card",
   () =>
     Effect.gen(function* () {
       const { fake, inbox, repo } = yield* setup;
@@ -227,11 +237,6 @@ it.effect(
       yield* tick;
       const wrong = { ...input, threadId: "elsewhere" };
       assert.propertyVal(yield* Effect.flip(inbox.check(wrong)), "code", "exchange_not_found");
-      assert.propertyVal(
-        yield* Effect.flip(inbox.answer({ ...wrong, cardN: choice, choice: 1 })),
-        "code",
-        "exchange_not_found",
-      );
       assert.propertyVal(yield* Effect.flip(inbox.cancel(wrong)), "code", "exchange_not_found");
       const result = yield* inbox.check(input);
       assert.equal(result.status, "needs_input");
@@ -239,16 +244,11 @@ it.effect(
         result.cards.map(({ n }) => n),
         [choice, confirmation, otp, login],
       );
-      for (const cardN of [confirmation, otp, login]) {
-        assert.propertyVal(
-          yield* Effect.flip(inbox.answer({ ...input, cardN, choice: 1 })),
-          "code",
-          "card_requires_human_in_app",
-        );
-      }
+      assert.notProperty(inbox, "answer");
       assert.equal(fake.answers, 0);
-      const answer = yield* inbox.answer({ ...input, cardN: choice, choice: 2 });
+      const answer = yield* inbox.panelAnswer({ accountKey, cardN: choice, choice: 2 });
       assert.equal(answer.result, "accepted");
+      assert.equal(fake.answers, 1);
       assert.isTrue((yield* repo.ownSends(exchangeId)).has(answer.sentN!));
       for (const cardN of [choice, confirmation, otp, login])
         fake.add({ kind: "card_state", cardN, state: "closed" });
@@ -489,7 +489,7 @@ const wakeTestLayer = Layer.mergeAll(
   OrchestrationEventStoreLive,
   OrchestrationCommandReceiptRepositoryLive,
 ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
-const wakeSetup = Effect.fnUntraced(function* (autoWake = true) {
+const wakeSetup = Effect.fnUntraced(function* (autoWake = true, baseN = 0) {
   yield* TestClock.setTime(Date.parse(now));
   yield* migration;
   yield* eventsMigration;
@@ -497,8 +497,10 @@ const wakeSetup = Effect.fnUntraced(function* (autoWake = true) {
   const store = yield* OrchestrationEventStore;
   const receipts = yield* OrchestrationCommandReceiptRepository;
   const { fake, run } = fakeConnector();
+  for (let n = 0; n < baseN; n++) fake.add({ kind: "remote_seen" });
   const inbox = yield* make([{ ...connector, autoWake }], run);
   const repo = yield* makeRepository;
+  const proposals = yield* makeThreadProposals;
   const { exchangeId } = yield* inbox.send({ threadId, text: "request" });
   let thread: OrchestrationThread = {
     id: wakeThreadId,
@@ -553,6 +555,7 @@ const wakeSetup = Effect.fnUntraced(function* (autoWake = true) {
     Effect.provide(
       Layer.mergeAll(
         Layer.succeed(AssistantInbox, inbox),
+        Layer.succeed(ThreadProposals, proposals),
         Layer.succeed(OrchestrationCommandReceiptRepository, receipts),
         Layer.mock(ProjectionSnapshotQuery)({
           getThreadShellById: () =>
@@ -600,6 +603,10 @@ const wakeSetup = Effect.fnUntraced(function* (autoWake = true) {
     exchangeId,
     inbox,
     repo,
+    proposals,
+    cards: proposals
+      .listByThread(wakeThreadId)
+      .pipe(Effect.map((rows) => rows.filter((row) => row.source === "assistant"))),
     reactor,
     makeReactor,
     dispatch,
@@ -641,6 +648,65 @@ it.effect("wakes once per reply position with fixed text and check closes the ex
     }
     assert.equal((yield* h.inbox.check({ threadId, exchangeId: h.exchangeId })).status, "replied");
     assert.equal((yield* h.load).status, "done");
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("closes a woken exchange after checking from the last reply read while waiting", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup(true, 71);
+    const input = { threadId, exchangeId: h.exchangeId };
+    assert.include(yield* h.load, { base_n: 71, sent_n: 72 });
+
+    h.fake.add({ kind: "progress", text: "working" });
+    h.fake.add({ kind: "reply", text: "first reply" });
+    yield* tick;
+    const first = yield* h.inbox.check(input);
+    assert.equal(first.status, "waiting");
+    assert.deepEqual(
+      first.replies.map(({ n }) => n),
+      [74, 75],
+    );
+    for (let i = 0; i < 3; i++) {
+      const check = yield* h.inbox.check({ ...input, afterN: 75 });
+      assert.equal(check.status, "waiting");
+      assert.isEmpty(check.replies);
+    }
+
+    assert.equal(yield* h.reply(), 76);
+    yield* h.change;
+    assert.equal(h.commands.length, 1);
+    assert.include(yield* h.load, { status: "replied", woken_n: 76 });
+    const last = yield* h.inbox.check({ ...input, afterN: 75 });
+    assert.deepEqual(
+      last.replies.map(({ n }) => n),
+      [76],
+    );
+    assert.include(yield* h.load, { status: "done", delivered_n: 76 });
+    assert.equal((yield* h.inbox.send({ threadId, text: "next request" })).status, "waiting");
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("publishes done without waking when quiet follows replies read while waiting", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    const replyN = h.fake.add({ kind: "reply", text: "already read" });
+    yield* tick;
+    const result = yield* h.inbox.check({ threadId, exchangeId: h.exchangeId });
+    assert.equal(result.status, "waiting");
+    assert.deepEqual(
+      result.replies.map(({ n }) => n),
+      [replyN],
+    );
+
+    const changes = yield* h.inbox.subscribeChanges;
+    h.fake.add({ kind: "phase", state: "quiet" });
+    yield* tick;
+    assert.include(yield* h.load, { status: "done", delivered_n: replyN });
+    const event = yield* Stream.runHead(changes);
+    assert.equal(Option.getOrUndefined(event)?.status, "done");
+    yield* h.change;
+    yield* h.sweep;
+    assert.isEmpty(h.commands);
   }).pipe(Effect.provide(wakeTestLayer)),
 );
 
@@ -702,6 +768,51 @@ it.effect("does not wake connectors with autoWake disabled", () =>
     assert.equal((yield* disabled.load).status, "replied");
   }).pipe(Effect.provide(wakeTestLayer)),
 );
+for (const runtimeMode of ["auto-accept-edits", "auto", "full-access"] as const) {
+  it.effect(`does not wake a ${runtimeMode} thread and keeps the reply visible`, () =>
+    Effect.gen(function* () {
+      const h = yield* wakeSetup();
+      h.transition({ runtimeMode });
+      yield* h.reply();
+      yield* h.change;
+      yield* h.idle;
+      yield* h.sweep;
+      assert.equal(h.commands.length, 0);
+      const row = yield* h.load;
+      assert.equal(row.status, "replied");
+      assert.equal(row.wake_attempt, 0);
+      assert.equal(row.woken_n, 0);
+      assert.isNull(row.wake_message_id);
+      // Back in approval-required mode, the unwoken reply is still woken once.
+      h.transition({ runtimeMode: "approval-required" });
+      yield* h.sweep;
+      assert.equal(h.commands.length, 1);
+    }).pipe(Effect.provide(wakeTestLayer)),
+  );
+}
+
+it.effect("refuses a wake command that is not for an approval-required thread", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    const position = yield* h.reply();
+    h.transition({ runtimeMode: "full-access" });
+    const messageId = MessageId.make(`server:assistant:wake:${h.exchangeId}:1`);
+    yield* h.repo.recordWakeAttempt(h.exchangeId, 1, messageId, position);
+    const failure = yield* Effect.flip(
+      h.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`server:assistant:wake-command:${messageId}`),
+        threadId: wakeThreadId,
+        message: { messageId, role: "user", text: "wake", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        createdAt: now,
+      }),
+    );
+    assert.equal(failure._tag, "OrchestrationCommandInvariantError");
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
 it.effect("does not wake mixed exchanges", () =>
   Effect.gen(function* () {
     const h = yield* wakeSetup();
@@ -740,6 +851,17 @@ it.effect("reconciles a committed start after restart with a recorded attempt an
 
 const encodeTestData = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const panelTestLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+
+it.effect("preserves connector timestamps in the inbox timeline", () =>
+  Effect.gen(function* () {
+    const { fake, inbox } = yield* setup;
+    const observedAt = 1_795_000_100;
+    const reply = { kind: "reply" as const, text: "hello", observedAt };
+    fake.add(reply);
+    const snapshot = yield* inbox.subscribe({ accountKey }).pipe(Stream.take(1), Stream.runCollect);
+    assert.deepInclude(snapshot[0]?.entries[0], { observedAt });
+  }).pipe(Effect.provide(panelTestLayer)),
+);
 
 it.effect("streams the latest page, ordered deltas, and no empty ticks", () =>
   Effect.gen(function* () {
@@ -886,4 +1008,265 @@ it.effect("cancels the active exchange before invoking logout or remove", () =>
     }
     assert.isUndefined(yield* repo.cursor(accountKey));
   }).pipe(Effect.provide(panelTestLayer)),
+);
+
+// A final reply for a thread that cannot be woken automatically waits as a card on that thread.
+for (const runtimeMode of ["auto", "full-access"] as const) {
+  it.effect(`raises one card, and no turn, for a final reply to a ${runtimeMode} thread`, () =>
+    Effect.gen(function* () {
+      const h = yield* wakeSetup();
+      h.transition({ runtimeMode });
+      const replyN = yield* h.reply();
+      yield* h.change;
+      yield* h.change;
+      yield* h.idle;
+      assert.equal(h.commands.length, 0);
+      const cards = yield* h.cards;
+      assert.equal(cards.length, 1);
+      assert.include(cards[0], {
+        status: "pending",
+        source: "assistant",
+        threadId: wakeThreadId,
+        exchangeId: h.exchangeId,
+        accountKey,
+        replyN,
+        // The assistant's words are never stored on the card.
+        text: "",
+        submittedByLabel: "Account",
+      });
+      // Nothing was settled: the reply is still unread and not woken.
+      assert.include(yield* h.load, { status: "replied", woken_n: 0, wake_attempt: 0 });
+    }).pipe(Effect.provide(wakeTestLayer)),
+  );
+}
+
+it.effect("wakes an approval-required thread on its own and raises no card", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    yield* h.reply();
+    yield* h.change;
+    assert.equal(h.commands.length, 1);
+    assert.equal((yield* h.cards).length, 0);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("raises a card for an approval-required thread when the account does not auto-wake", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup(false);
+    yield* h.reply();
+    yield* h.change;
+    assert.equal(h.commands.length, 0);
+    assert.equal((yield* h.cards).length, 1);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("raises no card for progress or a question to the person", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    h.fake.add({ kind: "progress", text: "working" });
+    yield* tick;
+    yield* h.change;
+    assert.equal((yield* h.load).status, "waiting");
+    assert.equal((yield* h.cards).length, 0);
+
+    h.fake.add({ kind: "card", card_kind: "choice", options: ["one", "two"], state: null });
+    h.fake.add({ kind: "reply", text: "pick one" });
+    yield* tick;
+    yield* h.change;
+    assert.equal((yield* h.load).status, "needs_input");
+    assert.equal((yield* h.cards).length, 0);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("raises no card for a crew member's thread", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access", parentThreadId: ThreadId.make("lead") });
+    yield* h.reply();
+    yield* h.change;
+    assert.equal((yield* h.cards).length, 0);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("moves the open card to a newer reply instead of raising a second one", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    const first = yield* h.reply();
+    yield* h.change;
+    const second = yield* h.reply();
+    yield* h.change;
+    const cards = yield* h.cards;
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0]?.replyN, second);
+    assert.notEqual(first, second);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+const cardStatuses = <E>(h: {
+  readonly cards: Effect.Effect<ReadonlyArray<{ status: string }>, E>;
+}) => h.cards.pipe(Effect.map((rows) => rows.map((row) => row.status)));
+
+it.effect("withdraws the card once the agent has read the reply", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    yield* h.reply();
+    yield* h.change;
+    assert.deepEqual(yield* cardStatuses(h), ["pending"]);
+    yield* h.inbox.check({ threadId, exchangeId: h.exchangeId });
+    yield* h.change;
+    assert.deepEqual(yield* cardStatuses(h), ["withdrawn"]);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("withdraws the card when the exchange is cancelled", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    yield* h.reply();
+    yield* h.change;
+    yield* h.inbox.cancel({ threadId, exchangeId: h.exchangeId });
+    yield* h.change;
+    assert.deepEqual(yield* cardStatuses(h), ["withdrawn"]);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("withdraws the card when the thread is archived", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    yield* h.reply();
+    yield* h.change;
+    h.transition({ archivedAt: now });
+    yield* h.sweep;
+    assert.equal((yield* h.load).status, "orphaned");
+    assert.deepEqual(yield* cardStatuses(h), ["withdrawn"]);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("withdraws a card whose exchange ended while the server was down", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    yield* h.reply();
+    yield* h.change;
+    yield* h.inbox.cancel({ threadId, exchangeId: h.exchangeId });
+    // No reactor saw the change.
+    assert.deepEqual(
+      (yield* h.cards).map((row) => row.status),
+      ["pending"],
+    );
+    yield* h.reactor.reconcileCards;
+    assert.deepEqual(
+      (yield* h.cards).map((row) => row.status),
+      ["withdrawn"],
+    );
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("withdraws the card before the automatic wake-up, which then runs once", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    const replyN = yield* h.reply();
+    yield* h.change;
+    assert.equal((yield* h.cards).length, 1);
+    h.transition({ runtimeMode: "approval-required" });
+    yield* h.change;
+    yield* h.idle;
+    assert.equal(h.commands.length, 1);
+    assert.deepEqual(
+      (yield* h.cards).map((row) => row.status),
+      ["withdrawn"],
+    );
+    assert.equal((yield* h.load).woken_n, replyN);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("raises at most five cards for one exchange, even as each is declined", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    for (let i = 0; i < 7; i++) {
+      const replyN = yield* h.reply();
+      yield* h.change;
+      const open = yield* h.proposals.openAssistant(h.exchangeId);
+      if (Option.isSome(open)) {
+        yield* h.proposals.reject({
+          proposalId: open.value.proposalId,
+          threadId: wakeThreadId,
+          resolvedBySessionId: "session",
+        });
+        yield* h.repo.settleWake(h.exchangeId, replyN);
+      }
+    }
+    assert.equal((yield* h.cards).length, 5);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect("does not raise a card again for a reply that was declined, but does for a new one", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({ runtimeMode: "full-access" });
+    const replyN = yield* h.reply();
+    yield* h.change;
+    const [card] = yield* h.cards;
+    yield* h.proposals.reject({
+      proposalId: card!.proposalId,
+      threadId: wakeThreadId,
+      resolvedBySessionId: "session",
+    });
+    yield* h.repo.settleWake(h.exchangeId, replyN);
+    yield* h.change;
+    yield* h.sweep;
+    assert.equal((yield* h.cards).length, 1);
+    yield* h.reply();
+    yield* h.change;
+    assert.deepEqual(
+      (yield* h.cards).map((row) => row.status),
+      ["rejected", "pending"],
+    );
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+it.effect(
+  "reads a wake turn only up to the approved reply, leaving later replies to a new card",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* wakeSetup();
+      h.transition({ runtimeMode: "full-access" });
+      const first = yield* h.reply();
+      yield* h.change;
+      // A person approved the card for the first reply: its wake attempt is recorded and settled.
+      const messageId = `${ASSISTANT_WAKE_MESSAGE_PREFIX}${h.exchangeId}:1`;
+      yield* h.repo.recordWakeAttempt(h.exchangeId, 1, messageId, first);
+      yield* h.repo.settleWake(h.exchangeId, first);
+      // A second reply arrives before the woken agent calls assistant_check.
+      const second = yield* h.reply();
+      const result = yield* h.inbox.check({
+        threadId,
+        exchangeId: h.exchangeId,
+        waitSeconds: 0,
+        replyCap: first,
+      });
+      assert.deepEqual(
+        result.replies.map((row) => row.n),
+        [first],
+      );
+      assert.isTrue(result.more);
+      const row = yield* h.load;
+      assert.include(row, { delivered_n: first, status: "replied", last_reply_n: second });
+      yield* h.change;
+      const open = yield* h.proposals.openAssistant(h.exchangeId);
+      assert.isTrue(Option.isSome(open));
+      assert.equal(Option.isSome(open) ? open.value.replyN : undefined, second);
+      // An uncapped check still reads everything.
+      const all = yield* h.inbox.check({ threadId, exchangeId: h.exchangeId });
+      assert.deepEqual(
+        all.replies.map((reply) => reply.n),
+        [first, second],
+      );
+    }).pipe(Effect.provide(wakeTestLayer)),
 );

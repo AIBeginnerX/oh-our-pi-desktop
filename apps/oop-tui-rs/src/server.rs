@@ -14,9 +14,11 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 
-/// Same scopes as `AuthStandardClientScopes` in packages/contracts/src/auth.ts.
-const SCOPES: &str =
-    "orchestration:read orchestration:operate terminal:operate review:write relay:read";
+/// `AuthStandardClientScopes` in packages/contracts/src/auth.ts without `terminal:operate`. This
+/// terminal never opens the server's terminals, and a link made without full access does not
+/// carry that scope: asking for it would make the server refuse the exchange (and spend the link),
+/// so a limited device could not connect at all.
+const SCOPES: &str = "orchestration:read orchestration:operate review:write relay:read";
 const ORCHESTRATION_PROTOCOL: u64 = 1;
 /// Exit code of a server that found the data directory locked by another one.
 const LOCK_HELD_EXIT: i32 = 75;
@@ -1640,36 +1642,75 @@ pub async fn client_label() -> String {
 
 /// Runs the running server's own program as `pair` and returns what it printed (the pairing link,
 /// the token and when it expires), so the token always matches the server's version. `ttl` is
-/// passed as `--ttl`; without it the server's own default applies. Whoever may run it can already
-/// read this user's OOP data.
+/// passed as `--ttl`; without it the server's own default applies. `full_access` passes
+/// `--full-access`, for this terminal's own login only: a link for another device must stay limited.
+/// A server too old to know the flag only made full-access links, so it is run again without it.
+/// Whoever may run it can already read this user's OOP data.
 pub async fn pair_output(
     found: &Found,
     home: &Path,
     label: &str,
     ttl: Option<&str>,
+    full_access: bool,
 ) -> Option<String> {
     let port = parse_port(&found.origin)?;
     let (executable, command) = inspect(found.pid, port).await?;
     let script = parse_server_script(&command)?;
-    let home = home.to_string_lossy();
-    let mut args = vec![
-        script.as_str(),
+    let args = pair_args(&script, home, label, ttl, false);
+    if full_access {
+        let with_flag = pair_args(&script, home, label, ttl, true);
+        if let Ok(output) = run(
+            &executable,
+            &as_strs(&with_flag),
+            &[("ELECTRON_RUN_AS_NODE", "1")],
+        )
+        .await
+        {
+            return Some(output);
+        }
+    }
+    run(
+        &executable,
+        &as_strs(&args),
+        &[("ELECTRON_RUN_AS_NODE", "1")],
+    )
+    .await
+    .ok()
+}
+
+fn as_strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// The arguments of the server's `pair` command; `--full-access` only when asked for.
+fn pair_args(
+    script: &str,
+    home: &Path,
+    label: &str,
+    ttl: Option<&str>,
+    full_access: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        script,
         "pair",
         "--base-dir",
-        &home,
+        &home.to_string_lossy(),
         "--label",
         label,
-    ];
+    ]
+    .map(String::from)
+    .into();
     if let Some(ttl) = ttl {
-        args.extend(["--ttl", ttl]);
+        args.extend(["--ttl".into(), ttl.into()]);
     }
-    run(&executable, &args, &[("ELECTRON_RUN_AS_NODE", "1")])
-        .await
-        .ok()
+    if full_access {
+        args.push("--full-access".into());
+    }
+    args
 }
 
 async fn mint_local_pairing_token(found: &Found, home: &Path, label: &str) -> Option<String> {
-    parse_pairing_token(&pair_output(found, home, label, Some("1m")).await?)
+    parse_pairing_token(&pair_output(found, home, label, Some("1m"), true).await?)
 }
 
 /// Trades a one-time token for a bearer token at `/oauth/token` (form-encoded token exchange).
@@ -1941,6 +1982,24 @@ pub async fn gateway_websocket_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_terminals_own_login_asks_for_a_full_access_link() {
+        let home = Path::new("/h");
+        let own = pair_args("s.mjs", home, "oop terminal", Some("1m"), true);
+        assert_eq!(own.last().map(String::as_str), Some("--full-access"));
+        assert!(own.windows(2).any(|w| w == ["--ttl", "1m"]));
+        let phone = pair_args("s.mjs", home, "Mobile", None, false);
+        assert!(!phone.iter().any(|a| a == "--full-access"));
+        assert_eq!(phone[1], "pair");
+    }
+
+    #[test]
+    fn the_requested_scopes_leave_out_terminals_so_a_limited_link_can_connect() {
+        let scopes: Vec<&str> = SCOPES.split(' ').collect();
+        assert!(!scopes.contains(&"terminal:operate"));
+        assert!(scopes.contains(&"orchestration:operate"));
+    }
 
     #[test]
     fn the_server_is_found_in_the_app_this_client_came_with() {

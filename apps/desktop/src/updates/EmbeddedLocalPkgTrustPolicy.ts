@@ -20,7 +20,9 @@ declare const __OOP_BUILD_LOCAL_PKG_TRUST__: string | undefined;
  * build profile. Every build that sets nothing is explicitly `legacy-unsigned`,
  * which is today's behavior (the manifest hash only). Unbundled source has no
  * define and is also `legacy-unsigned`; the artifact builder proves that every
- * packaged `main.cjs` carries only the marker it expects.
+ * packaged `main.cjs` carries only the marker it expects. A `signed-feed` policy
+ * (a build given publisher feed keys) is admitted: it only adds a manifest
+ * signature check in LocalPkgUpdates and spawns no tool.
  *
  * A `developer-id` policy is valid for `LocalPkgTrust` itself but is not
  * admitted at runtime yet: the publisher and release-binding checks have not

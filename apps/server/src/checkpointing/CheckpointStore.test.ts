@@ -273,6 +273,72 @@ it.layer(TestLayer)("CheckpointStore.layer", (it) => {
     );
   });
 
+  describe("diffCheckpoints leaving files out", () => {
+    it.effect("lists every touched path and leaves excluded paths out of the patch", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const checkpointStore = yield* CheckpointStore.CheckpointStore;
+        const threadId = ThreadId.make("thread-checkpoint-store-exclude");
+        const fromCheckpointRef = checkpointRefForThreadTurn(threadId, 0);
+        const toCheckpointRef = checkpointRefForThreadTurn(threadId, 1);
+        yield* checkpointStore.captureCheckpoint({ cwd: tmp, checkpointRef: fromCheckpointRef });
+        yield* writeTextFile(NodePath.join(tmp, "notes.txt"), "plain change\n");
+        yield* writeTextFile(NodePath.join(tmp, ".envrc"), "export TOKEN=hunter2\n");
+        yield* checkpointStore.captureCheckpoint({ cwd: tmp, checkpointRef: toCheckpointRef });
+        const input = { cwd: tmp, fromCheckpointRef, toCheckpointRef, ignoreWhitespace: true };
+
+        const listed = yield* checkpointStore.diffCheckpoints({ ...input, format: "paths" });
+        expect(listed.split("\0").filter((path) => path.length > 0)).toEqual([
+          ".envrc",
+          "notes.txt",
+        ]);
+
+        const all = yield* checkpointStore.diffCheckpoints(input);
+        expect(all).toContain("hunter2");
+        const filtered = yield* checkpointStore.diffCheckpoints({
+          ...input,
+          excludePaths: [".envrc"],
+        });
+        expect(filtered).toContain("plain change");
+        expect(filtered).not.toContain("hunter2");
+        expect(filtered).not.toContain(".envrc");
+      }),
+    );
+
+    it.effect("leaves excluded paths out when git is set to show paths relative to a folder", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* git(tmp, ["config", "diff.relative", "true"]);
+        const app = NodePath.join(tmp, "app");
+        yield* (yield* FileSystem.FileSystem).makeDirectory(app);
+        yield* writeTextFile(NodePath.join(app, "keep.txt"), "first\n");
+        const checkpointStore = yield* CheckpointStore.CheckpointStore;
+        const threadId = ThreadId.make("thread-checkpoint-store-relative");
+        const fromCheckpointRef = checkpointRefForThreadTurn(threadId, 0);
+        const toCheckpointRef = checkpointRefForThreadTurn(threadId, 1);
+        yield* checkpointStore.captureCheckpoint({ cwd: app, checkpointRef: fromCheckpointRef });
+        yield* writeTextFile(NodePath.join(app, "notes.txt"), "plain change\n");
+        yield* writeTextFile(NodePath.join(app, ".envrc"), "export TOKEN=hunter2\n");
+        yield* checkpointStore.captureCheckpoint({ cwd: app, checkpointRef: toCheckpointRef });
+        const input = { cwd: app, fromCheckpointRef, toCheckpointRef, ignoreWhitespace: true };
+
+        const listed = yield* checkpointStore.diffCheckpoints({ ...input, format: "paths" });
+        expect(listed.split("\0").filter((path) => path.length > 0)).toEqual([
+          "app/.envrc",
+          "app/notes.txt",
+        ]);
+        const filtered = yield* checkpointStore.diffCheckpoints({
+          ...input,
+          excludePaths: ["app/.envrc"],
+        });
+        expect(filtered).toContain("plain change");
+        expect(filtered).not.toContain("hunter2");
+      }),
+    );
+  });
+
   describe("checkpoint file summaries", () => {
     it.effect("counts changes whose full patch exceeds the output limit", () =>
       Effect.gen(function* () {

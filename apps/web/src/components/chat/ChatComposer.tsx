@@ -101,6 +101,11 @@ import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { getTerminalFocusOwner } from "../../lib/terminalFocus";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { useT } from "../../i18n";
+import { useEnvironmentAccessTier } from "../../state/session";
+import {
+  agentResponseDisabledReasonForTier,
+  composerDisabledReasonForTier,
+} from "./runtimeModeCeiling.logic";
 import { expandPastedTextReferences } from "~/lib/composerContextRecords";
 import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../ComposerPromptEditor";
 import {
@@ -266,6 +271,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onFileOpen,
   } = props;
   const t = useT();
+  // A view-only device cannot send messages or answer the agent; the server refuses either.
+  const accessTier = useEnvironmentAccessTier(environmentId);
+  const accessDisabledReason = composerDisabledReasonForTier(accessTier);
+  // Approval and question prompts are answered only by a session that operates threads.
+  const agentResponseDisabledReason = agentResponseDisabledReasonForTier(accessTier);
   const askSideQuestion = useAtomCommand(threadEnvironment.askSideQuestion, {
     reportFailure: false,
     reportDefect: false,
@@ -619,7 +629,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerDraftTarget,
     composerProjectMemoryReferences,
     environmentId,
-    externalSendDisabledReason,
+    externalSendDisabledReason: accessDisabledReason ?? externalSendDisabledReason,
     gitCwd,
     keybindings,
     liveBackgroundAgentCount,
@@ -1860,6 +1870,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           activePendingApproval.requestId,
                         )}
                         options={activePendingApproval.options}
+                        disabledReason={
+                          agentResponseDisabledReason === null
+                            ? null
+                            : t(agentResponseDisabledReason)
+                        }
                         onRespondToApproval={onRespondToApproval}
                       />
                     </ComposerBanner.Actions>
@@ -1877,6 +1892,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onToggleOption={onSelectActivePendingUserInputOption}
                     onAdvance={onAdvanceActivePendingUserInput}
                     onDismiss={onDismissActivePendingUserInput}
+                    disabledReason={
+                      agentResponseDisabledReason === null ? null : t(agentResponseDisabledReason)
+                    }
                   />
                 ) : !isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan ? (
                   <ComposerPlanFollowUpBanner
@@ -1897,6 +1915,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       onToggleOption={onSelectActivePendingUserInputOption}
                       onAdvance={onAdvanceActivePendingUserInput}
                       onDismiss={onDismissActivePendingUserInput}
+                      disabledReason={
+                        agentResponseDisabledReason === null ? null : t(agentResponseDisabledReason)
+                      }
                     />
                     {!isChoiceOnlyPendingQuestion ||
                     activePendingProgress?.activeQuestion?.multiSelect ? (
@@ -2556,24 +2577,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       promptSuggestion={visiblePromptSuggestion?.text}
                       onAcceptPromptSuggestion={acceptPromptSuggestion}
                       placeholder={
-                        isComposerApprovalState
-                          ? "Resolve this approval request to continue"
-                          : activePendingProgress
-                            ? isChoiceOnlyPendingQuestion
-                              ? "Choose an option above"
-                              : "Type your own answer, or leave this blank to use the selected option"
-                            : showPlanFollowUpPrompt && activeProposedPlan
-                              ? "Add feedback to refine the plan, or leave this blank to implement it"
-                              : projectSelectionRequired
-                                ? "Choose a project above to start a thread"
-                                : showProviderUnavailable
-                                  ? "Enable a provider in Settings to send a message"
-                                  : phase === "disconnected"
-                                    ? DISCONNECTED_COMPOSER_PLACEHOLDER
-                                    : (runningComposerPlaceholder ??
-                                      "Ask anything, @tag files/folders, $use skills, or / for commands")
+                        accessDisabledReason !== null
+                          ? t(accessDisabledReason)
+                          : isComposerApprovalState
+                            ? "Resolve this approval request to continue"
+                            : activePendingProgress
+                              ? isChoiceOnlyPendingQuestion
+                                ? "Choose an option above"
+                                : "Type your own answer, or leave this blank to use the selected option"
+                              : showPlanFollowUpPrompt && activeProposedPlan
+                                ? "Add feedback to refine the plan, or leave this blank to implement it"
+                                : projectSelectionRequired
+                                  ? "Choose a project above to start a thread"
+                                  : showProviderUnavailable
+                                    ? "Enable a provider in Settings to send a message"
+                                    : phase === "disconnected"
+                                      ? DISCONNECTED_COMPOSER_PLACEHOLDER
+                                      : (runningComposerPlaceholder ??
+                                        "Ask anything, @tag files/folders, $use skills, or / for commands")
                       }
                       disabled={
+                        accessDisabledReason !== null ||
                         isConnecting ||
                         isComposerApprovalState ||
                         projectSelectionRequired ||

@@ -48,6 +48,7 @@ export interface IssuedSession {
   readonly expiresAt: DateTime.DateTime;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
+  readonly runtimeModeCeiling?: RuntimeMode;
 }
 
 export interface VerifiedSession {
@@ -59,7 +60,10 @@ export interface VerifiedSession {
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
-  /** The most an MCP client approved through OAuth may hand to the threads it drives. */
+  /**
+   * The most the threads this session drives may run with: set for MCP clients approved through
+   * OAuth and for devices paired without full access. Absent means no ceiling.
+   */
   readonly runtimeModeCeiling?: RuntimeMode;
 }
 
@@ -405,6 +409,14 @@ export class SessionStore extends Context.Service<
       SessionCredentialInternalError
     >;
     readonly streamChanges: Stream.Stream<SessionCredentialChange>;
+    /**
+     * Whether the session exists, is not revoked and has not expired. Unlike `listActive`, a
+     * connected socket does not keep an expired session alive: this asks whether the credential
+     * itself would still be accepted.
+     */
+    readonly isLive: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<boolean, SessionCredentialInternalError>;
     readonly revoke: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
@@ -475,6 +487,9 @@ function toClientMetadata(record: {
     ...(record.browser ? { browser: record.browser } : {}),
   };
 }
+
+const ceilingField = (runtimeModeCeiling: RuntimeMode | null | undefined) =>
+  runtimeModeCeiling ? { runtimeModeCeiling } : {};
 
 function toAuthClientSession(input: Omit<AuthClientSession, "current">): AuthClientSession {
   return {
@@ -559,6 +574,7 @@ export const make = Effect.gen(function* () {
           subject: row.value.subject,
           scopes: row.value.scopes,
           method: row.value.method,
+          ...ceilingField(row.value.runtimeModeCeiling),
           client: toClientMetadata(row.value.client),
           issuedAt: row.value.issuedAt,
           expiresAt: row.value.expiresAt,
@@ -696,6 +712,7 @@ export const make = Effect.gen(function* () {
         subject: claims.sub,
         scopes: claims.scopes,
         method: claims.method,
+        ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
         client: {
           label: client.label ?? null,
           ipAddress: client.ipAddress ?? null,
@@ -731,6 +748,7 @@ export const make = Effect.gen(function* () {
           subject: claims.sub,
           scopes: claims.scopes,
           method: claims.method,
+          ...ceilingField(claims.rtc),
           client,
           issuedAt,
           expiresAt,
@@ -747,6 +765,7 @@ export const make = Effect.gen(function* () {
         expiresAt: expiresAt,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+        ...ceilingField(claims.rtc),
       } satisfies IssuedSession;
     },
   );
@@ -845,7 +864,9 @@ export const make = Effect.gen(function* () {
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-        ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
+        // The signed claim and the stored row are written together; the row also covers
+        // WebSocket tickets, which carry only the session id.
+        ...ceilingField(claims.rtc ?? row.value.runtimeModeCeiling),
       } satisfies VerifiedSession;
     },
   );
@@ -954,6 +975,7 @@ export const make = Effect.gen(function* () {
       expiresAt: row.value.expiresAt,
       subject: row.value.subject,
       scopes: row.value.scopes,
+      ...ceilingField(row.value.runtimeModeCeiling),
     } satisfies VerifiedSession;
   });
 
@@ -972,6 +994,7 @@ export const make = Effect.gen(function* () {
           subject: row.subject,
           scopes: row.scopes,
           method: row.method,
+          ...ceilingField(row.runtimeModeCeiling),
           client: toClientMetadata(row.client),
           issuedAt: row.issuedAt,
           expiresAt: row.expiresAt,
@@ -979,6 +1002,16 @@ export const make = Effect.gen(function* () {
           connected: connectedSessions.has(row.sessionId),
         }),
       );
+    },
+    Effect.mapError((cause) => new ActiveSessionsListError({ cause })),
+  );
+
+  const isLive: SessionStore["Service"]["isLive"] = Effect.fn("SessionStore.isLive")(
+    function* (sessionId) {
+      const row = yield* authSessions.getById({ sessionId });
+      if (Option.isNone(row) || row.value.revokedAt !== null) return false;
+      const now = yield* DateTime.now;
+      return row.value.expiresAt.epochMilliseconds > now.epochMilliseconds;
     },
     Effect.mapError((cause) => new ActiveSessionsListError({ cause })),
   );
@@ -1049,6 +1082,7 @@ export const make = Effect.gen(function* () {
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
+    isLive,
     revoke,
     revokeAllExcept,
     markConnected,

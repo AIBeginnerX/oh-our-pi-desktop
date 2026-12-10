@@ -18,6 +18,8 @@ import { useRef, useState, type ReactNode } from "react";
 
 import { useAtomCommand } from "~/state/use-atom-command";
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { useEnvironmentAccessTier } from "~/state/session";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 import { cn } from "~/lib/utils";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { formatRelativeTimeLabel } from "~/timestampFormat";
@@ -575,6 +577,9 @@ export function PullRequestSummaryTab({
     });
   };
 
+  // Everything on this tab that writes to the host needs operate scope on this environment; a
+  // device without it keeps reading.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
   const update = useAtomCommand(pullRequestEnvironment.update, { reportFailure: false });
   const updateComment = useAtomCommand(pullRequestEnvironment.updateComment, {
     reportFailure: false,
@@ -611,7 +616,7 @@ export function PullRequestSummaryTab({
     cwd: detail.workspaceRoot,
     environmentId,
     threadRef,
-    canEdit: (comment) => canEditPullRequestComment(detail, comment),
+    canEdit: (comment) => canOperate && canEditPullRequestComment(detail, comment),
     editingId: editingCommentId,
     saving: commentSaving,
     onEdit: (comment) =>
@@ -783,7 +788,8 @@ export function PullRequestSummaryTab({
                   nobody why, and "you need write access" is the answer to the question a reader
                   actually has. Azure DevOps is the exception — it takes a reviewer but will not
                   say who could be one, so there is nothing to open. */}
-              {detail.capabilities.reviewers.request &&
+              {canOperate &&
+              detail.capabilities.reviewers.request &&
               detail.capabilities.reviewers.listCandidates ? (
                 <PullRequestReviewerPicker
                   environmentId={environmentId}
@@ -795,7 +801,7 @@ export function PullRequestSummaryTab({
           </MetaRow>
           {/* The row is shown empty only where a label could be put on it from here; on a host
               with none to offer, an empty row is a row about nothing. */}
-          {detail.labels.length > 0 || detail.capabilities.labels === true ? (
+          {detail.labels.length > 0 || (canOperate && detail.capabilities.labels === true) ? (
             <MetaRow icon={<TagIcon className="size-3.5" />} label="Labels">
               <span className="flex min-w-0 flex-wrap items-center gap-1">
                 {detail.labels.length === 0 ? (
@@ -810,7 +816,7 @@ export function PullRequestSummaryTab({
                     />
                   ))
                 )}
-                {detail.capabilities.labels === true ? (
+                {canOperate && detail.capabilities.labels === true ? (
                   <PullRequestLabelPicker
                     environmentId={environmentId}
                     reference={reference}
@@ -848,7 +854,7 @@ export function PullRequestSummaryTab({
                 environmentId={environmentId}
                 threadRef={threadRef}
               />
-              {canEditPullRequestChangeRequest(detail) ? (
+              {canOperate && canEditPullRequestChangeRequest(detail) ? (
                 <PullRequestEditButton
                   aria-label="Edit description"
                   onClick={() => setBodyScope(detail.url)}

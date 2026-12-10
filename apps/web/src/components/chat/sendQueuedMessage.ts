@@ -60,6 +60,8 @@ import {
   revokeBlobPreviewUrl,
 } from "../ChatView.logic";
 import { toastManager } from "../ui/toast";
+import { readEnvironmentAccessTier } from "../../state/session";
+import { requestFailureMessage, tierCanOperate } from "./runtimeModeCeiling.logic";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "./composerPromptHistory";
 
@@ -275,6 +277,9 @@ export async function sendQueuedMessage(
 ): Promise<void> {
   const { environmentId, threadId } = threadRef;
   const threadKey = scopedThreadKey(threadRef);
+  // A device that only views or suggests cannot start turns: leave the message queued rather
+  // than send a command the server refuses.
+  if (!tierCanOperate(readEnvironmentAccessTier(environmentId))) return;
   const queue = useQueuedMessageStore.getState();
   const message = queue.beginSend(
     threadKey,
@@ -454,7 +459,7 @@ export async function sendQueuedMessage(
     toastManager.add({
       type: "error",
       title: title ? `Queued message not sent in "${title}"` : "Queued message not sent",
-      description: error instanceof Error ? error.message : "Use Send now to try again.",
+      description: requestFailureMessage(error, "Use Send now to try again."),
     });
   }
 }

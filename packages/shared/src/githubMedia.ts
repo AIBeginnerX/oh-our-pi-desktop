@@ -54,6 +54,28 @@ export function githubMediaFetchUrl(source: string): string | null {
 }
 
 /**
+ * The `owner/repo` a fetch URL from {@link githubMediaFetchUrl} belongs to, or null when it
+ * names none: a `user-attachments` upload is addressed by an id alone, and an LFS pointer's
+ * path is not trusted to carry its repository.
+ */
+export function githubMediaRepository(fetchUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(fetchUrl);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  const isRepositoryScoped =
+    host === RAW_HOST ||
+    ((host === "github.com" || host === "www.github.com") &&
+      LEGACY_ATTACHMENT_PATH_PATTERN.test(url.pathname));
+  if (!isRepositoryScoped) return null;
+  const [, owner, name] = url.pathname.split("/");
+  return owner && name ? `${owner}/${name}` : null;
+}
+
+/**
  * Last path segment, for the signed URL's display name. A percent sequence GitHub accepts but
  * `decodeURIComponent` rejects is left encoded rather than failing the whole asset.
  */

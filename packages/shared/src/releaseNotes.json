@@ -1,6 +1,44 @@
 {
   "versions": [
     {
+      "version": "0.0.170",
+      "date": "2026-12-10",
+      "highlights": [
+        {
+          "en": "New Assistant room: open it from a thread's right-panel add menu to see an assistant's conversation next to the messages you send to coding threads in the same project. Forward a reply as a quote, send one message to up to three recipients, or turn on Auto review once to have each answer shared with the others for one round.",
+          "ko": "새 기능 어시스턴트 대화방: 스레드의 오른쪽 패널 추가 메뉴에서 열면, 비서와의 대화를 같은 프로젝트의 코딩 스레드에 보낸 메시지와 나란히 볼 수 있습니다. 답을 인용으로 전달하거나, 한 메시지를 최대 세 곳에 함께 보내거나, 한 번 자동 검토를 켜서 각 답을 서로에게 한 차례 공유할 수 있습니다."
+        },
+        {
+          "en": "A new pairing level, View and suggest: the device reads threads, diffs and status and can suggest messages. A suggestion runs only after you approve it at this computer or from a device that can run threads. Choose it in Settings > Connections > Create pairing link; the device name is required.",
+          "ko": "새 페어링 등급 보기·제안: 이 기기는 스레드·diff·상태를 읽고 메시지를 제안할 수 있습니다. 제안은 이 컴퓨터나 스레드를 실행할 수 있는 기기에서 승인해야만 실행됩니다. 설정 → 연결에서 페어링 링크를 만들 때 고르며, 기기 이름을 반드시 적어야 합니다."
+        },
+        {
+          "en": "Newly paired devices are limited by default: they run threads in Auto mode or below and cannot open terminals. The Connect mobile QR code always pairs a limited phone; turn on Allow full access on this device when you create a link for a device that needs more. Devices you paired before keep the access they had.",
+          "ko": "새로 페어링하는 기기는 기본이 제한형입니다. 자동 모드 이하로만 스레드를 실행하고 터미널을 열 수 없습니다. 모바일 연결 QR 코드는 항상 제한형으로 페어링하며, 더 필요한 기기는 링크를 만들 때 전체 권한을 허용합니다. 이전에 페어링한 기기는 기존 권한을 그대로 유지합니다."
+        },
+        {
+          "en": "Devices that cannot run threads (View only, View and suggest) now see less: no provider credentials or account names, no files git ignores or anything under .git, pull requests only from the project's own repository, and no Assistant inbox, Assistant room or Device screens. A View only link can now be added from another OOP app.",
+          "ko": "스레드를 실행할 수 없는 기기(보기 전용, 보기·제안)가 볼 수 있는 범위가 줄었습니다. 공급자 자격 증명과 계정 이름, git이 무시하는 파일과 .git 아래 파일은 읽을 수 없고, 풀 리퀘스트는 프로젝트 자신의 저장소 것만 보이며, 어시스턴트 받은편지함·대화방·기기 화면은 열리지 않습니다. 보기 전용 링크를 다른 OOP 앱에서 환경으로 추가할 수 있게 됐습니다."
+        },
+        {
+          "en": "An assistant's reply now continues the thread by itself only when the thread is in approval-required mode. On any other thread the reply waits as a card: read it in the inbox, then approve the card to let the agent read that reply and continue. Agents can no longer answer an assistant's confirmation cards; answer them in the inbox panel.",
+          "ko": "비서의 답이 오면 스레드가 스스로 이어지는 것은 승인 필요 모드일 때뿐입니다. 그 밖의 스레드에서는 답이 카드로 대기합니다. 받은편지함에서 답을 읽고 카드를 승인하면 에이전트가 그 답을 읽고 이어서 작업합니다. 에이전트는 더 이상 비서의 확인 카드에 답할 수 없으며, 받은편지함 패널에서 직접 답합니다."
+        },
+        {
+          "en": "Remote access no longer has to open this computer to the network: with the Network access switch on, OOP keeps listening only on this computer and other devices connect through an OOP Connect relay or Tailscale HTTPS. Listening on the local network is a separate switch.",
+          "ko": "원격 접속을 켜도 이 컴퓨터를 네트워크에 열지 않아도 됩니다. 설정의 원격 접속 스위치를 켜면 OOP는 계속 이 컴퓨터에서만 듣고, 다른 기기는 OOP Connect 릴레이나 Tailscale HTTPS로 연결합니다. 같은 네트워크에서 직접 듣는 것은 별도 스위치입니다."
+        },
+        {
+          "en": "A new installation starts threads in Auto mode. Existing installations keep the mode they use now.",
+          "ko": "새로 설치하면 스레드가 자동 모드로 시작합니다. 기존 설치는 지금 쓰는 모드를 그대로 유지합니다."
+        },
+        {
+          "en": "Fixes: the sidebar no longer stays on Working after a terminal stream error. Git status and diffs work when the host's language is not English. An assistant account no longer locks while an agent is waiting on its errand.",
+          "ko": "수정: 터미널 스트림 오류 뒤에 사이드바가 작업 중으로 멈춰 있지 않습니다. 호스트 언어가 영어가 아니어도 git 상태와 diff가 동작합니다. 에이전트가 심부름의 답을 기다리는 동안 비서 계정이 잠기지 않습니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.169",
       "date": "2026-12-08",
       "highlights": [

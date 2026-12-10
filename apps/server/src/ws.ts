@@ -1,3 +1,5 @@
+import { parseGitHubRepositoryNameWithOwnerFromRemoteUrl } from "@t3tools/shared/git";
+import { githubMediaFetchUrl, githubMediaRepository } from "@t3tools/shared/githubMedia";
 import {
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -24,20 +26,27 @@ import {
   type AuthEnvironmentScope,
   AssistantInboxRpcError,
   AuthOrchestrationOperateScope,
+  AuthSessionId,
   AuthReviewWriteScope,
+  AuthTerminalOperateScope,
   CommandId,
   CrewRetryTaskError,
   CrewScorecardReadError,
   CrewStopTasksError,
+  DeviceOperationError,
   type DiscoveredLocalServerList,
   EventId,
   type EditorId,
+  type ServerProvider,
   type OrchestrationClientOrigin,
   type OrchestrationCommand,
   type GitActionProgressEvent,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
   type OrchestrationEvent,
+  RuntimeModeCeilingError,
+  type ClientOrchestrationCommand,
+  type ThreadId,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetThreadHandoffSeedError,
   OrchestrationGetSnapshotError,
@@ -63,6 +72,12 @@ import {
   RpcClientId,
   EnvironmentAuthorizationError,
   SelectedChecksThreadNotFoundError,
+  MessageId,
+  ThreadProposalError,
+  ThreadProposalId,
+  type ThreadProposal,
+  type ThreadProposalErrorReason,
+  type ThreadProposalResolveInput,
   TaskResultRejectedError,
   TaskResultThreadNotFoundError,
   type TerminalAttachStreamEvent,
@@ -74,6 +89,8 @@ import {
   WsRpcGroup,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import { resolveProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
+import { normalizeProposalText, validateProposalText } from "@t3tools/shared/proposalText";
 import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
@@ -123,8 +140,32 @@ import { buildThreadHandoffSeed } from "./orchestration/threadHandoffSeed.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { withTerminalOutputWindow } from "./terminal/OutputProtocol.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
+import { RoomReactor } from "./assistantRoom/RoomReactor.ts";
+import { makeRoomRepository } from "./assistantRoom/RoomRepository.ts";
 import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
-import { InboxError } from "./assistantInbox/Connector.ts";
+import { InboxError, inboxError } from "./assistantInbox/Connector.ts";
+import {
+  forwardFromAssistantRoom,
+  readAssistantRoomTimeline,
+  startAssistantRoom,
+} from "./assistantRoom/AssistantRoom.ts";
+import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
+import { ProjectionTurnRepository } from "./persistence/Services/ProjectionTurns.ts";
+import * as ThreadProposals from "./persistence/ThreadProposals.ts";
+import { THREAD_MESSAGE_BUSY_DETAIL } from "./orchestration/decider.ts";
+import {
+  PROPOSAL_ALREADY_STARTED_DETAIL,
+  PROPOSAL_MODE_CHANGED_DETAIL,
+  proposalCommandId,
+  proposalMessageId,
+  usesProposalNamespace,
+} from "./proposals/proposalIdentity.ts";
+import { isProposalThreadBusy, loadProposalThread } from "./proposals/proposalThreads.ts";
+import {
+  approvedWakeCommandId,
+  ASSISTANT_WAKE_MESSAGE_PREFIX,
+  wakePrompt,
+} from "./assistantInbox/wakeIdentity.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -133,6 +174,23 @@ import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/Atta
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
+import {
+  projectProviderInstallStateForReadOnlyClient,
+  projectServerLifecycleEventForReadOnlyClient,
+  projectPullRequestRoutingForReadOnlyClient,
+  projectPullRequestRoutingIdentityForReadOnlyClient,
+  projectServerObservabilityForReadOnlyClient,
+  projectServerProviderForReadOnlyClient,
+  projectSourceControlDiscoveryForReadOnlyClient,
+  withholdServerConfigPathsForReadOnlyClient,
+  withholdTraceDiagnosticsPathsForReadOnlyClient,
+  projectServerSettingsForReadOnlyClient,
+  projectUsageLimitSourcesForReadOnlyClient,
+  projectUsageSummaryForReadOnlyClient,
+  withExecutableNameOnly,
+} from "./readOnlyConfigProjection.ts";
+import type { ReadOnlySessionFilePolicyContext } from "./workspace/readOnlySessionFilePolicy.ts";
+import { loadReadOnlySessionPolicy } from "./workspace/loadReadOnlySessionPolicy.ts";
 import { readWorkflowScript } from "./orchestration/workflowScriptQuery.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as BundledSkills from "./skills/BundledSkills.ts";
@@ -160,11 +218,16 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import { authorizeWsRpcHandlers, requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
 import {
-  authorizeWsRpcHandlers,
-  requiredScopeForRpcMethod,
-  requiredScopeForDeviceList,
-} from "./auth/RpcAuthorization.ts";
+  ScheduledPromptAboveCeilingError,
+  assertThreadsWithinCeiling,
+  deviceConfigureGuardedChanges,
+  enforceCommandCeiling,
+  planSettingsPatchForCeiling,
+  workspacePathsOfCommand,
+} from "./auth/RuntimeModeCeilingPolicy.ts";
+import { expandHomePathWith } from "./pathExpansion.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
@@ -227,6 +290,9 @@ import {
 } from "./ws.shellStream.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
+
+/** Stands where free text is withheld from a session without operate. */
+const REDACTED_DIAGNOSTIC_TEXT = "(withheld)";
 
 const isInboxError = Schema.is(InboxError);
 const isThreadHandoffSeedError = Schema.is(OrchestrationGetThreadHandoffSeedError);
@@ -417,6 +483,7 @@ const makeWsRpcLayer = (
       const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
       const terminalManager = yield* TerminalManager.TerminalManager;
       const previewManager = yield* PreviewManager.PreviewManager;
+      const assistantRoom = yield* Effect.serviceOption(RoomReactor);
       const assistantInbox = yield* AssistantInbox;
       const deviceService = yield* DeviceService.DeviceService;
       const deviceHostContext =
@@ -479,6 +546,10 @@ const makeWsRpcLayer = (
         ),
       );
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const threadProposals = yield* ThreadProposals.ThreadProposals;
+      const proposalTurns = yield* ProjectionTurnRepository.pipe(
+        Effect.provide(ProjectionTurnRepositoryLive),
+      );
       const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map(
@@ -492,8 +563,7 @@ const makeWsRpcLayer = (
       );
       const sourceControlRepositories =
         yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      const pullRequests = yield* PullRequestService.PullRequestService;
-      const withPullRequestViewer = pullRequests.withRoutingCredential;
+      const pullRequestService = yield* PullRequestService.PullRequestService;
       const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
       const sessions = yield* SessionStore.SessionStore;
@@ -508,23 +578,56 @@ const makeWsRpcLayer = (
           message: `The authenticated token is missing required scope: ${requiredScope}.`,
           requiredScope,
         });
+      // A device paired without full access may drive agents only up to this mode. Absent: no limit.
+      const runtimeModeCeiling = currentSession.runtimeModeCeiling;
+      const ceilingQueries = {
+        getThreadShell: projectionSnapshotQuery.getThreadShellById,
+        getProjectShell: projectionSnapshotQuery.getProjectShellById,
+      };
+      /** Refuses when this session has a ceiling and a thread runs above it. */
+      const assertThreadsWithinSessionCeiling = (threadIds: ReadonlyArray<ThreadId>) =>
+        runtimeModeCeiling === undefined
+          ? Effect.void
+          : assertThreadsWithinCeiling(threadIds, runtimeModeCeiling, ceilingQueries);
+      /** Whether every thread runs within this session's ceiling, for results that carry no error. */
+      const threadsWithinSessionCeiling = (threadIds: ReadonlyArray<ThreadId>) =>
+        assertThreadsWithinSessionCeiling(threadIds).pipe(
+          Effect.as(true),
+          Effect.catchTag("RuntimeModeCeilingError", () => Effect.succeed(false)),
+        );
       const workspaceOnly = !currentSession.scopes.includes(AuthOrchestrationOperateScope);
+      // A session without operate reads pull requests of its registered project only. Every call
+      // goes through the restricted service, so a lookup added later is covered without a change here.
+      const pullRequests = workspaceOnly
+        ? PullRequestService.restrictToOwnRepository(pullRequestService)
+        : pullRequestService;
+      const withPullRequestViewer = pullRequests.withRoutingCredential;
+      // A session without `orchestration:operate` gets an allow-listed view of the settings and
+      // of provider status; the others get the full, secret-redacted versions.
+      const settingsForClient = workspaceOnly
+        ? projectServerSettingsForReadOnlyClient
+        : ServerSettings.redactServerSettingsForClient;
+      const providersForClient = (providers: ReadonlyArray<ServerProvider>) =>
+        workspaceOnly ? providers.map(projectServerProviderForReadOnlyClient) : providers;
       const workspaceVerificationError = (message: string) =>
         new EnvironmentAuthorizationError({
           message,
           requiredScope: AuthOrchestrationOperateScope,
         });
+      const isRegisteredWorkspace = (cwd: string) =>
+        Effect.gen(function* () {
+          const project = yield* projectionSnapshotQuery.getActiveProjectByWorkspaceRoot(cwd);
+          if (Option.isSome(project)) return true;
+          const threadId = yield* projectionSnapshotQuery.getActiveThreadIdByWorktreePath(cwd);
+          return Option.isSome(threadId);
+        }).pipe(
+          Effect.mapError(() =>
+            workspaceVerificationError("Failed to verify the registered workspace."),
+          ),
+        );
       const requireRegisteredWorkspace = (cwd: string) =>
         workspaceOnly
-          ? Effect.gen(function* () {
-              const project = yield* projectionSnapshotQuery.getActiveProjectByWorkspaceRoot(cwd);
-              if (Option.isSome(project)) return true;
-              const threadId = yield* projectionSnapshotQuery.getActiveThreadIdByWorktreePath(cwd);
-              return Option.isSome(threadId);
-            }).pipe(
-              Effect.mapError(() =>
-                workspaceVerificationError("Failed to verify the registered workspace."),
-              ),
+          ? isRegisteredWorkspace(cwd).pipe(
               Effect.flatMap((registered) =>
                 registered
                   ? Effect.void
@@ -532,8 +635,32 @@ const makeWsRpcLayer = (
               ),
             )
           : Effect.void;
+      /**
+       * For work that writes files or runs git, scripts or checks in a directory: a session
+       * without `orchestration:operate` or with a runtime mode ceiling may only name a project
+       * root or a thread's worktree, never an arbitrary directory on this machine. Sessions
+       * with neither restriction are not checked.
+       */
+      const requireRegisteredWorkspaceForWork = (cwd: string) =>
+        workspaceOnly
+          ? requireRegisteredWorkspace(cwd)
+          : runtimeModeCeiling === undefined
+            ? Effect.void
+            : isRegisteredWorkspace(cwd).pipe(
+                Effect.flatMap((registered) =>
+                  registered
+                    ? Effect.void
+                    : Effect.fail(
+                        new EnvironmentAuthorizationError({
+                          message:
+                            "This device may only work in a registered project or thread worktree.",
+                          requiredScope: AuthOrchestrationOperateScope,
+                        }),
+                      ),
+                ),
+              );
       const requireVcsWorkspace = (cwd: string) => {
-        if (!workspaceOnly) return Effect.void;
+        if (!workspaceOnly) return requireRegisteredWorkspaceForWork(cwd);
         if (!currentSession.scopes.includes(AuthReviewWriteScope)) {
           return requireRegisteredWorkspace(cwd);
         }
@@ -543,6 +670,28 @@ const makeWsRpcLayer = (
       };
       const fileSystem = yield* FileSystem.FileSystem;
       const assetPath = yield* Path.Path;
+      // A session without `orchestration:operate` reads workspace files under this policy: no
+      // git metadata, credential files, ignored files, home directory or server state.
+      const readOnlySessionPolicy: ReadOnlySessionFilePolicyContext | undefined = workspaceOnly
+        ? yield* loadReadOnlySessionPolicy(config)
+        : undefined;
+      const readOnlySessionOptions =
+        readOnlySessionPolicy === undefined
+          ? undefined
+          : { readOnlySession: readOnlySessionPolicy };
+      // A session with `review:write` but without operate reads diffs only for files it could
+      // read directly: the same policy as file reads, applied to every path a diff would show.
+      const reviewReadOptions =
+        readOnlySessionPolicy === undefined
+          ? undefined
+          : {
+              readablePaths: (root: string, paths: ReadonlyArray<string>) =>
+                workspaceEntries.readablePathsForReadOnlySession({
+                  cwd: root,
+                  paths,
+                  policy: readOnlySessionPolicy,
+                }),
+            };
       const requireCanonicalWorkspaceFile = Effect.fn("ws.requireCanonicalWorkspaceFile")(
         function* (canonicalFile: string | null, workspaceRoot?: string) {
           const roots =
@@ -574,12 +723,130 @@ const makeWsRpcLayer = (
               relative !== ".." &&
               !relative.startsWith(`..${assetPath.sep}`) &&
               !assetPath.isAbsolute(relative)
-            )
-              return;
+            ) {
+              if (readOnlySessionPolicy === undefined) return;
+              const readable = yield* workspaceEntries.readablePathsForReadOnlySession({
+                cwd: canonicalRoot.value,
+                paths: [relative],
+                policy: readOnlySessionPolicy,
+              });
+              if (readable.has(relative)) return;
+              return yield* authorizationError(AuthOrchestrationOperateScope);
+            }
           }
           return yield* authorizationError(AuthOrchestrationOperateScope);
         },
       );
+      /** Whether `candidate` lies strictly inside `root`, judged on real paths; any failure is "no". */
+      const isInsideDirectory = (root: string, candidate: string) =>
+        Effect.gen(function* () {
+          const expandedRoot = expandHomePathWith(root.trim(), assetPath);
+          const expandedCandidate = expandHomePathWith(candidate.trim(), assetPath);
+          if (!assetPath.isAbsolute(expandedRoot) || !assetPath.isAbsolute(expandedCandidate)) {
+            return false;
+          }
+          const realRoot = yield* fileSystem.realPath(expandedRoot);
+          const resolved = assetPath.resolve(expandedCandidate);
+          // A destination that does not exist yet is judged by its deepest existing parent.
+          let existing = resolved;
+          let realExisting: string | undefined;
+          while (realExisting === undefined) {
+            realExisting = yield* fileSystem
+              .realPath(existing)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (realExisting === undefined) {
+              const parent = assetPath.dirname(existing);
+              if (parent === existing) return false;
+              existing = parent;
+            }
+          }
+          const real = assetPath.join(realExisting, assetPath.relative(existing, resolved));
+          const relative = assetPath.relative(realRoot, real);
+          return (
+            relative !== "" &&
+            relative !== ".." &&
+            !relative.startsWith(`..${assetPath.sep}`) &&
+            !assetPath.isAbsolute(relative)
+          );
+        }).pipe(Effect.orElseSucceed(() => false));
+      /**
+       * A session with a ceiling may only create projects under the owner's "add project" base
+       * directory: any other folder it registered would count as a "registered workspace" and so
+       * unlock the file and git calls above for that folder. Always true without a ceiling.
+       */
+      const isProjectLocationWithinCeiling = (location: string) =>
+        runtimeModeCeiling === undefined
+          ? Effect.succeed(true)
+          : serverSettings.getSettings.pipe(
+              Effect.flatMap((settings) =>
+                settings.addProjectBaseDirectory.trim().length === 0
+                  ? Effect.succeed(false)
+                  : isInsideDirectory(settings.addProjectBaseDirectory, location),
+              ),
+              Effect.orElseSucceed(() => false),
+            );
+      const requireProjectLocationWithinCeiling = (location: string) =>
+        isProjectLocationWithinCeiling(location).pipe(
+          Effect.flatMap((allowed) =>
+            allowed
+              ? Effect.void
+              : Effect.fail(
+                  new EnvironmentAuthorizationError({
+                    message:
+                      "This device may only create projects inside the add-project base directory set on this computer.",
+                    requiredScope: AuthOrchestrationOperateScope,
+                  }),
+                ),
+          ),
+        );
+      /**
+       * The directories a client command points the server at must be ones the owner registered,
+       * or (for a new thread's worktree) under the server's own worktrees directory.
+       */
+      const requireCommandWorkspacesWithinCeiling = (command: ClientOrchestrationCommand) =>
+        runtimeModeCeiling === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              const paths = workspacePathsOfCommand(command);
+              const refuse = (message: string) =>
+                new RuntimeModeCeilingError({ message, ceiling: runtimeModeCeiling });
+              for (const root of paths.projectRoots) {
+                const alreadyProject = Option.isSome(
+                  yield* projectionSnapshotQuery.getActiveProjectByWorkspaceRoot(root),
+                );
+                if (!alreadyProject && !(yield* isProjectLocationWithinCeiling(root))) {
+                  return yield* refuse(
+                    "This device may only create projects inside the add-project base directory set on this computer.",
+                  );
+                }
+              }
+              for (const worktreePath of paths.worktreePaths) {
+                const managed = yield* isInsideDirectory(config.worktreesDir, worktreePath);
+                if (!managed && !(yield* isRegisteredWorkspace(worktreePath))) {
+                  return yield* refuse(
+                    "This device may only start threads in a registered project or a worktree this server created.",
+                  );
+                }
+              }
+              for (const projectCwd of paths.bootstrapProjectCwds) {
+                if (!(yield* isRegisteredWorkspace(projectCwd))) {
+                  return yield* refuse(
+                    "This device may only prepare a worktree for a registered project.",
+                  );
+                }
+              }
+            }).pipe(
+              Effect.catchIf(
+                (error) => error._tag !== "RuntimeModeCeilingError",
+                () =>
+                  Effect.fail(
+                    new RuntimeModeCeilingError({
+                      message: "Could not verify the workspace the command names.",
+                      ceiling: runtimeModeCeiling,
+                    }),
+                  ),
+              ),
+            );
       const authorizeEffect = <A, E, R>(
         requiredScope: AuthEnvironmentScope,
         effect: Effect.Effect<A, E, R>,
@@ -710,12 +977,12 @@ const makeWsRpcLayer = (
         Effect.gen(function* () {
           const keybindingsConfig = yield* keybindings.loadConfigState;
           const currentProviders = yield* providerRegistry.getProviders;
-          const providers = options.usageLimitsCommand
-            ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
-            : currentProviders;
-          const settings = ServerSettings.redactServerSettingsForClient(
-            yield* serverSettings.getSettings,
+          const providers = providersForClient(
+            options.usageLimitsCommand
+              ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
+              : currentProviders,
           );
+          const settings = settingsForClient(yield* serverSettings.getSettings);
           const environment = yield* serverEnvironment.getDescriptor;
           const auth = yield* serverAuth.getDescriptor();
           const availableEditors: ReadonlyArray<EditorId> = yield* resolveAvailableEditorsForConfig(
@@ -727,34 +994,42 @@ const makeWsRpcLayer = (
               )
             : undefined;
 
+          const observability = {
+            logsDirectoryPath: config.logsDir,
+            localTracingEnabled: true,
+            ...(config.otlpTracesUrl !== undefined ? { otlpTracesUrl: config.otlpTracesUrl } : {}),
+            otlpTracesEnabled: config.otlpTracesUrl !== undefined,
+            ...(config.otlpMetricsUrl !== undefined
+              ? { otlpMetricsUrl: config.otlpMetricsUrl }
+              : {}),
+            otlpMetricsEnabled: config.otlpMetricsUrl !== undefined,
+            ...(config.otlpLogsUrl !== undefined ? { otlpLogsUrl: config.otlpLogsUrl } : {}),
+            otlpLogsEnabled: config.otlpLogsUrl !== undefined,
+          };
+          const paths = {
+            cwd: config.cwd,
+            keybindingsConfigPath: config.keybindingsConfigPath,
+          };
           return {
             environment,
             auth,
-            cwd: config.cwd,
-            keybindingsConfigPath: config.keybindingsConfigPath,
+            ...(workspaceOnly ? withholdServerConfigPathsForReadOnlyClient(paths) : paths),
             keybindings: keybindingsConfig.keybindings,
             issues: keybindingsConfig.issues,
             providers,
             availableEditors,
             // Same discovery-with-timeout treatment as editors: a slow probe
             // must not stall server.getConfig, so it degrades to no targets.
-            remoteOpenTargets: yield* resolveAvailableEditorsForConfig(
-              remoteOpenTargets.resolveTargets(),
-            ),
-            observability: {
-              logsDirectoryPath: config.logsDir,
-              localTracingEnabled: true,
-              ...(config.otlpTracesUrl !== undefined
-                ? { otlpTracesUrl: config.otlpTracesUrl }
-                : {}),
-              otlpTracesEnabled: config.otlpTracesUrl !== undefined,
-              ...(config.otlpMetricsUrl !== undefined
-                ? { otlpMetricsUrl: config.otlpMetricsUrl }
-                : {}),
-              otlpMetricsEnabled: config.otlpMetricsUrl !== undefined,
-              ...(config.otlpLogsUrl !== undefined ? { otlpLogsUrl: config.otlpLogsUrl } : {}),
-              otlpLogsEnabled: config.otlpLogsUrl !== undefined,
-            },
+            ...(workspaceOnly
+              ? {}
+              : {
+                  remoteOpenTargets: yield* resolveAvailableEditorsForConfig(
+                    remoteOpenTargets.resolveTargets(),
+                  ),
+                }),
+            observability: workspaceOnly
+              ? projectServerObservabilityForReadOnlyClient(observability)
+              : observability,
             settings,
             shellResumeCompletionMarker: true,
             ...(fileManagerRevealKind === undefined
@@ -775,91 +1050,552 @@ const makeWsRpcLayer = (
         });
       const inboxRpc = <A, E>(method: string, effect: Effect.Effect<A, E>) =>
         observeRpcEffect(method, effect.pipe(Effect.mapError(inboxRpcError)));
+      // A card answered (or text sent) while an exchange is open is answered by the assistant's
+      // reply, and the reply wakes the exchange's thread at that thread's own runtime mode. A
+      // session with a ceiling may only do that for a thread within it; the check fails closed.
+      const assertInboxExchangeWithinCeiling = (accountKey: string) =>
+        runtimeModeCeiling === undefined
+          ? Effect.void
+          : assistantInbox.repository.loadActiveExchanges.pipe(
+              Effect.mapError(() => inboxError("internal_error")),
+              Effect.flatMap((exchanges) =>
+                threadsWithinSessionCeiling(
+                  exchanges
+                    .filter((exchange) => exchange.account_key === accountKey)
+                    .map((exchange) => exchange.thread_id as ThreadId),
+                ),
+              ),
+              Effect.flatMap((within) =>
+                within ? Effect.void : Effect.fail(inboxError("runtime_mode_ceiling")),
+              ),
+            );
 
-      const handlers = WsRpcGroup.of({
-        [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
-          observeRpcEffect(
-            ORCHESTRATION_WS_METHODS.dispatchCommand,
-            Effect.gen(function* () {
-              yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command);
-              const normalizedCommand = yield* normalizeDispatchCommand(command);
-              // Archive removes the thread from the client, so this transport
-              // closes its session and terminals after the command lands.
-              // Settlement cleanup is driven by thread.settled events in the
-              // provider reactor, including settlements that have no client.
-              const archiveCommand =
-                normalizedCommand.type === "thread.archive" ? normalizedCommand : undefined;
-              // Best-effort on purpose: the user's archive must not
-              // fail because this cleanup read blipped, so a failed read
-              // logs and skips the stop instead of propagating.
-              const shouldStopSessionAfterCommand = archiveCommand
-                ? yield* projectionSnapshotQuery.getThreadShellById(archiveCommand.threadId).pipe(
-                    Effect.map(
-                      Option.match({
-                        onNone: () => false,
-                        onSome: (thread) =>
-                          thread.session !== null && thread.session.status !== "stopped",
-                      }),
-                    ),
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning(
-                        "failed to read thread session state before session-stop check",
-                        { threadId: archiveCommand.threadId, cause },
-                      ).pipe(Effect.as(false)),
-                    ),
-                  )
-                : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
-                Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
-              );
-              yield* recordClientCommandAnalytics(normalizedCommand);
-              yield* ProjectCloneTracker.discardCloneForDeletedProject(
-                projectCloneTracker,
-                normalizedCommand,
-              );
-              if (archiveCommand) {
-                if (shouldStopSessionAfterCommand) {
-                  yield* Effect.gen(function* () {
-                    const stopCommand = yield* normalizeDispatchCommand({
-                      type: "thread.session.stop",
-                      commandId: CommandId.make(
-                        `session-stop-for-archive:${archiveCommand.commandId}`,
+      // "View and suggest" proposals. Nothing below writes an orchestration event until an
+      // operating session accepts one, and then the only write is one ordinary turn-start.
+      const proposalError = (reason: ThreadProposalErrorReason, message: string, detail?: string) =>
+        new ThreadProposalError({ reason, message, ...(detail === undefined ? {} : { detail }) });
+      const proposalReaders = {
+        projectionSnapshotQuery,
+        turns: proposalTurns,
+        sql,
+      };
+      const toProposalView = (record: ThreadProposals.ThreadProposalRecord): ThreadProposal => ({
+        proposalId: record.proposalId,
+        threadId: record.threadId,
+        text: record.text,
+        submittedByLabel: record.submittedByLabel,
+        submittedByPairedAt: record.submittedByPairedAt,
+        submittedAt: record.submittedAt,
+        status: record.status,
+        resolvedAt: record.resolvedAt,
+        mine: record.submittedBySessionId === currentSessionId,
+        source: record.source,
+        ...(record.source === "assistant" &&
+        record.accountKey !== null &&
+        record.exchangeId !== null &&
+        record.replyN !== null
+          ? {
+              assistant: {
+                accountKey: record.accountKey,
+                exchangeId: record.exchangeId,
+                replyN: record.replyN,
+              },
+            }
+          : {}),
+      });
+      /**
+       * An assistant card names an inbox account and exchange, and the inbox is for sessions that
+       * may operate. A session without `orchestration:operate` is never sent one, neither in the
+       * snapshot nor as a change, so it learns nothing of the assistant's account or errands.
+       */
+      const mayOperate = currentSession.scopes.includes(AuthOrchestrationOperateScope);
+      const proposalVisible = (record: ThreadProposals.ThreadProposalRecord) =>
+        record.source === "device" || mayOperate;
+      /** Every failure leaves the RPC as one of its two declared errors. */
+      const proposalRpc = <A, E, R>(
+        effect: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, ThreadProposalError | EnvironmentAuthorizationError, R> =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            Schema.is(ThreadProposalError)(cause) || Schema.is(EnvironmentAuthorizationError)(cause)
+              ? cause
+              : proposalError("unavailable", "The proposal could not be processed."),
+          ),
+        );
+      /** `proposal:` ids belong to the server's approval of a suggestion, never to a client. */
+      const rejectReservedProposalIds = (
+        command: object,
+      ): Effect.Effect<void, OrchestrationDispatchCommandError> =>
+        usesProposalNamespace(command)
+          ? Effect.fail(
+              new OrchestrationDispatchCommandError({
+                message: "Command and message ids starting with 'proposal:' are reserved.",
+              }),
+            )
+          : Effect.void;
+      /** Whether a failed dispatch carries this invariant detail, wrapped or not. */
+      const dispatchFailedWith = (error: unknown, detail: string): boolean =>
+        [error, (error as { readonly cause?: unknown } | null)?.cause].some((candidate) => {
+          if (typeof candidate !== "object" || candidate === null) return false;
+          const { detail: own, message } = candidate as {
+            readonly detail?: unknown;
+            readonly message?: unknown;
+          };
+          return own === detail || (typeof message === "string" && message.endsWith(detail));
+        });
+      /**
+       * A suggestion from a device that was revoked or has expired is withdrawn, never approved:
+       * the owner revoked that device to stop what it could still do. Once approval has claimed
+       * the row it is `accepting`, which the revocation sweep leaves alone (it may be mid-start),
+       * so a claimed check first returns the row to `pending` and then withdraws it.
+       */
+      const requireLiveSubmitter = (
+        record: ThreadProposals.ThreadProposalRecord,
+        options?: { readonly claimed?: boolean },
+      ) =>
+        sessions.isLive(AuthSessionId.make(record.submittedBySessionId)).pipe(
+          Effect.orElseSucceed(() => false),
+          Effect.flatMap((live) =>
+            live
+              ? Effect.void
+              : (options?.claimed === true
+                  ? threadProposals.revertClaim(record.proposalId)
+                  : Effect.void
+                ).pipe(
+                  Effect.andThen(threadProposals.withdrawForSession(record.submittedBySessionId)),
+                  Effect.andThen(
+                    Effect.fail(
+                      proposalError(
+                        "submitter_revoked",
+                        "The device that suggested this was revoked, so the suggestion was withdrawn.",
                       ),
-                      threadId: archiveCommand.threadId,
-                      createdAt: yield* nowIso,
-                    });
-
-                    yield* dispatchNormalizedCommand(stopCommand);
-                  }).pipe(
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning("failed to stop provider session during archive", {
-                        threadId: archiveCommand.threadId,
-                        cause,
-                      }),
                     ),
-                  );
-                }
-
-                // Archive removes the thread from view, so its user-opened
-                // terminal panes close with it.
-                yield* terminalManager.close({ threadId: archiveCommand.threadId }).pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning("failed to close thread terminals after archive", {
-                      threadId: archiveCommand.threadId,
-                      error: error.message,
-                    }),
                   ),
+                ),
+          ),
+        );
+      const acceptProposal = (
+        record: ThreadProposals.ThreadProposalRecord,
+        input: ThreadProposalResolveInput,
+      ) =>
+        Effect.gen(function* () {
+          yield* requireLiveSubmitter(record);
+          // The text was checked when it was stored; the rules may have grown since.
+          const validation = validateProposalText(record.text);
+          if (!validation.ok) {
+            return yield* proposalError(
+              "invalid_text",
+              "The suggestion text is not allowed.",
+              validation.reason,
+            );
+          }
+          const state = yield* loadProposalThread(proposalReaders, record.threadId);
+          if (
+            state.thread.runtimeMode !== input.expectedRuntimeMode ||
+            state.thread.interactionMode !== input.expectedInteractionMode
+          ) {
+            return yield* proposalError(
+              "mode_changed",
+              "The thread's access or interaction mode changed since it was shown. Review it again.",
+            );
+          }
+          const createdAt = yield* nowIso;
+          if (yield* isProposalThreadBusy(proposalReaders, state, createdAt)) {
+            return yield* proposalError(
+              "thread_busy",
+              "The thread is busy. Approve the suggestion when it is idle.",
+            );
+          }
+          // The message id is the proposal's, so a second start finds the message and the decider
+          // refuses it; the command id is new for every attempt, because the engine refuses a
+          // command id it once rejected for good and this proposal may be approved again later.
+          const messageId = proposalMessageId(record.proposalId);
+          const attemptId = yield* crypto.randomUUIDv4;
+          const clientCommand: ClientOrchestrationCommand = {
+            type: "thread.turn.start",
+            commandId: proposalCommandId(record.proposalId, attemptId),
+            threadId: record.threadId,
+            message: { messageId, role: "user", text: record.text, attachments: [] },
+            runtimeMode: state.thread.runtimeMode,
+            interactionMode: state.thread.interactionMode,
+            createdAt,
+          };
+          // The same ceiling and workspace checks `dispatchCommand` applies to this session.
+          const command = yield* enforceCommandCeiling(
+            clientCommand,
+            {
+              runtimeModeCeiling,
+              hasTerminalScope: currentSession.scopes.includes(AuthTerminalOperateScope),
+            },
+            ceilingQueries,
+          ).pipe(
+            Effect.tap(requireCommandWorkspacesWithinCeiling),
+            Effect.catchTag("RuntimeModeCeilingError", (error) =>
+              Effect.fail(proposalError("ceiling", error.message)),
+            ),
+          );
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              if (
+                !(yield* threadProposals.claim({
+                  proposalId: record.proposalId,
+                  threadId: record.threadId,
+                }))
+              ) {
+                return yield* proposalError(
+                  "already_resolved",
+                  "The suggestion was already decided.",
                 );
               }
-              return result;
-            }).pipe(
-              Effect.mapError((cause) =>
-                isOrchestrationDispatchCommandError(cause)
-                  ? cause
-                  : new OrchestrationDispatchCommandError({
-                      message: "Failed to dispatch orchestration command",
-                      cause,
-                    }),
+              // A device revoked between the first check and the claim must not start a turn.
+              // A revocation after this point, while the turn start is being dispatched, cannot
+              // be undone: the dispatch is not interruptible and may already have committed.
+              yield* requireLiveSubmitter(record, { claimed: true });
+              const dispatched = yield* normalizeDispatchCommand(command).pipe(
+                Effect.flatMap(dispatchNormalizedCommand),
+                Effect.result,
+              );
+              const started =
+                dispatched._tag === "Success" ||
+                dispatchFailedWith(dispatched.failure, PROPOSAL_ALREADY_STARTED_DETAIL) ||
+                // An ambiguous failure may still have committed the message.
+                (yield* projectionSnapshotQuery
+                  .getTurnStartMessage({ threadId: record.threadId, messageId })
+                  .pipe(
+                    Effect.map(Option.isSome),
+                    Effect.orElseSucceed(() => false),
+                  ));
+              if (!started) {
+                yield* threadProposals.revertClaim(record.proposalId);
+                const failure = dispatched._tag === "Failure" ? dispatched.failure : undefined;
+                if (dispatchFailedWith(failure, THREAD_MESSAGE_BUSY_DETAIL)) {
+                  return yield* proposalError(
+                    "thread_busy",
+                    "The thread is busy. Approve the suggestion when it is idle.",
+                  );
+                }
+                if (dispatchFailedWith(failure, PROPOSAL_MODE_CHANGED_DETAIL)) {
+                  return yield* proposalError(
+                    "mode_changed",
+                    "The thread's access or interaction mode changed since it was shown. Review it again.",
+                  );
+                }
+                return yield* proposalError("dispatch_failed", "The turn could not be started.");
+              }
+              yield* threadProposals.finishAccept({
+                proposalId: record.proposalId,
+                resolvedBySessionId: currentSessionId,
+                messageId,
+              });
+              yield* recordClientCommandAnalytics(command as OrchestrationCommand);
+              const finished = yield* threadProposals.get(record.proposalId);
+              return yield* Option.match(finished, {
+                onNone: () => Effect.fail(proposalError("not_found", "The suggestion is gone.")),
+                onSome: (row) => Effect.succeed(toProposalView(row)),
+              });
+            }),
+          );
+        });
+
+      /**
+       * Approving an assistant card starts the wake-up turn an automatic wake would have started,
+       * with the same fixed text and message id prefix, so that turn cannot send errands or
+       * relay messages. The assistant's reply is not in it: the agent reads it through the inbox
+       * tool. The thread's own mode applies, so the approving session's ceiling is checked
+       * exactly as for a device suggestion.
+       */
+      const acceptAssistantProposal = (
+        record: ThreadProposals.ThreadProposalRecord,
+        input: ThreadProposalResolveInput,
+      ) =>
+        Effect.gen(function* () {
+          const exchangeId = record.exchangeId;
+          const unavailable = (message: string) =>
+            (exchangeId === null
+              ? Effect.void
+              : threadProposals.withdrawAssistant(exchangeId).pipe(Effect.asVoid)
+            ).pipe(Effect.andThen(Effect.fail(proposalError("assistant_unavailable", message))));
+          if (exchangeId === null) {
+            return yield* unavailable("The assistant's reply is no longer available.");
+          }
+          // The exchange stands in for the proposing device: it must still be waiting for this
+          // thread, with a reply nobody has read or settled.
+          const exchange = yield* assistantInbox.repository.load(exchangeId);
+          if (
+            exchange === undefined ||
+            exchange.thread_id !== record.threadId ||
+            exchange.room_delivery_id !== null ||
+            exchange.status !== "replied" ||
+            exchange.error !== null ||
+            exchange.last_reply_n <= Math.max(exchange.delivered_n, exchange.woken_n)
+          ) {
+            return yield* unavailable("The assistant's reply is no longer available.");
+          }
+          // The approval is for the reply the person saw. A newer reply moves the card (below) and
+          // needs a fresh look; the exchange stays waiting either way.
+          const replyN = record.replyN;
+          if (
+            replyN === null ||
+            input.expectedReplyN === undefined ||
+            input.expectedReplyN !== replyN ||
+            exchange.last_reply_n !== replyN
+          ) {
+            if (exchange.last_reply_n > (replyN ?? 0)) {
+              yield* threadProposals.offerAssistant({
+                threadId: record.threadId,
+                exchangeId,
+                accountKey: exchange.account_key,
+                replyN: exchange.last_reply_n,
+                accountLabel: record.submittedByLabel,
+              });
+            }
+            return yield* proposalError(
+              "reply_changed",
+              "A newer assistant reply arrived. Check the assistant inbox again, then approve.",
+            );
+          }
+          // An earlier wake-up attempt that is not yet settled may still land.
+          if (exchange.wake_message_id !== null && exchange.wake_reply_n > exchange.woken_n) {
+            return yield* proposalError(
+              "unavailable",
+              "The reply is being handled. Try again in a moment.",
+            );
+          }
+          const state = yield* loadProposalThread(proposalReaders, record.threadId, {
+            ignoreLiveExchange: true,
+          }).pipe(
+            Effect.catchIf(
+              (error) => error.reason === "thread_unavailable",
+              (error) => threadProposals.withdrawAssistant(exchangeId).pipe(Effect.andThen(error)),
+            ),
+          );
+          if (
+            state.thread.runtimeMode !== input.expectedRuntimeMode ||
+            state.thread.interactionMode !== input.expectedInteractionMode
+          ) {
+            return yield* proposalError(
+              "mode_changed",
+              "The thread's access or interaction mode changed since it was shown. Review it again.",
+            );
+          }
+          const createdAt = yield* nowIso;
+          if (yield* isProposalThreadBusy(proposalReaders, state, createdAt)) {
+            return yield* proposalError(
+              "thread_busy",
+              "The thread is busy. Approve the reply when it is idle.",
+            );
+          }
+          const attempt = exchange.wake_attempt + 1;
+          const messageId = MessageId.make(
+            `${ASSISTANT_WAKE_MESSAGE_PREFIX}${exchangeId}:${attempt}`,
+          );
+          const clientCommand: ClientOrchestrationCommand = {
+            type: "thread.turn.start",
+            commandId: approvedWakeCommandId(messageId),
+            threadId: record.threadId,
+            message: {
+              messageId,
+              role: "user",
+              text: wakePrompt(exchangeId),
+              attachments: [],
+            },
+            runtimeMode: state.thread.runtimeMode,
+            interactionMode: state.thread.interactionMode,
+            createdAt,
+          };
+          const command = yield* enforceCommandCeiling(
+            clientCommand,
+            {
+              runtimeModeCeiling,
+              hasTerminalScope: currentSession.scopes.includes(AuthTerminalOperateScope),
+            },
+            ceilingQueries,
+          ).pipe(
+            Effect.tap(requireCommandWorkspacesWithinCeiling),
+            Effect.catchTag("RuntimeModeCeilingError", (error) =>
+              Effect.fail(proposalError("ceiling", error.message)),
+            ),
+          );
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              if (
+                !(yield* threadProposals.claim({
+                  proposalId: record.proposalId,
+                  threadId: record.threadId,
+                }))
+              ) {
+                return yield* proposalError(
+                  "already_resolved",
+                  "The suggestion was already decided.",
+                );
+              }
+              // The conditional update is the second "once": an automatic wake-up or another
+              // approval that recorded an attempt first leaves this one with nothing to start.
+              const recorded = yield* assistantInbox.repository.recordWakeAttempt(
+                exchangeId,
+                attempt,
+                messageId,
+                replyN,
+              );
+              if (recorded === undefined) {
+                yield* threadProposals.revertClaim(record.proposalId);
+                return yield* proposalError(
+                  "assistant_unavailable",
+                  "The assistant's reply changed or was already handled. Review it again.",
+                );
+              }
+              // The wake-up is the server's own turn; it skips the client normalizer, which keeps
+              // this namespace for the server.
+              const dispatched = yield* dispatchNormalizedCommand(
+                command as OrchestrationCommand,
+              ).pipe(Effect.result);
+              // An ambiguous failure may still have committed the turn. The event log, not the
+              // projection (which can lag), says so; if it cannot be read the turn may have
+              // started, so the card is not put back to be approved twice.
+              const started =
+                dispatched._tag === "Success" ||
+                (yield* assistantInbox.repository
+                  .wakeWasAccepted(record.threadId, approvedWakeCommandId(messageId))
+                  .pipe(Effect.orElseSucceed(() => true)));
+              if (!started) {
+                yield* threadProposals.revertClaim(record.proposalId);
+                yield* assistantInbox.repository.clearBusyWakeAttempt(exchangeId, messageId);
+                const failure = dispatched._tag === "Failure" ? dispatched.failure : undefined;
+                if (dispatchFailedWith(failure, THREAD_MESSAGE_BUSY_DETAIL)) {
+                  return yield* proposalError(
+                    "thread_busy",
+                    "The thread is busy. Approve the reply when it is idle.",
+                  );
+                }
+                return yield* proposalError("dispatch_failed", "The turn could not be started.");
+              }
+              // Settled by reply number: the reactor may have cleared the attempt meanwhile, and the
+              // reply must not be woken a second time.
+              yield* assistantInbox.repository.settleWake(exchangeId, replyN);
+              yield* threadProposals.finishAccept({
+                proposalId: record.proposalId,
+                resolvedBySessionId: currentSessionId,
+                messageId,
+              });
+              yield* recordClientCommandAnalytics(command as OrchestrationCommand);
+              const finished = yield* threadProposals.get(record.proposalId);
+              return yield* Option.match(finished, {
+                onNone: () => Effect.fail(proposalError("not_found", "The suggestion is gone.")),
+                onSome: (row) => Effect.succeed(toProposalView(row)),
+              });
+            }),
+          );
+        });
+
+      const handlers = WsRpcGroup.of({
+        [ORCHESTRATION_WS_METHODS.dispatchCommand]: (clientCommand) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.dispatchCommand,
+            // Lowers the modes the command sets and refuses to move an agent above the
+            // ceiling. It runs before anything else so no sub-command is derived from the
+            // original, and outside the error mapping below so the refusal keeps its type.
+            rejectReservedProposalIds(clientCommand).pipe(
+              Effect.andThen(
+                enforceCommandCeiling(
+                  clientCommand,
+                  {
+                    runtimeModeCeiling,
+                    hasTerminalScope: currentSession.scopes.includes(AuthTerminalOperateScope),
+                  },
+                  ceilingQueries,
+                ),
+              ),
+              Effect.tap(requireCommandWorkspacesWithinCeiling),
+              Effect.flatMap((command) =>
+                Effect.gen(function* () {
+                  yield* ProjectCloneTracker.rejectCommandsDuringClone(
+                    projectCloneTracker,
+                    command,
+                  );
+                  const normalizedCommand = yield* normalizeDispatchCommand(command);
+                  // Archive removes the thread from the client, so this transport
+                  // closes its session and terminals after the command lands.
+                  // Settlement cleanup is driven by thread.settled events in the
+                  // provider reactor, including settlements that have no client.
+                  const archiveCommand =
+                    normalizedCommand.type === "thread.archive" ? normalizedCommand : undefined;
+                  // Best-effort on purpose: the user's archive must not
+                  // fail because this cleanup read blipped, so a failed read
+                  // logs and skips the stop instead of propagating.
+                  const shouldStopSessionAfterCommand = archiveCommand
+                    ? yield* projectionSnapshotQuery
+                        .getThreadShellById(archiveCommand.threadId)
+                        .pipe(
+                          Effect.map(
+                            Option.match({
+                              onNone: () => false,
+                              onSome: (thread) =>
+                                thread.session !== null && thread.session.status !== "stopped",
+                            }),
+                          ),
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning(
+                              "failed to read thread session state before session-stop check",
+                              { threadId: archiveCommand.threadId, cause },
+                            ).pipe(Effect.as(false)),
+                          ),
+                        )
+                    : false;
+                  const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
+                    Effect.tapError(() =>
+                      cleanupFailedUploadedAttachments(command, normalizedCommand),
+                    ),
+                  );
+                  yield* recordClientCommandAnalytics(normalizedCommand);
+                  yield* ProjectCloneTracker.discardCloneForDeletedProject(
+                    projectCloneTracker,
+                    normalizedCommand,
+                  );
+                  if (archiveCommand) {
+                    if (shouldStopSessionAfterCommand) {
+                      yield* Effect.gen(function* () {
+                        const stopCommand = yield* normalizeDispatchCommand({
+                          type: "thread.session.stop",
+                          commandId: CommandId.make(
+                            `session-stop-for-archive:${archiveCommand.commandId}`,
+                          ),
+                          threadId: archiveCommand.threadId,
+                          createdAt: yield* nowIso,
+                        });
+
+                        yield* dispatchNormalizedCommand(stopCommand);
+                      }).pipe(
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning("failed to stop provider session during archive", {
+                            threadId: archiveCommand.threadId,
+                            cause,
+                          }),
+                        ),
+                      );
+                    }
+
+                    // Archive removes the thread from view, so its user-opened
+                    // terminal panes close with it.
+                    yield* terminalManager.close({ threadId: archiveCommand.threadId }).pipe(
+                      Effect.catch((error) =>
+                        Effect.logWarning("failed to close thread terminals after archive", {
+                          threadId: archiveCommand.threadId,
+                          error: error.message,
+                        }),
+                      ),
+                    );
+                  }
+                  return result;
+                }).pipe(
+                  Effect.mapError((cause) =>
+                    isOrchestrationDispatchCommandError(cause)
+                      ? cause
+                      : new OrchestrationDispatchCommandError({
+                          message: "Failed to dispatch orchestration command",
+                          cause,
+                        }),
+                  ),
+                ),
               ),
             ),
             { "rpc.aggregate": "orchestration" },
@@ -901,7 +1637,7 @@ const makeWsRpcLayer = (
         [ORCHESTRATION_WS_METHODS.getTurnDiff]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getTurnDiff,
-            checkpointDiffQuery.getTurnDiff(input).pipe(
+            checkpointDiffQuery.getTurnDiff(input, reviewReadOptions).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationGetTurnDiffError({
@@ -915,7 +1651,7 @@ const makeWsRpcLayer = (
         [ORCHESTRATION_WS_METHODS.getFullThreadDiff]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getFullThreadDiff,
-            checkpointDiffQuery.getFullThreadDiff(input).pipe(
+            checkpointDiffQuery.getFullThreadDiff(input, reviewReadOptions).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationGetFullThreadDiffError({
@@ -1341,6 +2077,8 @@ const makeWsRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverRefreshProviders,
             Effect.gen(function* () {
+              // A provider probe runs in the named directory.
+              if (input.cwd !== undefined) yield* requireRegisteredWorkspaceForWork(input.cwd);
               // Only explicit catalog refreshes bypass T3's caches. Workspace
               // discovery and background status checks retain their timers.
               if (input.refreshModels) {
@@ -1555,7 +2293,13 @@ const makeWsRpcLayer = (
         [WS_METHODS.providerInstallSubscribe]: (input) =>
           observeRpcStream(
             WS_METHODS.providerInstallSubscribe,
-            providerInstallation.subscribe(input),
+            providerInstallation
+              .subscribe(input)
+              .pipe(
+                Stream.map((state) =>
+                  workspaceOnly ? projectProviderInstallStateForReadOnlyClient(state) : state,
+                ),
+              ),
             { "rpc.aggregate": "provider" },
           ),
         [WS_METHODS.providerInstallRemove]: (input) =>
@@ -1637,9 +2381,7 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverGetSettings]: (_input) =>
           observeRpcEffect(
             WS_METHODS.serverGetSettings,
-            serverSettings.getSettings.pipe(
-              Effect.map(ServerSettings.redactServerSettingsForClient),
-            ),
+            serverSettings.getSettings.pipe(Effect.map(settingsForClient)),
             {
               "rpc.aggregate": "server",
             },
@@ -1653,8 +2395,36 @@ const makeWsRpcLayer = (
                     Effect.provide(deviceHostContext),
                   )
                 : undefined;
+              // Settings can set the mode new threads start in, schedule unattended prompts,
+              // and have the server continue threads by itself. For a session with a ceiling
+              // those stay within it, and scripts the server would run need terminal access.
+              const allowedPatch =
+                runtimeModeCeiling === undefined
+                  ? patch
+                  : yield* Effect.gen(function* () {
+                      const plan = planSettingsPatchForCeiling(
+                        patch,
+                        runtimeModeCeiling,
+                        yield* serverSettings.getSettings,
+                      );
+                      if (plan instanceof ScheduledPromptAboveCeilingError) {
+                        return yield* new RuntimeModeCeilingError({
+                          message: `This device may only change scheduled prompts that run up to ${runtimeModeCeiling}. '${plan.promptId}' runs in ${plan.mode}.`,
+                          ceiling: runtimeModeCeiling,
+                          requestedMode: plan.mode,
+                        });
+                      }
+                      if (
+                        plan.changesScripts &&
+                        !currentSession.scopes.includes(AuthTerminalOperateScope)
+                      ) {
+                        return yield* authorizationError(AuthTerminalOperateScope);
+                      }
+                      yield* assertThreadsWithinSessionCeiling(plan.scheduledThreadIds);
+                      return plan.patch;
+                    });
               const settings = yield* serverSettings.updateSettings({
-                ...patch,
+                ...allowedPatch,
                 ...(deviceHosts ? { deviceHosts } : {}),
               });
               return ServerSettings.redactServerSettingsForClient(settings);
@@ -1666,7 +2436,13 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverDiscoverSourceControl]: (_input) =>
           observeRpcEffect(
             WS_METHODS.serverDiscoverSourceControl,
-            sourceControlDiscovery.discover,
+            sourceControlDiscovery.discover.pipe(
+              Effect.map((discovery) =>
+                workspaceOnly
+                  ? projectSourceControlDiscoveryForReadOnlyClient(discovery)
+                  : discovery,
+              ),
+            ),
             {
               "rpc.aggregate": "server",
             },
@@ -1677,15 +2453,49 @@ const makeWsRpcLayer = (
             TraceDiagnostics.readTraceDiagnostics({
               traceFilePath: config.serverTracePath,
               maxFiles: config.traceMaxFiles,
-            }),
+            }).pipe(
+              // Failure causes and log messages can quote git or gh stderr (remote URLs with
+              // tokens); a session without operate gets the names, times and counts only.
+              Effect.map((result) =>
+                workspaceOnly
+                  ? {
+                      ...withholdTraceDiagnosticsPathsForReadOnlyClient(result),
+                      commonFailures: result.commonFailures.map((failure) => ({
+                        ...failure,
+                        cause: REDACTED_DIAGNOSTIC_TEXT,
+                      })),
+                      latestFailures: result.latestFailures.map((failure) => ({
+                        ...failure,
+                        cause: REDACTED_DIAGNOSTIC_TEXT,
+                      })),
+                      latestWarningAndErrorLogs: result.latestWarningAndErrorLogs.map((log) => ({
+                        ...log,
+                        message: REDACTED_DIAGNOSTIC_TEXT,
+                      })),
+                      error: Option.map(result.error, (error) => ({
+                        ...error,
+                        message: REDACTED_DIAGNOSTIC_TEXT,
+                      })),
+                    }
+                  : result,
+              ),
+            ),
             {
               "rpc.aggregate": "server",
             },
           ),
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) =>
-          observeRpcEffect(WS_METHODS.serverGetProcessDiagnostics, processDiagnostics.read, {
-            "rpc.aggregate": "server",
-          }),
+          observeRpcEffect(
+            WS_METHODS.serverGetProcessDiagnostics,
+            processDiagnostics.read.pipe(
+              Effect.map((result) =>
+                workspaceOnly
+                  ? { ...result, processes: result.processes.map(withExecutableNameOnly) }
+                  : result,
+              ),
+            ),
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverGetHostResources]: (_input) =>
           observeRpcEffect(WS_METHODS.serverGetHostResources, hostResources.read, {
             "rpc.aggregate": "server",
@@ -1693,7 +2503,15 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverGetProcessResourceHistory,
-            processResourceMonitor.readHistory(input),
+            processResourceMonitor
+              .readHistory(input)
+              .pipe(
+                Effect.map((history) =>
+                  workspaceOnly
+                    ? { ...history, topProcesses: history.topProcesses.map(withExecutableNameOnly) }
+                    : history,
+                ),
+              ),
             {
               "rpc.aggregate": "server",
             },
@@ -1701,15 +2519,33 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverGetResourceTelemetryHistory,
-            resourceTelemetry.readHistory(input),
+            resourceTelemetry
+              .readHistory(input)
+              .pipe(
+                Effect.map((history) =>
+                  workspaceOnly
+                    ? { ...history, topProcesses: history.topProcesses.map(withExecutableNameOnly) }
+                    : history,
+                ),
+              ),
             {
               "rpc.aggregate": "server",
             },
           ),
         [WS_METHODS.serverGetUsageSummary]: (input) =>
-          observeRpcEffect(WS_METHODS.serverGetUsageSummary, usage.readSummary(input), {
-            "rpc.aggregate": "server",
-          }),
+          observeRpcEffect(
+            WS_METHODS.serverGetUsageSummary,
+            usage
+              .readSummary(input)
+              .pipe(
+                Effect.map((summary) =>
+                  workspaceOnly ? projectUsageSummaryForReadOnlyClient(summary) : summary,
+                ),
+              ),
+            {
+              "rpc.aggregate": "server",
+            },
+          ),
         [WS_METHODS.usageGetThreadResults]: (input) =>
           observeRpcEffect(
             WS_METHODS.usageGetThreadResults,
@@ -1737,9 +2573,14 @@ const makeWsRpcLayer = (
         [WS_METHODS.crewRetryTask]: (input) =>
           observeRpcEffect(
             WS_METHODS.crewRetryTask,
-            crew.retryTask({ threadId: input.leadThreadId, taskId: input.taskId }).pipe(
-              Effect.map(({ taskId }) => ({ taskId })),
-              Effect.mapError((error) => new CrewRetryTaskError({ reason: error.reason })),
+            // A retried task runs again at the lead thread's runtime mode.
+            assertThreadsWithinSessionCeiling([input.leadThreadId]).pipe(
+              Effect.andThen(
+                crew.retryTask({ threadId: input.leadThreadId, taskId: input.taskId }).pipe(
+                  Effect.map(({ taskId }) => ({ taskId })),
+                  Effect.mapError((error) => new CrewRetryTaskError({ reason: error.reason })),
+                ),
+              ),
             ),
             { "rpc.aggregate": "crew" },
           ),
@@ -1847,15 +2688,33 @@ const makeWsRpcLayer = (
         [WS_METHODS.pullRequestsRoutingIdentity]: (input) =>
           observeRpcEffect(
             WS_METHODS.pullRequestsRoutingIdentity,
-            pullRequests.routingIdentity(input),
+            pullRequests
+              .routingIdentity(input)
+              .pipe(
+                Effect.map((identity) =>
+                  workspaceOnly
+                    ? projectPullRequestRoutingIdentityForReadOnlyClient(identity)
+                    : identity,
+                ),
+              ),
             {
               "rpc.aggregate": "pull-requests",
             },
           ),
         [WS_METHODS.pullRequestsRouting]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsRouting, pullRequests.routing(input), {
-            "rpc.aggregate": "pull-requests",
-          }),
+          observeRpcEffect(
+            WS_METHODS.pullRequestsRouting,
+            pullRequests
+              .routing(input)
+              .pipe(
+                Effect.map((routing) =>
+                  workspaceOnly ? projectPullRequestRoutingForReadOnlyClient(routing) : routing,
+                ),
+              ),
+            {
+              "rpc.aggregate": "pull-requests",
+            },
+          ),
         [WS_METHODS.pullRequestsSummary]: (input) =>
           observeRpcEffect(
             WS_METHODS.pullRequestsSummary,
@@ -2054,7 +2913,7 @@ const makeWsRpcLayer = (
           observeRpcEffect(
             WS_METHODS.sourceControlLookupRepository,
             Effect.andThen(
-              input.cwd === undefined ? Effect.void : requireRegisteredWorkspace(input.cwd),
+              input.cwd === undefined ? Effect.void : requireRegisteredWorkspaceForWork(input.cwd),
               sourceControlRepositories.lookupRepository(input),
             ),
             {
@@ -2064,7 +2923,9 @@ const makeWsRpcLayer = (
         [WS_METHODS.sourceControlCloneRepository]: (input) =>
           observeRpcEffect(
             WS_METHODS.sourceControlCloneRepository,
-            sourceControlRepositories.cloneRepository(input),
+            requireProjectLocationWithinCeiling(input.destinationPath).pipe(
+              Effect.andThen(sourceControlRepositories.cloneRepository(input)),
+            ),
             {
               "rpc.aggregate": "source-control",
             },
@@ -2072,42 +2933,48 @@ const makeWsRpcLayer = (
         [WS_METHODS.projectCloneStart]: (input) =>
           observeRpcEffect(
             WS_METHODS.projectCloneStart,
-            projectCloneTracker.start(input, {
-              createProject: (project) =>
-                Effect.gen(function* () {
-                  const normalizedCommand = yield* normalizeDispatchCommand({
-                    type: "project.create",
-                    commandId: yield* serverCommandId("project-clone-create"),
-                    projectId: project.projectId,
-                    title: project.title,
-                    workspaceRoot: project.workspaceRoot,
-                    createWorkspaceRootIfMissing: true,
-                    createdAt: project.createdAt,
-                  });
-                  yield* dispatchNormalizedCommand(normalizedCommand);
-                  yield* recordClientCommandAnalytics(normalizedCommand);
-                }).pipe(Effect.provideContext(normalizerContext)),
-              onCloned: (project) =>
-                // The project was created against an empty directory, so its
-                // cached identity is "not a repository" until this refresh.
-                // Re-emitting the project shell carries the new identity to
-                // every client without a round trip.
-                repositoryIdentityResolver.resolve(project.workspaceRoot, { refresh: true }).pipe(
-                  Effect.andThen(
+            requireProjectLocationWithinCeiling(input.destinationPath).pipe(
+              Effect.andThen(
+                projectCloneTracker.start(input, {
+                  createProject: (project) =>
                     Effect.gen(function* () {
-                      const command = yield* normalizeDispatchCommand({
-                        type: "project.meta.update",
-                        commandId: yield* serverCommandId("project-clone-done"),
+                      const normalizedCommand = yield* normalizeDispatchCommand({
+                        type: "project.create",
+                        commandId: yield* serverCommandId("project-clone-create"),
                         projectId: project.projectId,
+                        title: project.title,
+                        workspaceRoot: project.workspaceRoot,
+                        createWorkspaceRootIfMissing: true,
+                        createdAt: project.createdAt,
                       });
-                      yield* dispatchNormalizedCommand(command);
-                    }),
-                  ),
-                  Effect.andThen(refreshGitStatus(project.workspaceRoot)),
-                  Effect.ignoreCause({ log: true }),
-                  Effect.provideContext(normalizerContext),
-                ),
-            }),
+                      yield* dispatchNormalizedCommand(normalizedCommand);
+                      yield* recordClientCommandAnalytics(normalizedCommand);
+                    }).pipe(Effect.provideContext(normalizerContext)),
+                  onCloned: (project) =>
+                    // The project was created against an empty directory, so its
+                    // cached identity is "not a repository" until this refresh.
+                    // Re-emitting the project shell carries the new identity to
+                    // every client without a round trip.
+                    repositoryIdentityResolver
+                      .resolve(project.workspaceRoot, { refresh: true })
+                      .pipe(
+                        Effect.andThen(
+                          Effect.gen(function* () {
+                            const command = yield* normalizeDispatchCommand({
+                              type: "project.meta.update",
+                              commandId: yield* serverCommandId("project-clone-done"),
+                              projectId: project.projectId,
+                            });
+                            yield* dispatchNormalizedCommand(command);
+                          }),
+                        ),
+                        Effect.andThen(refreshGitStatus(project.workspaceRoot)),
+                        Effect.ignoreCause({ log: true }),
+                        Effect.provideContext(normalizerContext),
+                      ),
+                }),
+              ),
+            ),
             { "rpc.aggregate": "source-control" },
           ),
         [WS_METHODS.projectCloneCancel]: (input) =>
@@ -2131,13 +2998,15 @@ const makeWsRpcLayer = (
         [WS_METHODS.sourceControlPublishRepository]: (input) =>
           observeRpcEffect(
             WS_METHODS.sourceControlPublishRepository,
-            sourceControlRepositories.publishRepository(input).pipe(
-              // A new remote can change the cached identity. Only the `cwd` entry
-              // refreshes, so after a publish from a linked worktree the project
-              // root entry waits for its TTL.
-              Effect.tap(() => repositoryIdentityResolver.resolve(input.cwd, { refresh: true })),
-              Effect.tap(() => refreshGitStatus(input.cwd)),
-            ),
+            requireRegisteredWorkspaceForWork(input.cwd)
+              .pipe(Effect.andThen(sourceControlRepositories.publishRepository(input)))
+              .pipe(
+                // A new remote can change the cached identity. Only the `cwd` entry
+                // refreshes, so after a publish from a linked worktree the project
+                // root entry waits for its TTL.
+                Effect.tap(() => repositoryIdentityResolver.resolve(input.cwd, { refresh: true })),
+                Effect.tap(() => refreshGitStatus(input.cwd)),
+              ),
             {
               "rpc.aggregate": "source-control",
             },
@@ -2147,7 +3016,7 @@ const makeWsRpcLayer = (
             WS_METHODS.projectsSearchEntries,
             Effect.andThen(
               requireRegisteredWorkspace(input.cwd),
-              workspaceEntries.search(input).pipe(
+              workspaceEntries.search(input, readOnlySessionOptions).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProjectSearchEntriesError({
@@ -2167,7 +3036,7 @@ const makeWsRpcLayer = (
             WS_METHODS.projectsSearchContents,
             Effect.andThen(
               requireRegisteredWorkspace(input.cwd),
-              workspaceEntries.searchContents(input).pipe(
+              workspaceEntries.searchContents(input, readOnlySessionOptions).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProjectSearchContentsError({
@@ -2187,7 +3056,7 @@ const makeWsRpcLayer = (
             WS_METHODS.projectsListEntries,
             Effect.andThen(
               requireRegisteredWorkspace(input.cwd),
-              workspaceEntries.list(input).pipe(
+              workspaceEntries.list(input, readOnlySessionOptions).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProjectListEntriesError({
@@ -2205,19 +3074,26 @@ const makeWsRpcLayer = (
             WS_METHODS.projectsReadFile,
             requireRegisteredWorkspace(input.cwd).pipe(
               Effect.andThen(
-                workspaceFileSystem.readFile(input, { workspaceOnly }).pipe(
-                  Effect.mapError((cause) =>
-                    workspaceOnly &&
-                    (cause._tag === "WorkspaceFilePathEscapeError" ||
-                      cause._tag === "WorkspacePathOutsideRootError")
-                      ? authorizationError(AuthOrchestrationOperateScope)
-                      : new ProjectReadFileError({
-                          ...input,
-                          ...projectFileFailureContext(cause),
-                          cause,
-                        }),
+                workspaceFileSystem
+                  .readFile(input, {
+                    workspaceOnly,
+                    ...(readOnlySessionPolicy === undefined
+                      ? {}
+                      : { readOnlySession: readOnlySessionPolicy }),
+                  })
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      workspaceOnly &&
+                      (cause._tag === "WorkspaceFilePathEscapeError" ||
+                        cause._tag === "WorkspacePathOutsideRootError")
+                        ? authorizationError(AuthOrchestrationOperateScope)
+                        : new ProjectReadFileError({
+                            ...input,
+                            ...projectFileFailureContext(cause),
+                            cause,
+                          }),
+                    ),
                   ),
-                ),
               ),
             ),
             { "rpc.aggregate": "workspace" },
@@ -2225,15 +3101,25 @@ const makeWsRpcLayer = (
         [WS_METHODS.projectsWriteFile]: (input) =>
           observeRpcEffect(
             WS_METHODS.projectsWriteFile,
-            workspaceFileSystem.writeFile(input).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProjectWriteFileError({
-                    cwd: input.cwd,
-                    relativePath: input.relativePath,
-                    ...projectFileFailureContext(cause),
-                    cause,
-                  }),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                // A repository's hooks and config run commands: with a ceiling, never write them.
+                workspaceFileSystem
+                  .writeFile(
+                    input,
+                    runtimeModeCeiling === undefined ? undefined : { denyGitMetadata: true },
+                  )
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProjectWriteFileError({
+                          cwd: input.cwd,
+                          relativePath: input.relativePath,
+                          ...projectFileFailureContext(cause),
+                          cause,
+                        }),
+                    ),
+                  ),
               ),
             ),
             { "rpc.aggregate": "workspace" },
@@ -2423,9 +3309,13 @@ const makeWsRpcLayer = (
             { "rpc.aggregate": "taskResult" },
           ),
         [WS_METHODS.shellOpenInEditor]: (input) =>
-          observeRpcEffect(WS_METHODS.shellOpenInEditor, externalLauncher.launchEditor(input), {
-            "rpc.aggregate": "workspace",
-          }),
+          observeRpcEffect(
+            WS_METHODS.shellOpenInEditor,
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(externalLauncher.launchEditor(input)),
+            ),
+            { "rpc.aggregate": "workspace" },
+          ),
         [WS_METHODS.filesystemBrowse]: (input) =>
           observeRpcEffect(
             WS_METHODS.filesystemBrowse,
@@ -2458,7 +3348,10 @@ const makeWsRpcLayer = (
         [WS_METHODS.agentSessionsImport]: (input) =>
           observeRpcEffect(
             WS_METHODS.agentSessionsImport,
-            importRecentAgentThreads(input).pipe(
+            importRecentAgentThreads(
+              input,
+              runtimeModeCeiling === undefined ? undefined : { runtimeModeCeiling },
+            ).pipe(
               Effect.provideService(AgentSessionScanner.AgentSessionScanner, agentSessionScanner),
               Effect.provideService(
                 OrchestrationEngine.OrchestrationEngineService,
@@ -2488,6 +3381,26 @@ const makeWsRpcLayer = (
                 : {};
               if (resource._tag === "github-media" || resource._tag === "draft-workspace-file") {
                 yield* requireRegisteredWorkspace(resource.cwd);
+              }
+              // The server fetches GitHub media with the credential of the repository at `cwd`.
+              // A session that cannot operate may only have it fetch that repository's own media,
+              // never another repository the owner's token happens to reach.
+              if (workspaceOnly && resource._tag === "github-media") {
+                const fetchUrl = githubMediaFetchUrl(resource.url);
+                if (fetchUrl !== null) {
+                  const identity = yield* repositoryIdentityResolver.resolve(resource.cwd);
+                  const ownRepository = parseGitHubRepositoryNameWithOwnerFromRemoteUrl(
+                    identity?.locator.remoteUrl ?? null,
+                  );
+                  const mediaRepository = githubMediaRepository(fetchUrl);
+                  if (
+                    ownRepository === null ||
+                    mediaRepository === null ||
+                    ownRepository.toLowerCase() !== mediaRepository.toLowerCase()
+                  ) {
+                    return yield* authorizationError(AuthOrchestrationOperateScope);
+                  }
+                }
               }
               // An absolute media path can be linked from a thread on another environment.
               if (
@@ -2637,59 +3550,74 @@ const makeWsRpcLayer = (
         [WS_METHODS.vcsPull]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsPull,
-            gitWorkflow.pullCurrentBranch(input.cwd).pipe(
-              Effect.matchCauseEffect({
-                onFailure: (cause) => Effect.failCause(cause),
-                onSuccess: (result) =>
-                  refreshGitStatus(input.cwd).pipe(Effect.ignore({ log: true }), Effect.as(result)),
-              }),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                gitWorkflow.pullCurrentBranch(input.cwd).pipe(
+                  Effect.matchCauseEffect({
+                    onFailure: (cause) => Effect.failCause(cause),
+                    onSuccess: (result) =>
+                      refreshGitStatus(input.cwd).pipe(
+                        Effect.ignore({ log: true }),
+                        Effect.as(result),
+                      ),
+                  }),
+                ),
+              ),
             ),
             { "rpc.aggregate": "git" },
           ),
         [WS_METHODS.gitRunStackedAction]: (input) =>
           observeRpcStream(
             WS_METHODS.gitRunStackedAction,
-            Stream.callback<GitActionProgressEvent, GitManagerServiceError>((queue) =>
-              gitWorkflow
-                .runStackedAction(input, {
-                  actionId: input.actionId,
-                  progressReporter: {
-                    publish: (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
-                  },
-                })
-                .pipe(
-                  Effect.matchCauseEffect({
-                    onFailure: (cause) => Queue.failCause(queue, cause),
-                    onSuccess: (result) =>
-                      (input.threadId === undefined
-                        ? Effect.void
-                        : linkCreatedPullRequest({
-                            threadId: input.threadId,
-                            result,
-                            commandId: serverCommandId("pr-created-link"),
-                          }).pipe(
-                            Effect.provideService(
-                              OrchestrationEngine.OrchestrationEngineService,
-                              orchestrationEngine,
+            Stream.unwrap(
+              requireRegisteredWorkspaceForWork(input.cwd).pipe(
+                Effect.as(
+                  Stream.callback<GitActionProgressEvent, GitManagerServiceError>((queue) =>
+                    gitWorkflow
+                      .runStackedAction(input, {
+                        actionId: input.actionId,
+                        progressReporter: {
+                          publish: (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
+                        },
+                      })
+                      .pipe(
+                        Effect.matchCauseEffect({
+                          onFailure: (cause) => Queue.failCause(queue, cause),
+                          onSuccess: (result) =>
+                            (input.threadId === undefined
+                              ? Effect.void
+                              : linkCreatedPullRequest({
+                                  threadId: input.threadId,
+                                  result,
+                                  commandId: serverCommandId("pr-created-link"),
+                                }).pipe(
+                                  Effect.provideService(
+                                    OrchestrationEngine.OrchestrationEngineService,
+                                    orchestrationEngine,
+                                  ),
+                                  Effect.provideService(
+                                    ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+                                    projectionSnapshotQuery,
+                                  ),
+                                )
+                            ).pipe(
+                              Effect.andThen(refreshGitStatus(input.cwd)),
+                              Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
                             ),
-                            Effect.provideService(
-                              ProjectionSnapshotQuery.ProjectionSnapshotQuery,
-                              projectionSnapshotQuery,
-                            ),
-                          )
-                      ).pipe(
-                        Effect.andThen(refreshGitStatus(input.cwd)),
-                        Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
+                        }),
                       ),
-                  }),
+                  ),
                 ),
+              ),
             ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.gitResolvePullRequest]: (input) =>
           observeRpcEffect(
             WS_METHODS.gitResolvePullRequest,
-            gitWorkflow.resolvePullRequest(input),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(gitWorkflow.resolvePullRequest(input)),
+            ),
             {
               "rpc.aggregate": "git",
             },
@@ -2697,9 +3625,13 @@ const makeWsRpcLayer = (
         [WS_METHODS.gitPreparePullRequestThread]: (input) =>
           observeRpcEffect(
             WS_METHODS.gitPreparePullRequestThread,
-            gitWorkflow
-              .preparePullRequestThread(input)
-              .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                gitWorkflow
+                  .preparePullRequestThread(input)
+                  .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              ),
+            ),
             { "rpc.aggregate": "git" },
           ),
         [WS_METHODS.vcsListRefs]: (input) =>
@@ -2711,43 +3643,75 @@ const makeWsRpcLayer = (
         [WS_METHODS.vcsCreateWorktree]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsCreateWorktree,
-            gitWorkflow.createWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            Effect.gen(function* () {
+              yield* requireRegisteredWorkspaceForWork(input.cwd);
+              // The server picks where a worktree goes; a ceiling session may not name a place.
+              if (runtimeModeCeiling !== undefined && input.path !== null) {
+                return yield* new EnvironmentAuthorizationError({
+                  message: "This device may not choose where a worktree is created.",
+                  requiredScope: AuthOrchestrationOperateScope,
+                });
+              }
+              return yield* gitWorkflow
+                .createWorktree(input)
+                .pipe(Effect.tap(() => refreshGitStatus(input.cwd)));
+            }),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsRemoveWorktree,
-            gitWorkflow.removeWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                gitWorkflow
+                  .removeWorktree(input)
+                  .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              ),
+            ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsCreateRef]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsCreateRef,
-            gitWorkflow.createRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                gitWorkflow.createRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              ),
+            ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsSwitchRef]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsSwitchRef,
-            gitWorkflow.switchRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                gitWorkflow.switchRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              ),
+            ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsInit]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsInit,
-            vcsProvisioning
-              .initRepository(input)
-              .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            requireRegisteredWorkspaceForWork(input.cwd).pipe(
+              Effect.andThen(
+                vcsProvisioning
+                  .initRepository(input)
+                  .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              ),
+            ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.reviewGetDiffPreview]: (input) =>
-          observeRpcEffect(WS_METHODS.reviewGetDiffPreview, review.getDiffPreview(input), {
-            "rpc.aggregate": "review",
-          }),
+          observeRpcEffect(
+            WS_METHODS.reviewGetDiffPreview,
+            review.getDiffPreview(input, reviewReadOptions),
+            { "rpc.aggregate": "review" },
+          ),
         [WS_METHODS.reviewGetDiffFileContents]: (input) =>
           observeRpcEffect(
             WS_METHODS.reviewGetDiffFileContents,
-            review.getDiffFileContents(input),
+            review.getDiffFileContents(input, reviewReadOptions),
             { "rpc.aggregate": "review" },
           ),
         [WS_METHODS.terminalOpen]: (input) =>
@@ -2868,9 +3832,85 @@ const makeWsRpcLayer = (
             assistantInbox.subscribe(input).pipe(Stream.mapError(inboxRpcError)),
           ),
         [WS_METHODS.assistantInboxSend]: (input) =>
-          inboxRpc(WS_METHODS.assistantInboxSend, assistantInbox.panelSend(input)),
+          inboxRpc(
+            WS_METHODS.assistantInboxSend,
+            assertInboxExchangeWithinCeiling(input.accountKey).pipe(
+              Effect.andThen(assistantInbox.panelSend(input)),
+            ),
+          ),
+        [WS_METHODS.assistantRoomStart]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantRoomStart,
+            // The room's reactor later sends turns to the thread targets at their own modes, so
+            // the request that schedules them answers for them.
+            Effect.gen(function* () {
+              const allowed = yield* threadsWithinSessionCeiling(
+                input.targets.flatMap((target) =>
+                  target.kind === "thread" ? [target.threadId] : [],
+                ),
+              );
+              if (!allowed) {
+                return { result: "rejected" as const, reason: "runtime-mode-ceiling" };
+              }
+              return yield* startAssistantRoom(input).pipe(
+                Effect.ensuring(
+                  Option.isSome(assistantRoom) ? assistantRoom.value.sweep : Effect.void,
+                ),
+                Effect.provideService(AssistantInbox, assistantInbox),
+                Effect.provideService(
+                  ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+                  projectionSnapshotQuery,
+                ),
+                Effect.provideService(SqlClient.SqlClient, sql),
+              );
+            }),
+          ),
+        [WS_METHODS.assistantRoomStop]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantRoomStop,
+            makeRoomRepository.pipe(
+              Effect.flatMap((repo) => repo.stop(input.anchorThreadId, input.rootId)),
+              Effect.ensuring(
+                Option.isSome(assistantRoom) ? assistantRoom.value.sweep : Effect.void,
+              ),
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          ),
+        [WS_METHODS.assistantRoomForward]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantRoomForward,
+            // Forwarding sends a turn to the target thread, which runs at its own mode.
+            Effect.gen(function* () {
+              if (!(yield* threadsWithinSessionCeiling([input.targetThreadId]))) {
+                return { result: "rejected" as const };
+              }
+              return yield* forwardFromAssistantRoom(input, dispatchFromClient).pipe(
+                Effect.provideService(AssistantInbox, assistantInbox),
+                Effect.provideService(
+                  ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+                  projectionSnapshotQuery,
+                ),
+                Effect.provide(ProjectionTurnRepositoryLive),
+                Effect.provideService(SqlClient.SqlClient, sql),
+              );
+            }),
+          ),
+        [WS_METHODS.assistantRoomTimeline]: (input) =>
+          inboxRpc(
+            WS_METHODS.assistantRoomTimeline,
+            Effect.gen(function* () {
+              const repo = yield* makeRoomRepository;
+              const timeline = yield* readAssistantRoomTimeline(input.anchorThreadId);
+              return { ...timeline, roots: yield* repo.recent(input.anchorThreadId) };
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          ),
         [WS_METHODS.assistantInboxAnswer]: (input) =>
-          inboxRpc(WS_METHODS.assistantInboxAnswer, assistantInbox.panelAnswer(input)),
+          inboxRpc(
+            WS_METHODS.assistantInboxAnswer,
+            assertInboxExchangeWithinCeiling(input.accountKey).pipe(
+              Effect.andThen(assistantInbox.panelAnswer(input)),
+            ),
+          ),
         [WS_METHODS.assistantInboxCancel]: (input) =>
           inboxRpc(WS_METHODS.assistantInboxCancel, assistantInbox.panelCancel(input.exchangeId)),
         [WS_METHODS.assistantInboxAccountsList]: () =>
@@ -2900,9 +3940,34 @@ const makeWsRpcLayer = (
             assistantInbox.accountLogout(input.accountKey),
           ),
         [WS_METHODS.deviceConfigure]: (input) =>
-          observeRpcEffect(WS_METHODS.deviceConfigure, deviceService.configure(input), {
-            "rpc.aggregate": "device",
-          }),
+          observeRpcEffect(
+            WS_METHODS.deviceConfigure,
+            // Device support and agent device access are settings a limited device may not
+            // change (see the settings patch rules); this request writes them directly.
+            Effect.gen(function* () {
+              if (
+                runtimeModeCeiling !== undefined &&
+                !currentSession.scopes.includes(AuthTerminalOperateScope) &&
+                (input.enabled !== undefined || input.agentAccessEnabled !== undefined)
+              ) {
+                const current = yield* serverSettings.getSettings.pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new DeviceOperationError({
+                        operation: "configure",
+                        reason: "settings_failed",
+                        cause,
+                      }),
+                  ),
+                );
+                if (deviceConfigureGuardedChanges(input, current).length > 0) {
+                  return yield* authorizationError(AuthTerminalOperateScope);
+                }
+              }
+              return yield* deviceService.configure(input);
+            }),
+            { "rpc.aggregate": "device" },
+          ),
         [WS_METHODS.deviceTestHost]: (input) =>
           observeRpcEffect(WS_METHODS.deviceTestHost, deviceService.testHost(input), {
             "rpc.aggregate": "device",
@@ -2910,16 +3975,13 @@ const makeWsRpcLayer = (
         [WS_METHODS.deviceList]: (input) =>
           observeRpcEffect(
             WS_METHODS.deviceList,
-            input.inspectOnly && !input.updateTool
-              ? deviceService.inspect
-              : authorizeEffect(
-                  requiredScopeForDeviceList(input),
-                  input.updateTool
-                    ? deviceService.updateTool(input.updateTool)
-                    : input.retryHostId
-                      ? deviceService.retryHost(input.retryHostId)
-                      : deviceService.list,
-                ),
+            input.updateTool
+              ? deviceService.updateTool(input.updateTool)
+              : input.retryHostId
+                ? deviceService.retryHost(input.retryHostId)
+                : input.inspectOnly
+                  ? deviceService.inspect
+                  : deviceService.list,
             {
               "rpc.aggregate": "device",
             },
@@ -2955,7 +4017,9 @@ const makeWsRpcLayer = (
             WS_METHODS.subscribeDiscoveredLocalServers,
             Stream.callback<DiscoveredLocalServerList>((queue) =>
               Effect.gen(function* () {
-                const configuredUrls = input.configuredUrls ?? [];
+                // The server fetches every configured URL, path and query included, from this
+                // machine, so a session that cannot operate does not get to name any.
+                const configuredUrls = workspaceOnly ? [] : (input.configuredUrls ?? []);
                 yield* portDiscovery.retain;
                 const initial = yield* portDiscovery.scan(configuredUrls);
                 const initialScannedAt = DateTime.formatIso(yield* DateTime.now);
@@ -3012,7 +4076,9 @@ const makeWsRpcLayer = (
                   ),
                 ),
                 (providers, sources) =>
-                  usageLimitsCommand ? withUsageLimitsCommands(providers, sources) : providers,
+                  providersForClient(
+                    usageLimitsCommand ? withUsageLimitsCommands(providers, sources) : providers,
+                  ),
               ).pipe(
                 // Both sides replay their current value, so the first pairing normally
                 // repeats the snapshot the client already holds. Compare against that
@@ -3084,12 +4150,16 @@ const makeWsRpcLayer = (
                       Stream.map((sources) => ({
                         version: 1 as const,
                         type: "usageLimitSourcesUpdated" as const,
-                        payload: { sources },
+                        payload: {
+                          sources: workspaceOnly
+                            ? projectUsageLimitSourcesForReadOnlyClient(sources)
+                            : sources,
+                        },
                       })),
                     )
                   : Stream.empty;
               const settingsUpdates = serverSettings.streamChanges.pipe(
-                Stream.map((settings) => ServerSettings.redactServerSettingsForClient(settings)),
+                Stream.map((settings) => settingsForClient(settings)),
                 Stream.map((settings) => ({
                   version: 1 as const,
                   type: "settingsUpdated" as const,
@@ -3133,9 +4203,198 @@ const makeWsRpcLayer = (
               const liveEvents = Stream.fromQueue(liveBuffer).pipe(
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
-              return Stream.concat(Stream.fromIterable(snapshotEvents), liveEvents);
+              const events = Stream.concat(Stream.fromIterable(snapshotEvents), liveEvents);
+              return workspaceOnly
+                ? events.pipe(Stream.map(projectServerLifecycleEventForReadOnlyClient))
+                : events;
             }),
             { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.threadProposalSubmit]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.threadProposalSubmit,
+            proposalRpc(
+              Effect.gen(function* () {
+                const text = normalizeProposalText(input.text);
+                const validation = validateProposalText(text);
+                if (!validation.ok) {
+                  return yield* proposalError(
+                    "invalid_text",
+                    "The suggestion text is not allowed.",
+                    validation.reason,
+                  );
+                }
+                // A link to project memory would be rewritten when the turn starts.
+                if (!resolveProjectMemoryReferences({ text, records: [] }).ok) {
+                  return yield* proposalError(
+                    "invalid_text",
+                    "The suggestion text is not allowed.",
+                    "memory-reference",
+                  );
+                }
+                yield* loadProposalThread(proposalReaders, input.threadId);
+                const self = (yield* sessions.listActive()).find(
+                  (candidate) => candidate.sessionId === currentSessionId,
+                );
+                const label = self?.client.label;
+                if (self === undefined || label === undefined) {
+                  return yield* proposalError(
+                    "unavailable",
+                    "This device has no name on its pairing link.",
+                  );
+                }
+                const proposalId = ThreadProposalId.make(yield* crypto.randomUUIDv4);
+                const result = yield* threadProposals.submit({
+                  proposalId,
+                  threadId: input.threadId,
+                  text,
+                  sessionId: currentSessionId,
+                  label,
+                  pairedAt: DateTime.formatIso(self.issuedAt),
+                });
+                if (result._tag === "limit") {
+                  return yield* result.limit === "pending"
+                    ? proposalError("pending_limit", "Too many suggestions are waiting.")
+                    : proposalError("rate_limit", "Too many suggestions in the last hour.");
+                }
+                return toProposalView(result.proposal);
+              }),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [WS_METHODS.threadProposalWithdraw]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.threadProposalWithdraw,
+            proposalRpc(
+              threadProposals
+                .withdraw({ proposalId: input.proposalId, sessionId: currentSessionId })
+                .pipe(
+                  Effect.flatMap((result) => {
+                    switch (result._tag) {
+                      case "withdrawn":
+                        return Effect.void;
+                      case "not-found":
+                        return Effect.fail(proposalError("not_found", "No such suggestion."));
+                      case "not-yours":
+                        return Effect.fail(
+                          proposalError(
+                            "not_yours",
+                            "Only the device that suggested it can withdraw it.",
+                          ),
+                        );
+                      case "not-pending":
+                        return Effect.fail(
+                          proposalError("already_resolved", "The suggestion was already decided."),
+                        );
+                    }
+                  }),
+                ),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [WS_METHODS.threadProposalResolve]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.threadProposalResolve,
+            proposalRpc(
+              Effect.gen(function* () {
+                const found = yield* threadProposals.get(input.proposalId);
+                if (Option.isNone(found)) {
+                  return yield* proposalError("not_found", "No such suggestion.");
+                }
+                const record = found.value;
+                if (record.threadId !== input.threadId) {
+                  return yield* proposalError(
+                    "thread_mismatch",
+                    "The suggestion is for another thread.",
+                  );
+                }
+                if (record.status !== "pending") {
+                  return yield* proposalError(
+                    "already_resolved",
+                    "The suggestion was already decided.",
+                  );
+                }
+                if (input.decision === "reject") {
+                  const rejected = yield* threadProposals.reject({
+                    proposalId: record.proposalId,
+                    threadId: record.threadId,
+                    resolvedBySessionId: currentSessionId,
+                  });
+                  // Declined replies are marked settled on the exchange, so the same reply is not
+                  // offered again; it stays in the inbox, and a later reply is a new question.
+                  if (
+                    Option.isSome(rejected) &&
+                    record.source === "assistant" &&
+                    record.exchangeId !== null &&
+                    record.replyN !== null
+                  ) {
+                    yield* assistantInbox.repository.settleWake(record.exchangeId, record.replyN);
+                  }
+                  return yield* Option.match(rejected, {
+                    onNone: () =>
+                      Effect.fail(
+                        proposalError("already_resolved", "The suggestion was already decided."),
+                      ),
+                    onSome: (row) => Effect.succeed(toProposalView(row)),
+                  });
+                }
+                return yield* record.source === "assistant"
+                  ? acceptAssistantProposal(record, input)
+                  : acceptProposal(record, input);
+              }),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [WS_METHODS.subscribeThreadProposals]: (_input) =>
+          observeRpcStreamEffect(
+            WS_METHODS.subscribeThreadProposals,
+            threadProposals.subscribe.pipe(
+              // A proposal whose device was revoked or expired is not offered for approval.
+              Effect.flatMap(({ snapshot, changes }) =>
+                Effect.forEach(
+                  [
+                    ...new Set(
+                      snapshot
+                        .filter((record) => record.source === "device")
+                        .map((record) => record.submittedBySessionId),
+                    ),
+                  ],
+                  (sessionId) =>
+                    sessions.isLive(AuthSessionId.make(sessionId)).pipe(
+                      Effect.orElseSucceed(() => false),
+                      Effect.map((live) => [sessionId, live] as const),
+                    ),
+                ).pipe(
+                  Effect.map((liveness) => {
+                    const dead = new Set(liveness.flatMap(([id, live]) => (live ? [] : [id])));
+                    return {
+                      snapshot: snapshot.filter(
+                        (record) =>
+                          proposalVisible(record) &&
+                          (record.source === "assistant" || !dead.has(record.submittedBySessionId)),
+                      ),
+                      changes: changes.pipe(Stream.filter(proposalVisible)),
+                    };
+                  }),
+                ),
+              ),
+              Effect.map(({ snapshot, changes }) =>
+                Stream.concat(
+                  Stream.make({
+                    type: "snapshot" as const,
+                    proposals: snapshot.map(toProposalView),
+                  }),
+                  changes.pipe(
+                    Stream.map((record) => ({
+                      type: "upserted" as const,
+                      proposal: toProposalView(record),
+                    })),
+                  ),
+                ),
+              ),
+              Effect.mapError(() => proposalError("unavailable", "Suggestions are unavailable.")),
+            ),
+            { "rpc.aggregate": "orchestration" },
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
           observeRpcStreamEffect(
@@ -3184,7 +4443,13 @@ const makeWsRpcLayer = (
             WS_METHODS.subscribeResourceTelemetry,
             Stream.unwrap(
               Effect.map(resourceTelemetry.subscribe, ({ latest, changes }) =>
-                Stream.concat(Stream.make(latest), changes),
+                Stream.concat(Stream.make(latest), changes).pipe(
+                  Stream.map((snapshot) =>
+                    workspaceOnly
+                      ? { ...snapshot, processes: snapshot.processes.map(withExecutableNameOnly) }
+                      : snapshot,
+                  ),
+                ),
               ),
             ),
             { "rpc.aggregate": "server" },

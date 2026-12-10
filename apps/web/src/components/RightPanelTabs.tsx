@@ -127,8 +127,10 @@ interface RightPanelTabsProps {
   onAddPullRequests: () => void;
   onAddAgents: () => void;
   onAddWorkflows: () => void;
-  onAddDevice: () => void;
+  /** Omitted when this session cannot use devices; the launcher is then not offered at all. */
+  onAddDevice?: (() => void) | undefined;
   onAddAssistant?: (() => void) | undefined;
+  onAddAssistantRoom?: (() => void) | undefined;
   onAddChat?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
@@ -321,12 +323,20 @@ function SurfaceMenuItem(props: {
   return <DisabledReasonTooltip reason={props.disabledReason} trigger={item} />;
 }
 
-function assistantLauncherActions(t: ReturnType<typeof useT>, onClick: (() => void) | undefined) {
+function assistantLauncherActions(
+  t: ReturnType<typeof useT>,
+  onClick: (() => void) | undefined,
+  room = false,
+) {
   return onClick
     ? [
         {
-          label: t("Assistant inbox"),
-          description: t("Read and reply to assistant messages."),
+          label: t(room ? "Assistant room" : "Assistant inbox"),
+          description: t(
+            room
+              ? "Read and forward replies across the project."
+              : "Read and reply to assistant messages.",
+          ),
           icon: MessagesSquare,
           shortcut: "",
           available: true,
@@ -373,8 +383,10 @@ function RightPanelEmptyState(props: {
   onAddPullRequests: () => void;
   onAddAgents: () => void;
   onAddWorkflows: () => void;
-  onAddDevice: () => void;
+  /** Omitted when this session cannot use devices; the launcher is then not offered at all. */
+  onAddDevice?: (() => void) | undefined;
   onAddAssistant?: (() => void) | undefined;
+  onAddAssistantRoom?: (() => void) | undefined;
   onAddChat?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
@@ -472,17 +484,22 @@ function RightPanelEmptyState(props: {
       onClick: props.onAddWorkflows,
       badgeCount: 0,
     },
-    {
-      label: "Device",
-      description: "Watch an iOS Simulator or Android Emulator.",
-      icon: Smartphone,
-      shortcut: "M",
-      available: props.deviceAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.device,
-      onClick: props.onAddDevice,
-      badgeCount: 0,
-    },
+    ...(props.onAddDevice
+      ? [
+          {
+            label: "Device",
+            description: "Watch an iOS Simulator or Android Emulator.",
+            icon: Smartphone,
+            shortcut: "M",
+            available: props.deviceAvailable,
+            disabledReason: SURFACE_UNAVAILABLE_HINTS.device,
+            onClick: props.onAddDevice,
+            badgeCount: 0,
+          },
+        ]
+      : []),
     ...assistantLauncherActions(t, props.onAddAssistant),
+    ...assistantLauncherActions(t, props.onAddAssistantRoom, true),
     ...chatLauncherActions(t, props.onAddChat),
   ] as const;
 
@@ -715,6 +732,8 @@ function surfaceTitle(
       return t("Chat beside");
     case "assistant":
       return t("Assistant inbox");
+    case "assistant-room":
+      return t("Assistant room");
     case "device":
       return surface.title ?? surface.target?.name ?? "Device";
     case "preview": {
@@ -806,6 +825,7 @@ function SurfaceIcon({
     case "chat":
       return <MessagesSquare className="size-3 shrink-0" />;
     case "assistant":
+    case "assistant-room":
       return <MessagesSquare className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
@@ -1054,15 +1074,20 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       disabledReason: SURFACE_DISABLED_REASONS.workflows,
       onClick: props.onAddWorkflows,
     },
-    {
-      label: "Device",
-      icon: Smartphone,
-      shortcut: "M",
-      available: props.deviceAvailable,
-      disabledReason: SURFACE_DISABLED_REASONS.device,
-      onClick: props.onAddDevice,
-    },
+    ...(props.onAddDevice
+      ? [
+          {
+            label: "Device",
+            icon: Smartphone,
+            shortcut: "M",
+            available: props.deviceAvailable,
+            disabledReason: SURFACE_DISABLED_REASONS.device,
+            onClick: props.onAddDevice,
+          },
+        ]
+      : []),
     ...assistantLauncherActions(t, props.onAddAssistant),
+    ...assistantLauncherActions(t, props.onAddAssistantRoom, true),
     ...chatLauncherActions(t, props.onAddChat),
   ] as const;
 
@@ -1574,6 +1599,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             onAddWorkflows={props.onAddWorkflows}
             onAddDevice={props.onAddDevice}
             onAddAssistant={props.onAddAssistant}
+            onAddAssistantRoom={props.onAddAssistantRoom}
             onAddChat={props.onAddChat}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}

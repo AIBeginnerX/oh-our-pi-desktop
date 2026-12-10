@@ -10,6 +10,8 @@ import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments } from "~/state/environments";
+import { useEnvironmentAccessTiers } from "~/state/session";
+import { anyEnvironmentCanOperate } from "../environmentOperate.logic";
 import { useEnvironmentQuery } from "~/state/query";
 import { usePrimarySessionState } from "~/environments/primary";
 import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
@@ -24,6 +26,12 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
   const { environments } = useEnvironments();
   const primarySessionState = usePrimarySessionState();
   const localEnvironmentDisabled = isLocalEnvironmentDisabled();
+  const environmentIds = useMemo(
+    () => environments.map((environment) => environment.environmentId),
+    [environments],
+  );
+  const accessTiers = useEnvironmentAccessTiers(environmentIds);
+  const canOperate = anyEnvironmentCanOperate(accessTiers, environmentIds);
   const desktopWsl = useEnvironmentQuery(
     isElectron && !localEnvironmentDisabled ? desktopWslStateAtom : null,
   );
@@ -57,6 +65,7 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
             }),
         ),
         canManageLocalBackend,
+        canOperate,
         isWslSettingsRowVisible: isWslSettingsRowVisible({
           state: desktopWsl.data,
           error: desktopWsl.error,
@@ -78,6 +87,7 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
       }),
     [
       canManageLocalBackend,
+      canOperate,
       desktopWsl.data,
       desktopWsl.error,
       environments,

@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type {
@@ -37,6 +38,8 @@ import {
   FILE_REVISIONS_CACHE_CAPACITY,
   MAX_FILE_REVISION_PATHS,
 } from "./pullRequestViewedFiles.ts";
+
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 function project(input: {
   readonly id: string;
@@ -291,6 +294,31 @@ it.effect("keeps previews warm when another project finishes a turn", () =>
     yield* service.preview(web);
     yield* service.preview(docs);
     assert.deepStrictEqual(reads, ["acme/web", "acme/docs", "acme/web"]);
+  }),
+);
+
+it.effect("rejects a hosted reference whose repository is not a plain owner/name path", () =>
+  Effect.gen(function* () {
+    const reads: Array<string> = [];
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/w", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getChangeRequestPreview: (input) =>
+            Effect.sync(() => {
+              reads.push(input.repository);
+              return changeRequest(1, "2026-07-02T00:00:00Z");
+            }),
+        }),
+      ],
+    });
+    for (const repository of ["acme/..", "../web", "acme/web?x=1", "acme//web", "a/b#c"]) {
+      const error = yield* service
+        .preview({ projectId: "p1" as ProjectId, repository, host: "github.com", number: 1 })
+        .pipe(Effect.flip);
+      assert.strictEqual(error._tag, "PullRequestOperationError", repository);
+    }
+    assert.deepStrictEqual(reads, []);
   }),
 );
 
@@ -2164,6 +2192,96 @@ it.effect("routes Azure reads and writes through the requested organization's ch
     yield* service.summary(reference, { recoverTransientFailure: false });
     yield* service.runAction({ ...reference, action: "merge" });
     assert.deepStrictEqual(seen, ["read /org-b web", "write /org-b web", "read /org-b web"]);
+  }),
+);
+
+it.effect(
+  "accepts an Azure project name with spaces and non-ASCII letters, but not an option",
+  () =>
+    Effect.gen(function* () {
+      const seen: string[] = [];
+      const service = yield* makeService({
+        projects: [
+          project({
+            id: "org-a",
+            title: "org-a",
+            workspaceRoot: "/org-a",
+            repository: "org-a/My Projekt Übersicht/_git/web app",
+            provider: "azure-devops",
+            host: "dev.azure.com",
+          }),
+        ],
+        providers: [
+          fakeProvider("azure-devops", {
+            getChangeRequestSummary: (input) =>
+              Effect.sync(() => {
+                seen.push(`read ${input.repository}`);
+                return changeRequest(7, "2026-07-02T00:00:00Z");
+              }),
+          }),
+        ],
+      });
+      const reference = (repository: string) => ({
+        projectId: "org-a" as ProjectId,
+        host: "dev.azure.com",
+        repository,
+        number: 7,
+      });
+      yield* service.summary(reference("org-a/My Projekt Übersicht/_git/web app"), {
+        recoverTransientFailure: false,
+      });
+      assert.strictEqual(seen.length, 1);
+      for (const refused of [
+        "org-a/-project/_git/web",
+        "org-a/../_git/web",
+        "org-a/pro\nject/web",
+      ]) {
+        const error = yield* service
+          .summary(reference(refused), { recoverTransientFailure: false })
+          .pipe(Effect.flip);
+        assert.strictEqual(error._tag, "PullRequestOperationError");
+      }
+      assert.strictEqual(seen.length, 1);
+    }),
+);
+
+it.effect("refuses diff file paths with dot elements before any provider is asked", () =>
+  Effect.gen(function* () {
+    const reads: string[] = [];
+    const service = yield* makeService({
+      projects: [
+        project({
+          id: "org-a",
+          title: "org-a",
+          workspaceRoot: "/org-a",
+          repository: "org-a/project/_git/web",
+          provider: "azure-devops",
+          host: "dev.azure.com",
+        }),
+      ],
+      providers: [
+        fakeProvider("azure-devops", {
+          getDiffFileContents: (input) =>
+            Effect.sync(() => {
+              reads.push(input.newPath);
+              return { oldContents: "", newContents: "" };
+            }),
+        }),
+      ],
+    });
+    const reference = {
+      projectId: "org-a" as ProjectId,
+      host: "dev.azure.com",
+      repository: "org-a/project/_git/web",
+      number: 7,
+      changeType: "change" as const,
+      oldPath: "src/a.ts",
+    };
+    for (const newPath of ["../../secrets", "src/../../x", "src/./a.ts"]) {
+      const error = yield* service.diffFileContents({ ...reference, newPath }).pipe(Effect.flip);
+      assert.strictEqual(error._tag, "PullRequestOperationError");
+    }
+    assert.deepStrictEqual(reads, []);
   }),
 );
 
@@ -6887,5 +7005,183 @@ it.effect("keeps Azure continuation cursors separate for repositories with the s
     seen.length = 0;
     yield* service.list({ state: "open", cursors: { [key]: first.nextCursors[key]! } });
     assert.deepStrictEqual(seen, ["/org-b"]);
+  }),
+);
+
+/** A provider that counts every call: a refused reference must never reach it. */
+const countingGithub = (calls: Array<string>) => {
+  const base = fakeProvider("github", {
+    getChangeRequestPreview: () => Effect.succeed(changeRequest(1, "2026-07-02T00:00:00Z")),
+    getDiffFileContents: () => Effect.succeed({ oldContents: "old", newContents: "new" }),
+  });
+  return Object.fromEntries(
+    Object.entries(base).map(([name, value]) =>
+      typeof value === "function"
+        ? [
+            name,
+            (...args: ReadonlyArray<unknown>) => {
+              calls.push(name);
+              return (value as (...rest: ReadonlyArray<unknown>) => unknown)(...args);
+            },
+          ]
+        : [name, value],
+    ),
+  ) as unknown as PullRequestProviderApi;
+};
+const restrictedProjects = [
+  project({ id: "p1", title: "web", workspaceRoot: "/w", repository: "acme/web" }),
+  project({ id: "p2", title: "docs", workspaceRoot: "/d", repository: "acme/docs" }),
+  // Another checkout of the same repository as p1.
+  project({ id: "p3", title: "web 2", workspaceRoot: "/w2", repository: "acme/web" }),
+];
+const ownRef = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+
+it.effect("serves the project's own repository, with or without its host", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const service = PullRequestService.restrictToOwnRepository(
+      yield* makeService({ projects: restrictedProjects, providers: [countingGithub(calls)] }),
+    );
+    assert.strictEqual((yield* service.preview(ownRef)).title, "Change request 1");
+    assert.strictEqual(
+      (yield* service.preview({ ...ownRef, host: "GitHub.com" })).title,
+      "Change request 1",
+    );
+    const contents = yield* service.diffFileContents({
+      ...ownRef,
+      host: "github.com",
+      changeType: "change",
+      oldPath: "src/a.ts",
+      newPath: "src/a.ts",
+    });
+    assert.strictEqual(contents.newContents, "new");
+  }),
+);
+
+it.effect("refuses every other repository before any host call", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const service = PullRequestService.restrictToOwnRepository(
+      yield* makeService({ projects: restrictedProjects, providers: [countingGithub(calls)] }),
+    );
+    const foreign = [
+      // Another repository of the host, named or not by its host.
+      { ...ownRef, repository: "other-org/private", host: "github.com" },
+      { ...ownRef, repository: "other-org/private" },
+      // A repository another registered project owns, asked through this project.
+      { ...ownRef, repository: "acme/docs", host: "github.com" },
+      // The project's repository on another host.
+      { ...ownRef, host: "ghe.example.test" },
+    ];
+    for (const ref of foreign) {
+      const reads = [
+        service.summary(ref),
+        service.stack(ref),
+        service.detail(ref),
+        service.preview(ref),
+        service.activity(ref),
+        service.threadComments({ ...ref, threadId: "t", cursor: "c" }),
+        service.diff(ref),
+        service.diffFileContents({
+          ...ref,
+          changeType: "change",
+          oldPath: "src/a.ts",
+          newPath: "src/a.ts",
+        }),
+        service.filesViewed(ref),
+        service.reviewerCandidates(ref),
+        service.labelCandidates(ref),
+        service.routing(ref),
+      ];
+      for (const read of reads) {
+        const error = yield* (read as Effect.Effect<unknown, { readonly _tag: string }>).pipe(
+          Effect.asVoid,
+          Effect.flip,
+        );
+        assert.strictEqual(error._tag, "PullRequestOperationError", encodeJson(ref));
+      }
+    }
+    assert.deepStrictEqual(calls, []);
+  }),
+);
+
+it.effect("does not let another checkout stand in for the selected project", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const service = PullRequestService.restrictToOwnRepository(
+      yield* makeService({ projects: restrictedProjects, providers: [countingGithub(calls)] }),
+    );
+    // p2 is acme/docs: naming acme/web through it must not borrow p1's or p3's checkout.
+    const error = yield* service
+      .preview({
+        projectId: "p2" as ProjectId,
+        repository: "acme/web",
+        host: "github.com",
+        number: 1,
+      })
+      .pipe(Effect.flip);
+    assert.strictEqual(error._tag, "PullRequestOperationError");
+    assert.deepStrictEqual(calls, []);
+    // The same reference is served to a session that may operate.
+    const unrestricted = yield* makeService({
+      projects: restrictedProjects,
+      providers: [countingGithub(calls)],
+    });
+    assert.strictEqual(
+      (yield* unrestricted.preview({
+        projectId: "p2" as ProjectId,
+        repository: "acme/web",
+        host: "github.com",
+        number: 1,
+      })).title,
+      "Change request 1",
+    );
+  }),
+);
+
+it.effect("leaves an operating session free to read another repository of the host", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const service = yield* makeService({
+      projects: restrictedProjects,
+      providers: [countingGithub(calls)],
+    });
+    const result = yield* service.diffFileContents({
+      ...ownRef,
+      repository: "other-org/private",
+      host: "github.com",
+      changeType: "change",
+      oldPath: ".env",
+      newPath: "config/server.pem",
+    });
+    assert.strictEqual(result.newContents, "new");
+  }),
+);
+
+it.effect("refuses paths a read-only session may not read from a checkout", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const service = PullRequestService.restrictToOwnRepository(
+      yield* makeService({ projects: restrictedProjects, providers: [countingGithub(calls)] }),
+    );
+    for (const [oldPath, newPath] of [
+      [".env", ".env"],
+      ["src/a.ts", "config/server.pem"],
+      [".git/config", "src/a.ts"],
+      ["deploy/.ssh/id_rsa", "deploy/.ssh/id_rsa"],
+      ["a/.envrc", "a/b.ts"],
+    ] as const) {
+      const error = yield* service
+        .diffFileContents({
+          ...ownRef,
+          host: "github.com",
+          changeType: "change",
+          oldPath,
+          newPath,
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(error._tag, "PullRequestOperationError", `${oldPath} ${newPath}`);
+    }
+    assert.deepStrictEqual(calls, []);
   }),
 );

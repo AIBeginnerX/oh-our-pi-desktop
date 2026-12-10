@@ -18,6 +18,7 @@ import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 
 /** Pinned so dev-mode cookie tests can assert the port-scoped name. */
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const TEST_SERVER_PORT = 13_773;
 const isPairingCredentialIssueError = Schema.is(PairingGrantStore.PairingCredentialIssueError);
 const isPersistenceSqlError = Schema.is(PersistenceErrors.PersistenceSqlError);
@@ -313,12 +314,12 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
     }),
   );
 
-  it.effect("issues standard pairing credentials by default", () =>
+  it.effect("issues standard pairing credentials when full access is chosen", () =>
     Effect.gen(function* () {
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
       const sessions = yield* SessionStore.SessionStore;
 
-      const pairingCredential = yield* serverAuth.issuePairingCredential();
+      const pairingCredential = yield* serverAuth.issuePairingCredential({ fullAccess: true });
       const exchanged = yield* serverAuth.createBrowserSession(
         pairingCredential.credential,
         requestMetadata,
@@ -336,8 +337,303 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
         "relay:read",
       ]);
       expect(verified.subject).toBe("one-time-token");
+      expect(verified.runtimeModeCeiling).toBeUndefined();
+      expect(pairingCredential.fullAccess).toBe(true);
     }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
   );
+
+  describe("remote device pairing limits", () => {
+    const restrictedScopes = [
+      "orchestration:read",
+      "orchestration:operate",
+      "review:write",
+      "relay:read",
+    ];
+
+    it.effect("pairs a device with the auto ceiling and no terminal scope by default", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+
+        for (const input of [undefined, { fullAccess: false }]) {
+          const pairing = yield* serverAuth.issuePairingCredential(input);
+          expect(pairing.fullAccess).toBe(false);
+          const exchanged = yield* serverAuth.createBrowserSession(
+            pairing.credential,
+            requestMetadata,
+          );
+          const request = makeCookieRequest(sessions.cookieName, exchanged.sessionToken);
+          const verified = yield* serverAuth.authenticateHttpRequest(request);
+          const state = yield* serverAuth.getSessionState(request);
+          const listed = (yield* serverAuth.listSessions()).find(
+            (entry) => entry.sessionId === verified.sessionId,
+          );
+
+          expect(verified.scopes).toEqual(restrictedScopes);
+          expect(verified.runtimeModeCeiling).toBe("auto");
+          expect(exchanged.response.runtimeModeCeiling).toBe("auto");
+          expect(state).toMatchObject({ authenticated: true, runtimeModeCeiling: "auto" });
+          expect(listed?.runtimeModeCeiling).toBe("auto");
+        }
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("keeps a read-only request read-only and still limits its ceiling", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const pairing = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read"],
+        });
+        const exchanged = yield* serverAuth.createBrowserSession(
+          pairing.credential,
+          requestMetadata,
+        );
+        const verified = yield* serverAuth.authenticateHttpRequest(
+          makeCookieRequest(sessions.cookieName, exchanged.sessionToken),
+        );
+
+        expect(verified.scopes).toEqual(["orchestration:read"]);
+        expect(verified.runtimeModeCeiling).toBe("auto");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("carries the ceiling through bearer exchange and refuses to widen it by scope", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential();
+        const widening = yield* serverAuth
+          .exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            ["terminal:operate"],
+            requestMetadata,
+          )
+          .pipe(Effect.flip);
+        expect(widening._tag).toBe("ServerAuthScopeNotGrantedError");
+
+        const next = yield* serverAuth.issuePairingCredential();
+        const issued = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          next.credential,
+          undefined,
+          requestMetadata,
+        );
+        const verified = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(issued.access_token),
+        );
+        expect(verified.runtimeModeCeiling).toBe("auto");
+        expect(verified.scopes).not.toContain("terminal:operate");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    const standardRequest = [
+      "orchestration:read",
+      "orchestration:operate",
+      "terminal:operate",
+      "review:write",
+      "relay:read",
+    ] as const;
+
+    it.effect("drops only terminal access from a standard scope request on a limited link", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential();
+        const issued = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          standardRequest,
+          requestMetadata,
+        );
+        const verified = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(issued.access_token),
+        );
+        expect(issued.scope).toBe(restrictedScopes.join(" "));
+        expect(verified.scopes).toEqual(restrictedScopes);
+        expect(verified.runtimeModeCeiling).toBe("auto");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("still rejects other excess scopes on a limited link", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential();
+        const error = yield* serverAuth
+          .exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            [...standardRequest, "access:write"],
+            requestMetadata,
+          )
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("ServerAuthScopeNotGrantedError");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect(
+      "issues a read-only link only the read scope when asked for the standard scopes",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const pairing = yield* serverAuth.issuePairingCredential({
+            scopes: ["orchestration:read"],
+          });
+          const issued = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            standardRequest,
+            requestMetadata,
+          );
+          const verified = yield* serverAuth.authenticateHttpRequest(
+            makeBearerRequest(issued.access_token),
+          );
+          expect(issued.scope).toBe("orchestration:read");
+          expect(verified.scopes).toEqual(["orchestration:read"]);
+        }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("issues the intersection for a standard subset and rejects an empty one", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read", "review:write"],
+        });
+        const issued = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          ["orchestration:read", "orchestration:operate"],
+          requestMetadata,
+        );
+        expect(issued.scope).toBe("orchestration:read");
+
+        const other = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read"],
+        });
+        const error = yield* serverAuth
+          .exchangeBootstrapCredentialForAccessToken(
+            other.credential,
+            ["orchestration:operate"],
+            requestMetadata,
+          )
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("ServerAuthScopeNotGrantedError");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("keeps a full-access link granting the whole standard scope request", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential({ fullAccess: true });
+        const issued = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          standardRequest,
+          requestMetadata,
+        );
+        const verified = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(issued.access_token),
+        );
+        expect(verified.scopes).toEqual([...standardRequest]);
+        expect(verified.runtimeModeCeiling).toBeUndefined();
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("keeps the ceiling on a WebSocket ticket, which names only the session", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const pairing = yield* serverAuth.issuePairingCredential();
+        const exchange = yield* serverAuth.createBrowserSession(
+          pairing.credential,
+          requestMetadata,
+        );
+        const verified = yield* sessions.verify(exchange.sessionToken);
+        const ticket = yield* serverAuth.issueWebSocketTicket(verified);
+        const viaTicket = yield* serverAuth.authenticateWebSocketUpgrade({
+          cookies: {},
+          headers: { host: "127.0.0.1:13773" },
+          url: `/ws?wsTicket=${encodeURIComponent(ticket.ticket)}`,
+        } as never);
+
+        expect(viaTicket.sessionId).toBe(verified.sessionId);
+        expect(viaTicket.runtimeModeCeiling).toBe("auto");
+        expect(viaTicket.scopes).not.toContain("terminal:operate");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("never limits the owner's startup token or the desktop bootstrap session", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+
+        const startup = yield* serverAuth.issueStartupPairingCredential();
+        const startupSession = yield* serverAuth.createBrowserSession(
+          startup.credential,
+          requestMetadata,
+        );
+        const startupVerified = yield* serverAuth.authenticateHttpRequest(
+          makeCookieRequest(sessions.cookieName, startupSession.sessionToken),
+        );
+        expect(startupVerified.runtimeModeCeiling).toBeUndefined();
+        expect(startupVerified.scopes).toContain("terminal:operate");
+
+        const desktop = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          undefined,
+          requestMetadata,
+        );
+        const desktopVerified = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(desktop.access_token),
+        );
+        expect(desktopVerified.runtimeModeCeiling).toBeUndefined();
+        expect(desktopVerified.scopes).toContain("terminal:operate");
+      }).pipe(
+        Effect.provide(
+          makeEnvironmentAuthLayer({ desktopBootstrapToken: "desktop-bootstrap-token" }),
+        ),
+      ),
+    );
+
+    it.effect("lists an unredeemed link with the access it will grant", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const restricted = yield* serverAuth.issuePairingCredential();
+        const full = yield* serverAuth.issuePairingCredential({ fullAccess: true });
+        const links = yield* serverAuth.listPairingLinks();
+
+        expect(links.find((link) => link.id === restricted.id)).toMatchObject({
+          fullAccess: false,
+          scopes: restrictedScopes,
+        });
+        expect(links.find((link) => link.id === full.id)?.fullAccess).toBe(true);
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("does not let a limited pairing code approve an MCP client above its ceiling", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const limited = yield* serverAuth.issuePairingCredential();
+        const refused = yield* serverAuth
+          .consumeMcpApprovalCode(limited.credential, "full-access")
+          .pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "insufficient_scope" });
+
+        const withinCeiling = yield* serverAuth.issuePairingCredential();
+        yield* serverAuth.consumeMcpApprovalCode(withinCeiling.credential, "auto");
+
+        const full = yield* serverAuth.issuePairingCredential({ fullAccess: true });
+        yield* serverAuth.consumeMcpApprovalCode(full.credential, "full-access");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("keeps an MCP client's own ceiling unchanged", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        for (const access of ["approval-required", "auto", "full-access"] as const) {
+          const issued = yield* serverAuth.issueMcpClientSession({
+            label: "Claude Code",
+            access,
+            client: { deviceType: "bot" },
+          });
+          const client = yield* serverAuth.authenticateMcpClient(makeBearerRequest(issued.token));
+          expect(client.access).toBe(access);
+        }
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+  });
 
   it.effect("prefers a bearer token over a stale legacy cookie", () =>
     Effect.gen(function* () {
@@ -386,6 +682,174 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
       expect(token.scope).toBe("orchestration:read");
     }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
   );
+
+  describe("view-and-suggest pairing", () => {
+    const suggestScopes = ["orchestration:read", "orchestration:propose"] as const;
+
+    it.effect("gives a propose link read and propose, never more", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const cases = [
+          { requested: undefined, expected: [...suggestScopes] },
+          { requested: [...suggestScopes], expected: [...suggestScopes] },
+          { requested: ["orchestration:read"], expected: ["orchestration:read"] },
+        ] as const;
+        for (const { requested, expected } of cases) {
+          const link = yield* serverAuth.issuePairingCredential({
+            scopes: suggestScopes,
+            label: "Kitchen iPad",
+          });
+          const token = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            link.credential,
+            requested === undefined ? undefined : [...requested],
+            requestMetadata,
+          );
+          const session = yield* serverAuth.authenticateHttpRequest(
+            makeBearerRequest(token.access_token),
+          );
+          expect([...session.scopes].toSorted()).toEqual([...expected].toSorted());
+        }
+        // Clients ask for the standard scopes; the link narrows that to what it holds, and
+        // asking to operate is what brings propose in. Operate itself is never issued.
+        const standardAsk = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          (yield* serverAuth.issuePairingCredential({ scopes: suggestScopes, label: "iPad" }))
+            .credential,
+          ["orchestration:read", "orchestration:operate", "terminal:operate"],
+          requestMetadata,
+        );
+        expect(standardAsk.scope.split(" ").toSorted()).toEqual([...suggestScopes].toSorted());
+        const widening = yield* serverAuth
+          .exchangeBootstrapCredentialForAccessToken(
+            (yield* serverAuth.issuePairingCredential({ scopes: suggestScopes, label: "iPad" }))
+              .credential,
+            ["access:write"],
+            requestMetadata,
+          )
+          .pipe(Effect.flip);
+        expect(widening._tag).toBe("ServerAuthScopeNotGrantedError");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("never grants propose to a link that did not carry it", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        for (const fullAccess of [false, true]) {
+          const link = yield* serverAuth.issuePairingCredential({ fullAccess });
+          const refused = yield* serverAuth
+            .exchangeBootstrapCredentialForAccessToken(
+              link.credential,
+              ["orchestration:propose"],
+              requestMetadata,
+            )
+            .pipe(Effect.flip);
+          expect(refused._tag).toBe("ServerAuthScopeNotGrantedError");
+          const link2 = yield* serverAuth.issuePairingCredential({ fullAccess });
+          const token = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            link2.credential,
+            ["orchestration:read", "orchestration:operate"],
+            requestMetadata,
+          );
+          expect(token.scope.split(" ")).not.toContain("orchestration:propose");
+        }
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect(
+      "refuses a propose link without a label, with extra scopes, or with full access",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const refusals = [
+            { scopes: suggestScopes },
+            { scopes: suggestScopes, label: "   " },
+            { scopes: suggestScopes, label: "iPad", fullAccess: true },
+            { scopes: [...suggestScopes, "orchestration:operate"] as const, label: "iPad" },
+            { scopes: ["orchestration:propose"] as const, label: "iPad" },
+          ] as const;
+          for (const input of refusals) {
+            const error = yield* serverAuth
+              .issuePairingCredential({ ...input, scopes: [...input.scopes] })
+              .pipe(Effect.flip);
+            expect(error._tag).toBe("ServerAuthPairingLinkCreationError");
+          }
+        }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("never issues operate to a propose link, whatever the exchange asks for", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const link = yield* serverAuth.issuePairingCredential({
+          scopes: suggestScopes,
+          label: "Kitchen iPad",
+        });
+        // Asking for operate alone is how a client asks for what it may do; the link narrows
+        // that to the one scope it holds, so the session can propose and nothing else.
+        const token = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          link.credential,
+          ["orchestration:operate"],
+          requestMetadata,
+        );
+        expect(token.scope).toBe("orchestration:propose");
+        const session = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(token.access_token),
+        );
+        expect(session.scopes).not.toContain("orchestration:operate");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("refuses a device name that is long, multi-line or has invisible characters", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const refused = [
+          "x".repeat(65),
+          "한".repeat(65),
+          "Kitchen\niPad",
+          "Kitchen\tiPad",
+          "Kitchen\u200BiPad",
+          "Kitchen\u2800iPad",
+          "Kitchen\u3164iPad",
+          "Kitchen\u034FiPad",
+          "Kitchen\u0378iPad",
+          "Kitchen\u00A0iPad",
+          "iPad\u202Efdp",
+        ];
+        for (const label of refused) {
+          const error = yield* serverAuth
+            .issuePairingCredential({ scopes: suggestScopes, label })
+            .pipe(Effect.flip);
+          expect(error._tag, encodeJson(label)).toBe("ServerAuthPairingLinkCreationError");
+        }
+        // Names a person would type still work, at the length limit too, and a leading slash
+        // is not a command in a name.
+        for (const label of ["x".repeat(64), "주방 아이패드", "/slash iPad", "Kim's iPad (2)"]) {
+          const link = yield* serverAuth.issuePairingCredential({ scopes: suggestScopes, label });
+          expect(link.label).toBe(label);
+        }
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+
+    it.effect("names the session after the link, not after the connecting client", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const link = yield* serverAuth.issuePairingCredential({
+          scopes: suggestScopes,
+          label: "Kitchen iPad",
+        });
+        const token = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          link.credential,
+          undefined,
+          { ...requestMetadata, label: "Owner's MacBook" },
+        );
+        const session = yield* serverAuth.authenticateHttpRequest(
+          makeBearerRequest(token.access_token),
+        );
+        const listed = (yield* serverAuth.listSessions()).find(
+          (entry) => entry.sessionId === session.sessionId,
+        );
+        expect(listed?.client.label).toBe("Kitchen iPad");
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+    );
+  });
 
   it.effect("rotates desktop bearer sessions without accumulating authorized clients", () =>
     Effect.gen(function* () {

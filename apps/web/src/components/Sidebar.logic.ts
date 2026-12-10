@@ -877,6 +877,7 @@ export function isContextMenuPointerDown(input: {
 export type SidebarThreadStatus =
   | "approval"
   | "input"
+  | "suggestion"
   | "working"
   | "monitoring"
   | "failed"
@@ -901,7 +902,13 @@ export function shouldRecedeSidebarThread(input: {
 type SidebarThreadStatusInput = Pick<
   SidebarThreadSummary,
   "hasPendingApprovals" | "hasPendingUserInput" | "session" | "backgroundLiveness"
->;
+> & {
+  /**
+   * A suggestion from another device waits for this session's decision. Not part of the thread
+   * shell: it comes from the proposal subscription, and only for a session that can approve.
+   */
+  readonly hasPendingProposals?: boolean;
+};
 
 export function stoppedByRestart(session: SidebarThreadSummary["session"]): boolean {
   return (
@@ -919,6 +926,11 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   }
   if (thread.session?.status === "running" || thread.session?.status === "starting") {
     return "working";
+  }
+  // A suggestion can only be approved once the agent is idle, so a working thread still reads
+  // as working; this is what is left for the person when it stops.
+  if (thread.hasPendingProposals) {
+    return "suggestion";
   }
   if (stoppedByRestart(thread.session)) return "stopped";
   // A failed session outranks lingering background liveness: the user must

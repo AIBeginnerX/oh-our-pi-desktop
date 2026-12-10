@@ -134,3 +134,54 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("marks session cookies Secure only for HTTPS forwarded by a loopback proxy", () =>
+  Effect.gen(function* () {
+    const crypto = yield* Crypto.Crypto;
+    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
+      get: () => Effect.succeedNone,
+      set: () => Effect.void,
+      create: () => Effect.void,
+      getOrCreateRandom: () => Effect.die("Not used by these routes."),
+      remove: () => Effect.void,
+    });
+    const requestContext = Context.make(Crypto.Crypto, crypto).pipe(
+      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+    );
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(routesLayer, { disableLogger: true })),
+      (environment) =>
+        Effect.tryPromise(async () => {
+          const sessionCookies = async (
+            peer: string | undefined,
+            headers?: Record<string, string>,
+          ) => {
+            const request = postJson(
+              "/api/auth/browser-session",
+              { credential: DEV_TOKEN },
+              headers,
+            );
+            if (peer !== undefined) Object.assign(request, { remoteAddress: peer });
+            const response = await environment.handler(request, requestContext);
+            expect(response.status).toBe(200);
+            return response.headers.getSetCookie();
+          };
+
+          for (const cookie of await sessionCookies("127.0.0.1", {
+            "x-forwarded-proto": "https",
+          })) {
+            expect(cookie).toContain("Secure");
+          }
+          for (const cookie of await sessionCookies("127.0.0.1")) {
+            expect(cookie).not.toContain("Secure");
+          }
+          for (const cookie of await sessionCookies("192.168.1.20", {
+            "x-forwarded-proto": "https",
+          })) {
+            expect(cookie).not.toContain("Secure");
+          }
+        }),
+      (environment) => Effect.promise(() => environment.dispose()),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

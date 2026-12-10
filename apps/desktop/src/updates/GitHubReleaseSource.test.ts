@@ -15,6 +15,7 @@ import {
   makeGitHubReleaseSource,
   type GitHubFetch,
 } from "./GitHubReleaseSource.ts";
+import { LEGACY_UNSIGNED_POLICY } from "./LocalPkgTrustPolicy.ts";
 import * as LocalPkgUpdates from "./LocalPkgUpdates.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -59,6 +60,8 @@ describe("GitHubReleaseSource", () => {
       `${base}/download/v0.0.111/OOP-0.0.111-x64.exe`,
     );
     assert.equal(githubAssetUrl(REPO, "macos", `${directory}/notes.txt`), undefined);
+    // The release feed has no signature file, so a signed-feed policy fails closed on it.
+    assert.equal(githubAssetUrl(REPO, "macos", `${directory}/oop-update.json.sig`), undefined);
     assert.equal(githubAssetUrl(REPO, "macos", `/elsewhere/oop-update.json`), undefined);
   });
 
@@ -77,6 +80,7 @@ describe("GitHubReleaseSource", () => {
         ),
       });
       const offered = yield* LocalPkgUpdates.checkLocalPackage({
+        trustPolicy: LEGACY_UNSIGNED_POLICY,
         sourceDirectory: directory,
         currentVersion: "0.0.110",
         appArch: "arm64",
@@ -107,6 +111,7 @@ describe("GitHubReleaseSource", () => {
   it.effect("treats a newest release without this platform's feed as no update", () =>
     Effect.gen(function* () {
       const offered = yield* LocalPkgUpdates.checkLocalPackage({
+        trustPolicy: LEGACY_UNSIGNED_POLICY,
         sourceDirectory: directory,
         currentVersion: "0.0.110",
         appArch: "arm64",
@@ -124,6 +129,7 @@ describe("GitHubReleaseSource", () => {
   it.effect("reports an unreachable GitHub as such, not as a broken folder", () =>
     Effect.gen(function* () {
       const error = yield* LocalPkgUpdates.checkLocalPackage({
+        trustPolicy: LEGACY_UNSIGNED_POLICY,
         sourceDirectory: directory,
         currentVersion: "0.0.110",
         appArch: "arm64",
@@ -207,6 +213,7 @@ describe("public Windows builds", () => {
         }),
       });
       const offered = yield* LocalPkgUpdates.checkLocalPackage({
+        trustPolicy: LEGACY_UNSIGNED_POLICY,
         sourceDirectory: windowsDirectory,
         currentVersion: "0.0.110",
         appArch: "x64",
@@ -232,6 +239,7 @@ describe("public Windows builds", () => {
   it.effect("still treats a newest release without the Windows feed as no update", () =>
     Effect.gen(function* () {
       const offered = yield* LocalPkgUpdates.checkLocalPackage({
+        trustPolicy: LEGACY_UNSIGNED_POLICY,
         sourceDirectory: windowsDirectory,
         currentVersion: "0.0.110",
         appArch: "x64",
@@ -261,6 +269,7 @@ describe("public Mac builds", () => {
         });
       const check = (pkg: string) =>
         LocalPkgUpdates.checkLocalPackage({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectory: directory,
           currentVersion: "0.0.110",
           appArch: "arm64",

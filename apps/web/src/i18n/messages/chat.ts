@@ -355,4 +355,10 @@ export const CHAT_MESSAGES: MessageCatalog = {
     "zh-CN": "上限重置已过去太久，未继续",
     es: "No se continuó: el límite se restableció hace demasiado tiempo",
   },
+  "This device is connected as view-only.": {
+    ko: "이 기기는 보기 전용으로 연결돼 있습니다.",
+    ja: "このデバイスは閲覧専用で接続されています。",
+    "zh-CN": "此设备以仅查看方式连接。",
+    es: "Este dispositivo está conectado en modo solo lectura.",
+  },
 };

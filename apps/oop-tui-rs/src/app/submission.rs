@@ -46,7 +46,7 @@ impl App {
                 self.runtime_intent = Some(mode.to_string());
                 self.dispatch(command, None, None);
             }
-            None => self.draft_runtime_mode = mode.to_string(),
+            None => self.draft_runtime_mode = Some(mode.to_string()),
         }
     }
 

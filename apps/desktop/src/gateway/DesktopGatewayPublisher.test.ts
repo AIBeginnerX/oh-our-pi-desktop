@@ -86,7 +86,7 @@ function makeWorld(options?: {
     catalog: "",
     shared: [] as Array<string>,
     sshPort: 41000,
-    sshEnsures: [] as Array<{ pairing: boolean }>,
+    sshEnsures: [] as Array<{ pairing: boolean; fullAccess?: boolean }>,
     hostKey: Option.some("host-1") as Option.Option<string>,
     upserts: [] as Array<{ environmentId: string; httpBaseUrl: string; bearerToken: string }>,
     removes: [] as Array<string>,
@@ -122,7 +122,12 @@ function makeWorld(options?: {
             Effect.andThen(Effect.die(new Error("ssh down"))),
           )
         : Effect.sync(() => {
-            world.sshEnsures.push({ pairing: ensureOptions?.issuePairingToken === true });
+            world.sshEnsures.push({
+              pairing: ensureOptions?.issuePairingToken === true,
+              ...(ensureOptions?.fullAccess === undefined
+                ? {}
+                : { fullAccess: ensureOptions.fullAccess }),
+            });
             return {
               target,
               httpBaseUrl: `http://127.0.0.1:${world.sshPort}/`,
@@ -210,7 +215,15 @@ describe("DesktopGatewayPublisher", () => {
         assert.strictEqual(published.environmentId, SSH_ID);
         assert.strictEqual(published.httpBaseUrl, "http://127.0.0.1:41000");
         assert.match(published.bearerToken, /^upstream-session-/u);
-        assert.deepStrictEqual(world.exchanges.at(0)?.scopes, AuthStandardClientScopes);
+        // The phone's SSH credential is limited (fullAccess false): the exchange asks for no terminals.
+        assert.deepStrictEqual(
+          world.sshEnsures.find((ensure) => ensure.pairing),
+          { pairing: true, fullAccess: false },
+        );
+        assert.deepStrictEqual(
+          world.exchanges.at(0)?.scopes,
+          AuthStandardClientScopes.filter((scope) => scope !== "terminal:operate"),
+        );
         assert.deepStrictEqual(yield* publisher.status, [
           { environmentId: SSH_ID, state: "published", message: null },
         ]);
@@ -224,8 +237,16 @@ describe("DesktopGatewayPublisher", () => {
         yield* publisher.setShared(ADMIN_ID, true);
         yield* publisher.reconcile;
         assert.deepStrictEqual(world.minted, [
-          { bearerToken: "stored-tailnet-admin-env", scopes: AuthStandardClientScopes },
+          {
+            bearerToken: "stored-tailnet-admin-env",
+            scopes: AuthStandardClientScopes.filter((scope) => scope !== "terminal:operate"),
+          },
         ]);
+        // The phone's limited credential carries no terminal scope, so the exchange asks for none.
+        assert.deepStrictEqual(
+          world.exchanges.at(0)?.scopes,
+          AuthStandardClientScopes.filter((scope) => scope !== "terminal:operate"),
+        );
         const published = world.upserts[0]!;
         assert.strictEqual(published.httpBaseUrl, "https://tailnet-admin-env.example.ts.net");
         assert.notStrictEqual(published.bearerToken, "stored-tailnet-admin-env");

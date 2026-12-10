@@ -23,6 +23,7 @@ import { truncate } from "@t3tools/shared/String";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { newThreadId, randomHex } from "~/lib/utils";
+import { requestFailureMessage } from "./chat/runtimeModeCeiling.logic";
 import { collapseExpandedComposerCursor } from "../composer-logic";
 import {
   beginBackgroundDraftSubmissionByRef,
@@ -553,7 +554,7 @@ export async function sendDirectMessage({
     }
     const interrupted = isAtomCommandInterrupted(failure);
     const error = squashAtomCommandFailure(failure);
-    const errorMessage = error instanceof Error ? error.message : "Failed to send message.";
+    const errorMessage = requestFailureMessage(error, "Failed to send message.");
     if (!showOptimisticMessage) revokeUserMessagePreviewUrls(optimisticMessage);
     const recoveryOffered = recoverFailedSend(
       send,

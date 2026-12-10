@@ -26,6 +26,8 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { ASSISTANT_WAKE_MESSAGE_PREFIX } from "../assistantInbox/wakeIdentity.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestAutoFixReactor, layer } from "./PullRequestAutoFixReactor.ts";
@@ -128,6 +130,7 @@ const makeHarness = Effect.gen(function* () {
   let checks: Checks | "unavailable" = failedHead("0123456789abcdef");
   let duringRead = () => {};
   let nextUuid = 0;
+  let pendingMessageId = "human-message";
   const mock = Layer.mergeAll(
     Layer.succeed(
       Crypto.Crypto,
@@ -148,6 +151,9 @@ const makeHarness = Effect.gen(function* () {
     Layer.mock(ProjectionSnapshotQuery)({
       getThreadDetailById: (id) => Effect.sync(() => Option.fromNullishOr(threads.get(id))),
       listThreadsWithPullRequests: () => Effect.sync(() => [...threads.values()]),
+    }),
+    Layer.mock(ProjectionTurnRepository)({
+      getByTurnId: () => Effect.sync(() => Option.some({ pendingMessageId } as never)),
     }),
     Layer.mock(PullRequestService)({
       readChecks: (ref) =>
@@ -197,6 +203,22 @@ const makeHarness = Effect.gen(function* () {
       commands.flatMap((command) =>
         command.type === "thread.activity.append" ? [command.activity.kind] : [],
       ),
+    /** The thread's latest turn ended, and began from this message. */
+    endTurnStartedBy: (messageId: string) => {
+      pendingMessageId = messageId;
+      const thread = threads.get(THREAD)!;
+      threads.set(THREAD, {
+        ...thread,
+        latestTurn: {
+          turnId: TurnId.make("turn-1"),
+          state: "completed",
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: NOW,
+          assistantMessageId: null,
+        },
+      });
+    },
     setChecks: (value: Checks | "unavailable") => {
       checks = value;
     },
@@ -255,6 +277,21 @@ it.layer(Layer.empty)("PullRequestAutoFixReactor", (it) => {
       assert.notInclude(turn.message.text, "PR title to exclude");
       assert.notInclude(turn.message.text, "integration");
       assert.deepEqual(fixture.activities(), [activity.started]);
+    }),
+  );
+
+  it.effect("does not start after a turn that began from an assistant reply", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeHarness;
+      fixture.endTurnStartedBy(`${ASSISTANT_WAKE_MESSAGE_PREFIX}exchange:1`);
+      yield* fixture.start;
+      yield* fixture.sync();
+      assert.lengthOf(fixture.turns(), 0);
+      assert.deepEqual(fixture.activities(), []);
+      // A person's turn after it hands the work back to the reactor.
+      fixture.endTurnStartedBy("human-message");
+      yield* fixture.sync(THREAD, { updatedAt: "2026-01-01T00:00:01.000Z" });
+      assert.lengthOf(fixture.turns(), 1);
     }),
   );
 

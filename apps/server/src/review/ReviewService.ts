@@ -25,9 +25,11 @@ export class ReviewService extends Context.Service<
     readonly assertReviewableCwd: (cwd: string) => Effect.Effect<void, VcsRepositoryDetectionError>;
     readonly getDiffPreview: (
       input: ReviewDiffPreviewInput,
+      options?: GitVcsDriver.ReviewReadOptions,
     ) => Effect.Effect<ReviewDiffPreviewResult, ReviewDiffPreviewError>;
     readonly getDiffFileContents: (
       input: ReviewDiffFileContentsInput,
+      options?: GitVcsDriver.ReviewReadOptions,
     ) => Effect.Effect<ReviewDiffFileContentsResult, ReviewDiffPreviewError>;
   }
 >()("t3/review/ReviewService") {}
@@ -101,7 +103,7 @@ export const make = Effect.gen(function* () {
 
   const getDiffPreview: ReviewService["Service"]["getDiffPreview"] = Effect.fn(
     "ReviewService.getDiffPreview",
-  )(function* (input) {
+  )(function* (input, options) {
     yield* assertWorkspaceBoundCwd(
       "ReviewService.getDiffPreview",
       "Review diff preview cwd must stay within the configured workspace root.",
@@ -120,7 +122,7 @@ export const make = Effect.gen(function* () {
     const getDriverDiffPreview = handle.driver.getDiffPreview;
     if (!getDriverDiffPreview) {
       if (handle.kind === "git") {
-        return yield* git.getReviewDiffPreview(input);
+        return yield* git.getReviewDiffPreview(input, options);
       }
       return yield* new VcsUnsupportedOperationError({
         operation: "ReviewService.getDiffPreview",
@@ -129,12 +131,20 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    // A driver of another VCS cannot apply a file policy; a restricted session gets nothing.
+    if (options?.readablePaths !== undefined) {
+      return yield* new VcsUnsupportedOperationError({
+        operation: "ReviewService.getDiffPreview",
+        kind: handle.kind,
+        detail: "Restricted sessions cannot read diff previews of this VCS.",
+      });
+    }
     return yield* getDriverDiffPreview(input);
   });
 
   const getDiffFileContents: ReviewService["Service"]["getDiffFileContents"] = Effect.fn(
     "ReviewService.getDiffFileContents",
-  )(function* (input) {
+  )(function* (input, options) {
     yield* assertWorkspaceBoundCwd(
       "ReviewService.getDiffFileContents",
       "Review diff file contents cwd must stay within the configured workspace root.",
@@ -150,7 +160,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    return yield* git.getReviewDiffFileContents(input);
+    return yield* git.getReviewDiffFileContents(input, options);
   });
 
   return ReviewService.of({

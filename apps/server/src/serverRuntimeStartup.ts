@@ -1,6 +1,7 @@
 import {
   CommandId,
   EventId,
+  MessageId,
   DEFAULT_MODEL,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_SERVER_SETTINGS,
@@ -30,6 +31,14 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
+import { approvedWakeCommandId } from "./assistantInbox/wakeIdentity.ts";
+import * as ThreadProposals from "./persistence/ThreadProposals.ts";
+import { proposalMessageId } from "./proposals/proposalIdentity.ts";
+import {
+  watchRevokedSessions,
+  withdrawProposalsOfDeadSessions,
+} from "./proposals/proposalSessions.ts";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1118,6 +1127,70 @@ export const reconcileProviderSessions = Effect.gen(function* () {
   }
 });
 
+/**
+ * A proposal still `accepting` at startup lost its process between the claim and the dispatch
+ * result. If its turn-start message reached the thread it was accepted; otherwise nothing ran,
+ * so it returns to `pending` for an operating session to decide again. An assistant card is
+ * judged by the event log for the wake-up attempt its exchange recorded for that reply.
+ */
+export const reconcileThreadProposals = Effect.gen(function* () {
+  const proposals = yield* Effect.serviceOption(ThreadProposals.ThreadProposals);
+  if (Option.isNone(proposals)) return;
+  const projectionSnapshotQuery = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  const inboxOption = yield* Effect.serviceOption(AssistantInbox);
+  const inboxRepository = Option.isSome(inboxOption) ? inboxOption.value.repository : undefined;
+  for (const proposal of yield* proposals.value.listAccepting) {
+    if (proposal.source === "assistant") {
+      // The exchange's wake attempt is this card's only if it is for this reply and not yet
+      // settled; otherwise its id belongs to an earlier wake-up, and says nothing about this card.
+      const exchange =
+        inboxRepository !== undefined && proposal.exchangeId !== null
+          ? yield* inboxRepository.load(proposal.exchangeId)
+          : undefined;
+      const wakeId =
+        exchange !== undefined &&
+        exchange.wake_message_id !== null &&
+        exchange.wake_reply_n === proposal.replyN &&
+        exchange.wake_reply_n > exchange.woken_n
+          ? exchange.wake_message_id
+          : null;
+      // Judged from the event log, as the wake reactor does, not from the projection.
+      const started =
+        inboxRepository !== undefined && wakeId !== null
+          ? yield* inboxRepository.wakeWasAccepted(proposal.threadId, approvedWakeCommandId(wakeId))
+          : false;
+      if (inboxRepository !== undefined && exchange !== undefined && wakeId !== null && started) {
+        yield* inboxRepository.settleWake(exchange.id, exchange.wake_reply_n);
+        yield* proposals.value.finishAccept({
+          proposalId: proposal.proposalId,
+          resolvedBySessionId: null,
+          messageId: MessageId.make(wakeId),
+        });
+      } else {
+        if (inboxRepository !== undefined && exchange !== undefined && wakeId !== null) {
+          yield* inboxRepository.clearBusyWakeAttempt(exchange.id, wakeId);
+        }
+        yield* proposals.value.revertClaim(proposal.proposalId);
+      }
+      continue;
+    }
+    const messageId = proposalMessageId(proposal.proposalId);
+    const started = yield* projectionSnapshotQuery.getTurnStartMessage({
+      threadId: proposal.threadId,
+      messageId,
+    });
+    if (Option.isSome(started)) {
+      yield* proposals.value.finishAccept({
+        proposalId: proposal.proposalId,
+        resolvedBySessionId: null,
+        messageId,
+      });
+    } else {
+      yield* proposals.value.revertClaim(proposal.proposalId);
+    }
+  }
+});
+
 const PENDING_TURN_START_LOST_DETAIL =
   "The server restarted before this message reached the provider. Send it again to continue.";
 
@@ -1443,6 +1516,9 @@ export const make = (options?: StartupOptions) =>
 
       yield* runStartupPhase("provider-sessions.reconcile", reconcileProviderSessions);
       yield* runStartupPhase("pending-turn-starts.reconcile", reconcilePendingTurnStarts);
+      yield* runStartupPhase("thread-proposals.reconcile", reconcileThreadProposals);
+      yield* runStartupPhase("thread-proposals.dead-sessions", withdrawProposalsOfDeadSessions);
+      yield* forkParked(watchRevokedSessions.pipe(Effect.ignoreCause({ log: true })));
       yield* runStartupPhase("worktree-setups.reconcile", reconcileWorktreeSetups);
       // Before commands open, so a new run cannot meet a stale `running` record.
       yield* runStartupPhase("release-verifications.reconcile", releaseVerification.reconcile);

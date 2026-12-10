@@ -117,8 +117,14 @@ export class WorkspaceSearchIndex extends Context.Service<
       kind?: ProjectEntryKind,
       imageOnly?: boolean,
     ) => Effect.Effect<ProjectSearchEntriesResult, WorkspaceSearchIndexSearchFailed>;
+    /**
+     * `readablePaths`, when given, names which of the matched files may be shown. It runs on
+     * every raw page before matches count against `limit`, so a refused file never changes the
+     * matches, `truncated`, or when the search stops.
+     */
     readonly searchContents: (
       input: Omit<ProjectSearchContentsInput, "cwd">,
+      readablePaths?: (paths: ReadonlyArray<string>) => Effect.Effect<ReadonlySet<string>>,
     ) => Effect.Effect<ProjectSearchContentsResult, WorkspaceSearchIndexSearchFailed>;
     readonly refresh: () => Effect.Effect<
       void,
@@ -475,7 +481,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
   const searchContents: WorkspaceSearchIndex["Service"]["searchContents"] = Effect.fn(
     "WorkspaceSearchIndex.searchContents",
-  )(function* (input) {
+  )(function* (input, readablePaths) {
     const { searchQuery, regexMode } = buildContentSearchQuery(input);
     const deadline = performance.now() + CONTENT_SEARCH_TIME_BUDGET_MS;
     // Grep cursors advance by file, so whole-word post-filtering needs enough
@@ -501,7 +507,14 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         }),
       );
 
+      const readable =
+        readablePaths === undefined
+          ? undefined
+          : yield* readablePaths([
+              ...new Set(result.items.map((match) => toPosixPath(match.relativePath))),
+            ]);
       for (const match of result.items) {
+        if (readable !== undefined && !readable.has(toPosixPath(match.relativePath))) continue;
         const matchRanges = mapContentMatchRanges(match.lineContent, match.matchRanges).filter(
           (range) => !input.wholeWord || isWholeWordRange(match.lineContent, range),
         );
@@ -515,7 +528,13 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       }
       nextCursor = result.nextCursor;
       regexFallbackError ??= result.regexFallbackError;
-    } while (matches.length < input.limit && nextCursor !== null && performance.now() < deadline);
+      // A filtered search keeps going until one readable match past `limit` or the end, so
+      // `truncated` reports readable matches only and not where a refused file happened to sit.
+    } while (
+      matches.length < input.limit + (readablePaths === undefined ? 0 : 1) &&
+      nextCursor !== null &&
+      performance.now() < deadline
+    );
 
     return {
       matches: matches.slice(0, input.limit),

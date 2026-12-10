@@ -2,6 +2,8 @@ import type { StorageCleanupSettings, WorktreeCleanupRules } from "@t3tools/cont
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { useState } from "react";
 
+import { useT } from "../../i18n";
+
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
@@ -15,6 +17,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsL
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
 import type { ScopedSettingsTarget } from "./scopedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { SETTINGS_WITHHELD_NOTICE } from "./settingsViewOnly.logic";
 import {
   useClearScopedSettings,
   useScopedSettings,
@@ -83,7 +86,8 @@ function RetentionControl({
 }
 
 export function StorageSettingsPanel() {
-  const { scope, connectedEnvironments, targets, target } = useSettingsScope();
+  const t = useT();
+  const { scope, connectedEnvironments, targets, target, viewOnly } = useSettingsScope();
   const scopedSettings = useScopedSettings();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const settings = {
@@ -113,6 +117,16 @@ export function StorageSettingsPanel() {
     isProjectScope
       ? updateSettings({ worktreeCleanup: { mode: "custom", rules: patch } })
       : update(patch);
+
+  // The server does not send these rules to a device that can only view, so there is nothing
+  // true to show here.
+  if (viewOnly) {
+    return (
+      <SettingsPageContainer>
+        <p className="text-sm text-muted-foreground">{t(SETTINGS_WITHHELD_NOTICE)}</p>
+      </SettingsPageContainer>
+    );
+  }
 
   if (
     isProjectScope &&

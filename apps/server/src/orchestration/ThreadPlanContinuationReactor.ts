@@ -19,6 +19,8 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { isCrewThreadTitle } from "../crew/crewLogic.ts";
+import { turnStartedByExternalText } from "../assistantInbox/externalTurn.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
@@ -245,6 +247,7 @@ export function planContinuationPrompt(
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  const turns = yield* ProjectionTurnRepository;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const crypto = yield* Crypto.Crypto;
   const uuid = crypto.randomUUIDv4.pipe(Effect.orDie);
@@ -275,6 +278,8 @@ const make = Effect.gen(function* () {
     });
     const turn = shell.value.latestTurn;
     if (decision.kind === "none" || turn === null) return;
+    // A turn that began from external assistant text is not continued on its own.
+    if (yield* turnStartedByExternalText(turns, threadId, turn.turnId)) return;
 
     const turnId = turn.turnId;
     const messageId = MessageId.make(yield* uuid);

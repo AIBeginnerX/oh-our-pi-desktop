@@ -164,6 +164,7 @@ describe("persistence error correlation", () => {
           subject,
           label: null,
           proofKeyThumbprint: null,
+          fullAccess: false,
           createdAt: issuedAt,
           expiresAt,
         }),

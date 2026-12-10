@@ -5,8 +5,10 @@ import {
   AuthSessionId,
   ClientSurface,
   ClientWebDeployment,
+  ForwardCompatibleArray,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { RuntimeMode } from "./orchestration.ts";
 
 /**
  * Declares the server's overall authentication posture.
@@ -80,6 +82,12 @@ export type ServerAuthSessionMethod = typeof ServerAuthSessionMethod.Type;
 
 export const AuthOrchestrationReadScope = "orchestration:read" as const;
 export const AuthOrchestrationOperateScope = "orchestration:operate" as const;
+/**
+ * A "view and suggest" device: it can read and propose message text, which waits for a session
+ * with `orchestration:operate` to approve it. Never part of the standard or administrative bundle;
+ * only a pairing link made for it carries it.
+ */
+export const AuthOrchestrationProposeScope = "orchestration:propose" as const;
 export const AuthTerminalOperateScope = "terminal:operate" as const;
 export const AuthReviewWriteScope = "review:write" as const;
 export const AuthAccessReadScope = "access:read" as const;
@@ -89,6 +97,7 @@ export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationProposeScope,
   AuthTerminalOperateScope,
   AuthReviewWriteScope,
   AuthAccessReadScope,
@@ -99,6 +108,13 @@ export const AuthEnvironmentScope = Schema.Literals([
 export type AuthEnvironmentScope = typeof AuthEnvironmentScope.Type;
 export const AuthEnvironmentScopes = Schema.Array(AuthEnvironmentScope);
 export type AuthEnvironmentScopes = typeof AuthEnvironmentScopes.Type;
+
+/**
+ * Scope arrays a client receives. A newer server may grant a scope this build does not know;
+ * decoding drops it instead of failing the whole response. Requests stay strict
+ * (`AuthEnvironmentScopes`), and encoding writes the array unchanged.
+ */
+export const ReceivedAuthEnvironmentScopes = ForwardCompatibleArray(AuthEnvironmentScope);
 
 export const AuthStandardClientScopes = [
   AuthOrchestrationReadScope,
@@ -112,6 +128,12 @@ export const AuthAdministrativeScopes = [
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthRelayWriteScope,
+] as const;
+
+/** Exactly what a "view and suggest" pairing link grants. */
+export const AuthViewAndSuggestScopes = [
+  AuthOrchestrationReadScope,
+  AuthOrchestrationProposeScope,
 ] as const;
 
 export const AuthTokenExchangeGrantType =
@@ -155,8 +177,10 @@ export type AuthBrowserSessionRequest = typeof AuthBrowserSessionRequest.Type;
 
 export const AuthBrowserSessionResult = Schema.Struct({
   authenticated: Schema.Literal(true),
-  scopes: AuthEnvironmentScopes,
+  scopes: ReceivedAuthEnvironmentScopes,
   sessionMethod: ServerAuthSessionMethod,
+  /** Absent means no ceiling: the session may run threads in any runtime mode. */
+  runtimeModeCeiling: Schema.optionalKey(RuntimeMode),
   expiresAt: Schema.DateTimeUtc,
 });
 export type AuthBrowserSessionResult = typeof AuthBrowserSessionResult.Type;
@@ -214,6 +238,8 @@ export const AuthPairingCredentialResult = Schema.Struct({
   id: TrimmedNonEmptyString,
   credential: TrimmedNonEmptyString,
   label: Schema.optionalKey(TrimmedNonEmptyString),
+  /** True when the paired device will have no runtime mode ceiling and may operate terminals. */
+  fullAccess: Schema.optionalKey(Schema.Boolean),
   expiresAt: Schema.DateTimeUtc,
 });
 export type AuthPairingCredentialResult = typeof AuthPairingCredentialResult.Type;
@@ -221,9 +247,11 @@ export type AuthPairingCredentialResult = typeof AuthPairingCredentialResult.Typ
 // Read models contain metadata only. Credentials are returned by creation alone.
 export const AuthPairingLink = Schema.Struct({
   id: TrimmedNonEmptyString,
-  scopes: AuthEnvironmentScopes,
+  scopes: ReceivedAuthEnvironmentScopes,
   subject: TrimmedNonEmptyString,
   label: Schema.optionalKey(TrimmedNonEmptyString),
+  /** False or absent: the device that redeems this link gets the `auto` ceiling and no terminal access. */
+  fullAccess: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.DateTimeUtc,
   expiresAt: Schema.DateTimeUtc,
 });
@@ -242,8 +270,10 @@ export type AuthClientMetadata = typeof AuthClientMetadata.Type;
 export const AuthClientSession = Schema.Struct({
   sessionId: AuthSessionId,
   subject: TrimmedNonEmptyString,
-  scopes: AuthEnvironmentScopes,
+  scopes: ReceivedAuthEnvironmentScopes,
   method: ServerAuthSessionMethod,
+  /** Absent means no ceiling: the session may run threads in any runtime mode. */
+  runtimeModeCeiling: Schema.optionalKey(RuntimeMode),
   client: AuthClientMetadata,
   issuedAt: Schema.DateTimeUtc,
   expiresAt: Schema.DateTimeUtc,
@@ -342,14 +372,22 @@ export type AuthRevokeClientSessionInput = typeof AuthRevokeClientSessionInput.T
 export const AuthCreatePairingCredentialInput = Schema.Struct({
   label: Schema.optionalKey(TrimmedNonEmptyString),
   scopes: Schema.optionalKey(AuthEnvironmentScopes),
+  /**
+   * Allow the paired device the same authority as this computer's own app: no runtime mode
+   * ceiling and terminal access. Absent or false pairs it with the `auto` ceiling and
+   * without `terminal:operate`.
+   */
+  fullAccess: Schema.optionalKey(Schema.Boolean),
 });
 export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentialInput.Type;
 
 export const AuthSessionState = Schema.Struct({
   authenticated: Schema.Boolean,
   auth: ServerAuthDescriptor,
-  scopes: Schema.optionalKey(AuthEnvironmentScopes),
+  scopes: Schema.optionalKey(ReceivedAuthEnvironmentScopes),
   sessionMethod: Schema.optionalKey(ServerAuthSessionMethod),
+  /** Absent means no ceiling: the session may run threads in any runtime mode. */
+  runtimeModeCeiling: Schema.optionalKey(RuntimeMode),
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
 });
 export type AuthSessionState = typeof AuthSessionState.Type;
@@ -371,7 +409,7 @@ export type AuthMcpClientAccess = typeof AuthMcpClientAccess.Type;
 export const AuthMcpProtectedResourceMetadata = Schema.Struct({
   resource: Schema.String,
   authorization_servers: Schema.Array(Schema.String),
-  scopes_supported: Schema.Array(AuthEnvironmentScope),
+  scopes_supported: ReceivedAuthEnvironmentScopes,
   bearer_methods_supported: Schema.Array(Schema.Literal("header")),
   resource_name: Schema.String,
 });
@@ -387,7 +425,7 @@ export const AuthMcpAuthorizationServerMetadata = Schema.Struct({
   grant_types_supported: Schema.Array(Schema.Literal("authorization_code")),
   code_challenge_methods_supported: Schema.Array(Schema.Literal("S256")),
   token_endpoint_auth_methods_supported: Schema.Array(Schema.Literal("none")),
-  scopes_supported: Schema.Array(AuthEnvironmentScope),
+  scopes_supported: ReceivedAuthEnvironmentScopes,
   authorization_response_iss_parameter_supported: Schema.Boolean,
 });
 export type AuthMcpAuthorizationServerMetadata = typeof AuthMcpAuthorizationServerMetadata.Type;

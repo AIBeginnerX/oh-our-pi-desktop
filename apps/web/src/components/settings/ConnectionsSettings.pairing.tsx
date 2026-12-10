@@ -4,6 +4,7 @@ import {
   AuthAccessWriteScope,
   AuthOrchestrationReadScope,
   AuthStandardClientScopes,
+  AuthViewAndSuggestScopes,
   type AuthEnvironmentScope,
   type AuthPairingCredentialResult,
   type AdvertisedEndpoint,
@@ -12,7 +13,17 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { formatElapsedDurationLabel, formatExpiresInLabel } from "../../timestampFormat";
 import { resolveDesktopPairingUrl, resolveHostedPairingUrl } from "./pairingUrls";
-import { isQrShareableEndpoint, selectQrEndpointOption } from "./ConnectionsSettings.logic";
+import {
+  isQrShareableEndpoint,
+  isViewAndSuggestScopes,
+  resolvePairingFullAccess,
+  resolvePairingLabel,
+  selectQrEndpointOption,
+} from "./ConnectionsSettings.logic";
+import { useT } from "../../i18n";
+import { accessTierForSession, pairedDeviceAccessLabel } from "../chat/runtimeModeCeiling.logic";
+import { useEnvironmentRuntimeModeCeiling } from "../../state/session";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRelativeTimeTick } from "./settingsLayout";
 import { Input } from "../ui/input";
 import { Checkbox } from "../ui/checkbox";
@@ -76,6 +87,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   revokingPairingLinkId,
   onRevoke,
 }: PairingLinkListRowProps) {
+  const t = useT();
   const nowMs = useRelativeTimeTick(1_000);
   const expiresAtMs = useMemo(
     () => new Date(pairingLink.expiresAt).getTime(),
@@ -237,6 +249,19 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               dotClassName="bg-warning"
             />
             <h3 className="text-sm font-medium text-foreground">{primaryLabel}</h3>
+            {accessTierForSession(pairingLink.scopes, null) === "view" ? (
+              <span className="text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5">
+                {t("View only")}
+              </span>
+            ) : accessTierForSession(pairingLink.scopes, null) === "suggest" ? (
+              <span className="text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5">
+                {t("Suggest")}
+              </span>
+            ) : pairingLink.fullAccess ? (
+              <span className="text-3xs rounded-md border border-warning/40 bg-warning/10 px-1 py-0.5 text-warning">
+                Full access
+              </span>
+            ) : null}
           </div>
           <p className="text-xs text-muted-foreground">
             <Tooltip>
@@ -454,6 +479,7 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
   revokingClientSessionId,
   onRevokeSession,
 }: ConnectedClientListRowProps) {
+  const t = useT();
   const nowMs = useRelativeTimeTick(1_000);
   const isLive = clientSession.current || clientSession.connected;
   const lastConnectedAt = clientSession.lastConnectedAt;
@@ -464,6 +490,7 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
     : lastConnectedAt
       ? `Last connected at ${formatAccessTimestamp(lastConnectedAt)}`
       : "Not connected yet.";
+  const accessLabel = pairedDeviceAccessLabel(clientSession);
   const deviceInfoBits = [
     clientSession.client.deviceType !== "unknown"
       ? clientSession.client.deviceType[0]?.toUpperCase() + clientSession.client.deviceType.slice(1)
@@ -493,6 +520,23 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
                 This device
               </span>
             ) : null}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span
+                    className={cn(
+                      "text-3xs rounded-md border px-1 py-0.5",
+                      accessLabel.tier !== "full"
+                        ? "border-border/50 bg-muted/50 text-muted-foreground/80"
+                        : "border-warning/40 bg-warning/10 text-warning",
+                    )}
+                  />
+                }
+              >
+                {t(accessLabel.label)}
+              </TooltipTrigger>
+              <TooltipPopup side="top">{t(accessLabel.detail)}</TooltipPopup>
+            </Tooltip>
           </div>
           <p className="text-xs text-muted-foreground">
             {deviceInfoBits.length > 0 ? (
@@ -534,12 +578,21 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   isRevokingOtherClients,
   onRevokeOtherClients,
 }: AuthorizedClientsHeaderActionProps) {
+  const t = useT();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [pairingLabel, setPairingLabel] = useState("");
   const [pairingScopes, setPairingScopes] = useState<ReadonlyArray<AuthEnvironmentScope>>([
     ...AuthStandardClientScopes,
   ]);
+  const [allowFullAccess, setAllowFullAccess] = useState(false);
   const [isCreatingPairingLink, setIsCreatingPairingLink] = useState(false);
+  const viewAndSuggest = isViewAndSuggestScopes(pairingScopes);
+  const labelChoice = resolvePairingLabel({ scopes: pairingScopes, label: pairingLabel });
+  const fullAccessChoice = resolvePairingFullAccess({
+    requested: allowFullAccess,
+    scopes: pairingScopes,
+    sessionRuntimeModeCeiling: useEnvironmentRuntimeModeCeiling(usePrimaryEnvironmentId()),
+  });
 
   const handleCreatePairingLink = useCallback(async () => {
     setIsCreatingPairingLink(true);
@@ -547,10 +600,12 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
       const created = await createServerPairingCredential({
         label: pairingLabel,
         scopes: pairingScopes,
+        ...(fullAccessChoice.requestFullAccess ? { fullAccess: true } : {}),
       });
       onPairingLinkCreated(created);
       setPairingLabel("");
       setPairingScopes([...AuthStandardClientScopes]);
+      setAllowFullAccess(false);
       setDialogOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to create pairing URL.";
@@ -564,7 +619,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     } finally {
       setIsCreatingPairingLink(false);
     }
-  }, [onPairingLinkCreated, pairingLabel, pairingScopes]);
+  }, [fullAccessChoice.requestFullAccess, onPairingLinkCreated, pairingLabel, pairingScopes]);
 
   const togglePairingScope = useCallback((scope: AuthEnvironmentScope, checked: boolean) => {
     setPairingScopes((current) =>
@@ -591,6 +646,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
           if (!open) {
             setPairingLabel("");
             setPairingScopes([...AuthStandardClientScopes]);
+            setAllowFullAccess(false);
           }
         }}
       >
@@ -613,15 +669,21 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
           <DialogPanel>
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-foreground">
-                Client label (optional)
+                {labelChoice.required ? t("Client label") : "Client label (optional)"}
               </span>
               <Input
                 value={pairingLabel}
                 onChange={(event) => setPairingLabel(event.target.value)}
                 placeholder="e.g. Living room iPad"
                 disabled={isCreatingPairingLink}
+                aria-required={labelChoice.required}
                 autoFocus
               />
+              {labelChoice.blockReason !== null ? (
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  {t(labelChoice.blockReason)}
+                </span>
+              ) : null}
             </label>
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-3">
@@ -644,6 +706,14 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                     size="xs"
                     variant="outline"
                     disabled={isCreatingPairingLink}
+                    onClick={() => setPairingScopes([...AuthViewAndSuggestScopes])}
+                  >
+                    {t("View and suggest")}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={isCreatingPairingLink}
                     onClick={() => setPairingScopes([...AuthStandardClientScopes])}
                   >
                     Standard
@@ -659,7 +729,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                     <Checkbox
                       className="mt-0.5"
                       checked={pairingScopes.includes(scope)}
-                      disabled={isCreatingPairingLink}
+                      disabled={isCreatingPairingLink || viewAndSuggest}
                       onCheckedChange={(checked) => togglePairingScope(scope, checked === true)}
                     />
                     <span className="min-w-0">
@@ -671,7 +741,13 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                   </label>
                 ))}
               </div>
-              {pairingScopes.length === 0 ? (
+              {viewAndSuggest ? (
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "This device can see threads and suggest messages. A suggestion runs only after you approve it on this computer, so a lost or stolen device cannot run anything here. It can still read what it could already see.",
+                  )}
+                </p>
+              ) : pairingScopes.length === 0 ? (
                 <p className="text-xs text-destructive">Select at least one permission.</p>
               ) : pairingScopes.includes(AuthAccessWriteScope) ? (
                 <p className="text-xs text-warning">
@@ -679,6 +755,30 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 </p>
               ) : null}
             </section>
+            <label
+              className={cn(
+                "flex items-start gap-3 rounded-lg border border-input bg-muted/25 px-3 py-2.5",
+                fullAccessChoice.disabled ? "cursor-not-allowed opacity-64" : "cursor-pointer",
+              )}
+            >
+              <Checkbox
+                className="mt-0.5"
+                checked={fullAccessChoice.checked}
+                disabled={isCreatingPairingLink || fullAccessChoice.disabled}
+                onCheckedChange={(checked) => setAllowFullAccess(checked === true)}
+              />
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-foreground">
+                  Allow full access on this device
+                </span>
+                <span className="block text-xs leading-snug text-muted-foreground">
+                  {(fullAccessChoice.disabledReason === null
+                    ? null
+                    : t(fullAccessChoice.disabledReason)) ??
+                    "Off: this device cannot create or move threads in Full access mode, and cannot open terminals. On: it has the same authority as sitting at this computer."}
+                </span>
+              </span>
+            </label>
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button
@@ -689,7 +789,11 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
               Cancel
             </Button>
             <Button
-              disabled={isCreatingPairingLink || pairingScopes.length === 0}
+              disabled={
+                isCreatingPairingLink ||
+                pairingScopes.length === 0 ||
+                labelChoice.blockReason !== null
+              }
               onClick={() => void handleCreatePairingLink()}
             >
               {isCreatingPairingLink ? "Creating…" : "Create link"}

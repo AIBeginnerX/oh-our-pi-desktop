@@ -1293,6 +1293,42 @@ async fn a_streamed_reply_grows_on_screen_chunk_by_chunk() {
 }
 
 #[tokio::test]
+async fn a_new_conversation_starts_in_the_servers_default_mode_and_auto_without_one() {
+    let mut app = app_with_project();
+    app.start_draft("p1");
+    assert_eq!(
+        app.runtime_mode(),
+        "auto",
+        "no settings yet: the restrictive mode"
+    );
+
+    app.config = json!({"settings": {"defaultRuntimeMode": "full-access"}});
+    assert_eq!(
+        app.runtime_mode(),
+        "full-access",
+        "an existing install keeps its mode"
+    );
+    app.config = json!({"settings": {"defaultRuntimeMode": "approval-required"}});
+    assert_eq!(app.runtime_mode(), "approval-required");
+
+    app.config = json!({"settings": {"defaultRuntimeMode": "auto", "projectSettingsOverrides": {
+        "p1": {"defaultRuntimeMode": "full-access"}}}});
+    assert_eq!(
+        app.runtime_mode(),
+        "full-access",
+        "the project's own setting wins"
+    );
+
+    app.set_runtime_mode("auto-accept-edits");
+    app.config = json!({"settings": {"defaultRuntimeMode": "full-access"}});
+    assert_eq!(
+        app.runtime_mode(),
+        "auto-accept-edits",
+        "a pick is never overridden"
+    );
+}
+
+#[tokio::test]
 async fn a_picked_mode_shows_at_once_and_yields_to_the_server_value() {
     let mut app = open_thread();
     assert_eq!(app.runtime_mode(), "approval-required");

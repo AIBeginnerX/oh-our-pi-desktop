@@ -193,7 +193,7 @@ interface SshAuthAttemptInput<T> extends SshAuthOperationInput<T> {
 export interface SshEnvironmentManagerShape {
   readonly ensureEnvironment: (
     target: DesktopSshEnvironmentTarget,
-    options?: { readonly issuePairingToken?: boolean },
+    options?: { readonly issuePairingToken?: boolean; readonly fullAccess?: boolean },
   ) => Effect.Effect<
     DesktopSshEnvironmentBootstrap,
     SshEnvironmentEffectError,
@@ -900,7 +900,7 @@ SH
 chmod 700 "$RUNNER_NEXT"
 mv "$RUNNER_NEXT" "$RUNNER_FILE"
 PAIRING_BASE_DIR="$DEFAULT_SERVER_HOME"
-"$RUNNER_FILE" auth pairing create --base-dir "$PAIRING_BASE_DIR" --json
+"$RUNNER_FILE" auth pairing create --base-dir "$PAIRING_BASE_DIR" --json@@T3_PAIRING_FLAGS@@
 `;
 
 const REMOTE_STOP_SCRIPT = `set -eu
@@ -1038,8 +1038,10 @@ export function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
 export function buildRemotePairingScript(
   target: DesktopSshEnvironmentTarget,
   input?: RemoteT3RunnerOptions,
+  pairing?: { readonly fullAccess?: boolean },
 ): string {
   return applyScriptPlaceholders(REMOTE_PAIRING_SCRIPT, {
+    T3_PAIRING_FLAGS: pairing?.fullAccess === true ? " --full-access" : "",
     T3_STATE_KEY: remoteStateKey(target),
     T3_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
     T3_REMOTE_HOME: remoteHomeDirName(input),
@@ -1291,10 +1293,23 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
   },
 );
 
+/**
+ * A remote server older than the full-access flag rejects `--full-access` as an unknown option.
+ * Only that failure is retried without the flag; such a server already issues full-access links.
+ */
+const isUnknownFullAccessOptionFailure = (error: { readonly _tag: string }): boolean => {
+  if (!(error instanceof SshCommandError)) return false;
+  const text = `${error.stderr}\n${error.stdout ?? ""}`;
+  return (
+    /full-access/iu.test(text) && /unrecogni[sz]ed|unknown|unexpected|invalid option/iu.test(text)
+  );
+};
+
 export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingToken")(function* (
   target: DesktopSshEnvironmentTarget,
   input?: SshAuthOptions,
   runner?: RemoteT3RunnerOptions,
+  pairing?: { readonly fullAccess?: boolean },
 ): Effect.fn.Return<
   {
     readonly credential: string;
@@ -1306,16 +1321,23 @@ export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingT
     ...sshTargetLogFields(target),
     stateKey: remoteStateKey(target),
   });
-  const result = yield* runSshCommand(target, {
-    remoteCommandArgs: ["sh", "-s"],
-    stdin: buildRemotePairingScript(target, runner),
-    // Pairing may be the first command on a cold remote, so it can install
-    // the archive on the way.
-    ...(isNodeScriptRunner(runner) ? {} : { timeoutMs: REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS }),
-    ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
-    ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
-    ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
-  });
+  const runPairing = (fullAccess: boolean) =>
+    runSshCommand(target, {
+      remoteCommandArgs: ["sh", "-s"],
+      stdin: buildRemotePairingScript(target, runner, { fullAccess }),
+      // Pairing may be the first command on a cold remote, so it can install
+      // the archive on the way.
+      ...(isNodeScriptRunner(runner) ? {} : { timeoutMs: REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS }),
+      ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
+      ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
+      ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
+    });
+  const result =
+    pairing?.fullAccess === true
+      ? yield* runPairing(true).pipe(
+          Effect.catchIf(isUnknownFullAccessOptionFailure, () => runPairing(false)),
+        )
+      : yield* runPairing(false);
   if (!getLastNonEmptyOutputLine(result.stdout)) {
     return yield* new SshPairingError({
       message: "SSH pairing did not return a credential.",
@@ -2093,7 +2115,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
 
   const ensureEnvironment = Effect.fn("ssh/tunnel.ensureEnvironment")(function* (
     target: DesktopSshEnvironmentTarget,
-    requestOptions?: { readonly issuePairingToken?: boolean },
+    requestOptions?: { readonly issuePairingToken?: boolean; readonly fullAccess?: boolean },
   ): Effect.fn.Return<
     DesktopSshEnvironmentBootstrap,
     SshEnvironmentEffectError,
@@ -2131,7 +2153,9 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
               key,
               target: entry.target,
               operation: (authOptions) =>
-                issueRemotePairingToken(entry.target, authOptions, runner),
+                issueRemotePairingToken(entry.target, authOptions, runner, {
+                  fullAccess: requestOptions.fullAccess === true,
+                }),
             })
           : null;
         const pairingToken = pairingResult?.credential ?? null;

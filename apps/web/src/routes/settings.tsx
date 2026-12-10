@@ -31,9 +31,11 @@ import {
 
 function RestoreDefaultsButton({ onRestored }: { onRestored: () => void }) {
   const t = useT();
-  const { scope, connectedEnvironments } = useSettingsScope();
+  const { scope, connectedEnvironments, viewOnly } = useSettingsScope();
   const restoresEnvironments =
-    connectedEnvironments.length > 0 && (scope.kind === "all" || scope.kind === "environment");
+    !viewOnly &&
+    connectedEnvironments.length > 0 &&
+    (scope.kind === "all" || scope.kind === "environment");
   const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
   return (
     <Button

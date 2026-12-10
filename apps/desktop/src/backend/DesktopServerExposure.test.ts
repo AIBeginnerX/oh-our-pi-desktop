@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
@@ -160,6 +161,7 @@ describe("DesktopServerExposure", () => {
 
         const backendConfig = yield* serverExposure.backendConfig;
         assert.equal(backendConfig.bindHost, "127.0.0.1");
+        assert.equal(backendConfig.remotePairing, false);
         assert.equal(backendConfig.httpBaseUrl.href, "http://127.0.0.1:4173/");
       }),
     ),
@@ -201,6 +203,7 @@ describe("DesktopServerExposure", () => {
 
         const backendConfig = yield* serverExposure.backendConfig;
         assert.equal(backendConfig.bindHost, "0.0.0.0");
+        assert.equal(backendConfig.remotePairing, true);
         assert.equal(backendConfig.httpBaseUrl.href, "http://127.0.0.1:4173/");
 
         const persisted = yield* settings.get;
@@ -321,6 +324,85 @@ describe("DesktopServerExposure", () => {
         );
       }),
     ),
+  );
+
+  it.effect(
+    "tunnel-only binds loopback, allows remote pairing and advertises no plaintext network address",
+    () =>
+      withHarness(
+        { ...tailnetNetworkInterfaces, ...lanNetworkInterfaces },
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* settings.load;
+          yield* serverExposure.configureFromSettings({ port: 4173 });
+
+          const change = yield* serverExposure.setMode("tunnel-only");
+          assert.equal(change.requiresRelaunch, true);
+          assert.deepEqual(change.state, {
+            mode: "tunnel-only",
+            endpointUrl: null,
+            advertisedHost: null,
+            tailscaleServeEnabled: false,
+            tailscaleServePort: 443,
+          });
+          assert.equal((yield* settings.get).serverExposureMode, "tunnel-only");
+
+          const backendConfig = yield* serverExposure.backendConfig;
+          assert.equal(backendConfig.bindHost, "127.0.0.1");
+          assert.equal(backendConfig.remotePairing, true);
+
+          // dieOnSpawnLayer: without Tailscale Serve there is nothing to probe.
+          const endpoints = yield* serverExposure.getAdvertisedEndpoints;
+          assert.deepEqual(
+            endpoints.map((endpoint) => endpoint.httpBaseUrl),
+            ["http://127.0.0.1:4173/"],
+          );
+        }),
+        {},
+        dieOnSpawnLayer(),
+      ),
+  );
+
+  it.effect("tunnel-only does not need a network address and survives a restart", () =>
+    withHarness(
+      emptyNetworkInterfaces,
+      Effect.gen(function* () {
+        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* settings.setServerExposureMode("tunnel-only");
+
+        const state = yield* serverExposure.configureFromSettings({ port: 4173 });
+        assert.equal(state.mode, "tunnel-only");
+        const backendConfig = yield* serverExposure.backendConfig;
+        assert.equal(backendConfig.bindHost, "127.0.0.1");
+        assert.equal(backendConfig.remotePairing, true);
+      }),
+    ),
+  );
+
+  it.effect(
+    "tunnel-only advertises the Tailscale Serve HTTPS endpoint but not the Tailscale IP",
+    () =>
+      withHarness(
+        { ...tailnetNetworkInterfaces, ...lanNetworkInterfaces },
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* settings.setServerExposureMode("tunnel-only");
+          yield* settings.setTailscaleServe({ enabled: true, port: Option.none() });
+          yield* serverExposure.configureFromSettings({ port: 4173 });
+
+          const endpoints = yield* serverExposure.getAdvertisedEndpoints;
+          const urls = endpoints.map((endpoint) => endpoint.httpBaseUrl);
+          assert.include(urls, "http://127.0.0.1:4173/");
+          assert.include(urls, "https://mac.example.test/");
+          assert.notInclude(urls, "http://100.90.1.2:4173/");
+          assert.notInclude(urls, "http://192.168.1.20:4173/");
+        }),
+        {},
+        mockSpawnerLayer('{"Self":{"DNSName":"mac.example.test."}}'),
+      ),
   );
 
   it.effect("keeps Tailscale-only hosts network-accessible", () =>

@@ -104,6 +104,8 @@ export const resolveTailscaleAdvertisedEndpoints = Effect.fn("resolveTailscaleAd
     readonly serveEnabled?: boolean;
     readonly servePort?: number;
     readonly networkInterfaces: NetworkInterfaces;
+    /** Defaults to true. False leaves out plaintext `http://<tailscale-ip>` endpoints. */
+    readonly includeIpEndpoints?: boolean;
     readonly statusJson?: string | null;
     readonly readMagicDnsName?: Effect.Effect<
       string | null,
@@ -116,7 +118,8 @@ export const resolveTailscaleAdvertisedEndpoints = Effect.fn("resolveTailscaleAd
     never,
     ChildProcessSpawner.ChildProcessSpawner | HttpClient.HttpClient
   > {
-    const ipEndpoints = resolveTailscaleIpAdvertisedEndpoints(input);
+    const ipEndpoints =
+      input.includeIpEndpoints === false ? [] : resolveTailscaleIpAdvertisedEndpoints(input);
     const readDnsName =
       input.readMagicDnsName ??
       readTailscaleStatus.pipe(

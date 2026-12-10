@@ -46,6 +46,8 @@ import {
 import { type ChatComposerHandle } from "./chat/ChatComposer";
 import { prepareRevertedMessageAttachments, waitForRevertedMessage } from "./ChatView.logic";
 import { readPreparedConnection } from "../state/session";
+import { tierCanOperate } from "./chat/runtimeModeCeiling.logic";
+import { shortcutCommandNeedsOperate } from "./environmentOperate.logic";
 import { recallableComposerPrompt } from "./chat/composerPromptHistory";
 import {
   shouldRedirectInputToComposer,
@@ -87,6 +89,7 @@ export function useChatViewShortcutsAndRevert({
   threadStatus: ReturnType<typeof useChatViewThreadStatus>;
 }) {
   const {
+    accessTier,
     terminalUiState,
     previewPanelOpen,
     composerRef,
@@ -236,6 +239,8 @@ export function useChatViewShortcutsAndRevert({
         context: shortcutContext,
       });
       if (!command) return;
+      // A device without operate scope ignores keys whose server command it cannot run.
+      if (!tierCanOperate(accessTier) && shortcutCommandNeedsOperate(command)) return;
 
       if (command === "chat.cycleTranscriptView") {
         event.preventDefault();
@@ -459,6 +464,7 @@ export function useChatViewShortcutsAndRevert({
     activeThreadRef,
     activeThreadPinned,
     activeThreadSettled,
+    accessTier,
     canInterruptRunningThread,
     activeThreadKey,
     terminalUiState.terminalOpen,

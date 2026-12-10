@@ -740,6 +740,7 @@ export const PullRequestsToolkitRegistrationLive = McpServer.toolkit(PullRequest
 // The crew service also runs the auto-audit reactor, so it lives as long as the MCP server.
 export const CrewToolkitRegistrationLive = McpServer.toolkit(CrewToolkit).pipe(
   Layer.provide(CrewToolkitHandlersLive),
+  Layer.provide(ProjectionTurnRepositoryLive),
   Layer.provide(CrewService.layer),
 );
 

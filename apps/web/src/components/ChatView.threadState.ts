@@ -102,6 +102,13 @@ import { useComposerHandleContext } from "../composerHandleContext";
 import { previewEnvironment } from "../state/preview";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
+import {
+  ceilingSendBlockReason,
+  limitRuntimeMode,
+  tierCanOperate,
+} from "./chat/runtimeModeCeiling.logic";
+import { withoutUnavailableSurfaces } from "./rightPanelSurfaceAvailability.logic";
+import { useEnvironmentAccessTier, useEnvironmentRuntimeModeCeiling } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import {
@@ -590,11 +597,26 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
   // session.lastError. Bump a tick so the banner hides immediately. Mirrors
   // the branch mismatch banner.
   const [, setThreadErrorBannerDismissTick] = useState(0);
-  const defaultRuntimeMode = resolveProjectSettings(settings, activeThread?.projectId ?? null)
-    .settings.defaultRuntimeMode;
+  // A device paired without full access may only drive modes up to its ceiling. The server
+  // lowers what a request creates; lowering here keeps the selector and the sent value equal.
+  const runtimeModeCeiling = useEnvironmentRuntimeModeCeiling(activeThread?.environmentId ?? null);
+  const accessTier = useEnvironmentAccessTier(activeThread?.environmentId ?? null);
+  const defaultRuntimeMode = limitRuntimeMode(
+    resolveProjectSettings(settings, activeThread?.projectId ?? null).settings.defaultRuntimeMode,
+    runtimeModeCeiling,
+  );
   // Implicit drafts follow their current project/environment, including retargets.
-  // Explicit composer choices and existing server threads retain their permissions.
-  const runtimeMode = composerRuntimeMode ?? activeServerThread?.runtimeMode ?? defaultRuntimeMode;
+  // Explicit composer choices and existing server threads retain their permissions; an
+  // existing thread above the ceiling keeps showing its real mode and blocks sending.
+  const runtimeMode =
+    composerRuntimeMode !== null
+      ? limitRuntimeMode(composerRuntimeMode, runtimeModeCeiling)
+      : (activeServerThread?.runtimeMode ?? defaultRuntimeMode);
+  const runtimeModeCeilingSendBlockReason = ceilingSendBlockReason(
+    activeServerThread?.runtimeMode ?? null,
+    composerRuntimeMode,
+    runtimeModeCeiling,
+  );
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
@@ -665,28 +687,19 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
     }
   }, [activeThreadRef, diffOpen]);
   const assistantInboxEnabled = useAssistantInboxEnabled(activeThreadRef?.environmentId ?? null);
+  // The device panel follows the screen rule (shown until the tier is known not to operate).
+  const deviceSurfaceAvailable = tierCanOperate(accessTier);
   const storedRightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
-  const rightPanelState = useMemo(() => {
-    if (
-      assistantInboxEnabled ||
-      !storedRightPanelState.surfaces.some((surface) => surface.kind === "assistant")
-    ) {
-      return storedRightPanelState;
-    }
-    const surfaces = storedRightPanelState.surfaces.filter(
-      (surface) => surface.kind !== "assistant",
-    );
-    return {
-      ...storedRightPanelState,
-      surfaces,
-      activeSurfaceId:
-        storedRightPanelState.activeSurfaceId === "assistant"
-          ? (surfaces.at(-1)?.id ?? null)
-          : storedRightPanelState.activeSurfaceId,
-    };
-  }, [assistantInboxEnabled, storedRightPanelState]);
+  const rightPanelState = useMemo(
+    () =>
+      withoutUnavailableSurfaces(storedRightPanelState, {
+        assistant: assistantInboxEnabled,
+        device: deviceSurfaceAvailable,
+      }),
+    [assistantInboxEnabled, deviceSurfaceAvailable, storedRightPanelState],
+  );
   const activeRightPanelSurface = rightPanelState.isOpen
     ? (rightPanelState.surfaces.find((surface) => surface.id === rightPanelState.activeSurfaceId) ??
       null)
@@ -865,6 +878,8 @@ export function useChatViewThreadState({ props }: { props: ChatViewProps }) {
     updateProjectScriptSettings,
     upsertKeybinding,
     runtimeMode,
+    runtimeModeCeilingSendBlockReason,
+    accessTier,
     setComposerDraftRuntimeMode,
     composerDraftTarget,
     setComposerDraftInteractionMode,

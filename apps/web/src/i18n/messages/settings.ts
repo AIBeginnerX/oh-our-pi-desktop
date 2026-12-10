@@ -2288,4 +2288,22 @@ export const SETTINGS_MESSAGES: MessageCatalog = {
     "zh-CN": "无法复制 MCP URL",
     es: "No se pudo copiar la URL de MCP",
   },
+  "View only": {
+    ko: "보기 전용",
+    ja: "閲覧専用",
+    "zh-CN": "仅查看",
+    es: "Solo lectura",
+  },
+  Limited: {
+    ko: "제한됨",
+    ja: "制限あり",
+    "zh-CN": "受限",
+    es: "Limitado",
+  },
+  "Can read, cannot run threads": {
+    ko: "읽기만 가능, 스레드 실행 불가",
+    ja: "閲覧のみ、スレッドは実行できません",
+    "zh-CN": "仅可查看，不能运行对话",
+    es: "Puede leer, no puede ejecutar hilos",
+  },
 };

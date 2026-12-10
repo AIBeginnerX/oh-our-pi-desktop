@@ -1,13 +1,12 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { LinkIcon, PlusIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { isElectron } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
-import { sortScopedProjectsForSidebar } from "../components/Sidebar.logic";
 import { Button } from "../components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -19,6 +18,11 @@ import {
   useThreadShells,
 } from "../state/entities";
 import { useEnvironments } from "../state/environments";
+import { useEnvironmentAccessTiers } from "../state/session";
+import { t } from "../i18n";
+import { buildThreadRouteParams } from "../threadRoutes";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveIndexLanding } from "./chatIndexLanding.logic";
 import { APP_DISPLAY_NAME } from "~/branding";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 
@@ -47,13 +51,27 @@ function IndexDraftLanding() {
   const startingRef = useRef(false);
   const [startState, setStartState] = useState({ failed: false, retryRequest: 0 });
 
-  const mostRecentProject = useMemo(
-    () =>
-      bootstrapped
-        ? (sortScopedProjectsForSidebar(projects, threads, "updated_at")[0] ?? null)
-        : null,
-    [bootstrapped, projects, threads],
+  const environmentIds = useMemo(
+    () => [...new Set(projects.map((project) => project.environmentId))],
+    [projects],
   );
+  const tierByEnvironment = useEnvironmentAccessTiers(environmentIds);
+  const navigate = useNavigate();
+  const landing = useMemo(
+    () => resolveIndexLanding({ bootstrapped, projects, threads, tierByEnvironment }),
+    [bootstrapped, projects, threads, tierByEnvironment],
+  );
+  const mostRecentProject = landing.kind === "draft" ? landing.project : null;
+  const landingThread = landing.kind === "thread" ? landing.thread : null;
+
+  useEffect(() => {
+    if (landingThread === null) return;
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(landingThread.environmentId, landingThread.id)),
+      replace: true,
+    });
+  }, [landingThread, navigate]);
 
   useEffect(() => {
     if (mostRecentProject === null || startingRef.current) {
@@ -68,8 +86,11 @@ function IndexDraftLanding() {
     });
   }, [handleNewThread, mostRecentProject, startState.retryRequest]);
 
-  if (!bootstrapped) {
+  if (landing.kind === "wait" || landing.kind === "thread") {
     return null;
+  }
+  if (landing.kind === "view-only-empty") {
+    return <ViewOnlyEmptyState />;
   }
   if (mostRecentProject !== null) {
     return startState.failed ? (
@@ -86,6 +107,22 @@ function IndexDraftLanding() {
   // First-run routing to the welcome wizard happens in FirstRunGate at the
   // root, before this route ever renders.
   return <NoProjectsHero />;
+}
+
+function ViewOnlyEmptyState() {
+  return (
+    <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
+      {isElectron ? <WorkspacePageHeader electron /> : null}
+      <Empty className="flex-1">
+        <EmptyHeader className="max-w-md">
+          <EmptyTitle>{t("No threads to show yet")}</EmptyTitle>
+          <EmptyDescription>
+            {t("This device can only view. Threads started on the computer appear here.")}
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    </SidebarInset>
+  );
 }
 
 function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {

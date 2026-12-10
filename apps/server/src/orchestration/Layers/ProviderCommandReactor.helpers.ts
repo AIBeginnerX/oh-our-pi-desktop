@@ -7,7 +7,6 @@ import {
   type OrchestrationEvent,
   ProviderDriverKind,
   type OrchestrationSession,
-  type RuntimeMode,
 } from "@t3tools/contracts";
 import { WORKTREE_BRANCH_PREFIX } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
@@ -144,7 +143,6 @@ export const turnStartKeyForEvent = (event: ProviderIntentEvent): string =>
 
 export const HANDLED_TURN_START_KEY_MAX = 10_000;
 export const HANDLED_TURN_START_KEY_TTL = Duration.minutes(30);
-export const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 
 export function providerErrorLabel(value: string | undefined): string {
   const normalized = value?.trim();

@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts";
+import { AuthSessionId, EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -23,6 +24,7 @@ import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const makeServerConfigLayer = (overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   Layer.effect(
     ServerConfig.ServerConfig,
@@ -292,6 +294,70 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       expect((yield* sessions.verify(uncapped.token)).runtimeModeCeiling).toBeUndefined();
     }).pipe(Effect.provide(makeSessionStoreLayer())),
   );
+  it.effect("keeps a session's ceiling on its WebSocket tickets and in session listings", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const capped = yield* sessions.issue({
+        subject: "one-time-token",
+        method: "browser-session-cookie",
+        runtimeModeCeiling: "auto",
+      });
+      const uncapped = yield* sessions.issue({ method: "bearer-access-token" });
+      const cappedTicket = yield* sessions.issueWebSocketToken(capped.sessionId);
+      const uncappedTicket = yield* sessions.issueWebSocketToken(uncapped.sessionId);
+
+      expect(capped.runtimeModeCeiling).toBe("auto");
+      expect(uncapped.runtimeModeCeiling).toBeUndefined();
+      expect((yield* sessions.verifyWebSocketToken(cappedTicket.token)).runtimeModeCeiling).toBe(
+        "auto",
+      );
+      expect(
+        (yield* sessions.verifyWebSocketToken(uncappedTicket.token)).runtimeModeCeiling,
+      ).toBeUndefined();
+      const listed = yield* sessions.listActive();
+      expect(listed.find((entry) => entry.sessionId === capped.sessionId)?.runtimeModeCeiling).toBe(
+        "auto",
+      );
+      expect(
+        listed.find((entry) => entry.sessionId === uncapped.sessionId)?.runtimeModeCeiling,
+      ).toBeUndefined();
+    }).pipe(Effect.provide(makeSessionStoreLayer())),
+  );
+
+  it.effect("lists and verifies sessions whose stored scopes include ones this build lacks", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const mixed = yield* sessions.issue({
+        method: "bearer-access-token",
+        scopes: ["orchestration:read"],
+      });
+      const unknownOnly = yield* sessions.issue({
+        method: "bearer-access-token",
+        scopes: ["orchestration:read"],
+      });
+      yield* sql`
+        UPDATE auth_sessions
+        SET scopes = ${encodeJson(["orchestration:read", "orchestration:future"])}
+        WHERE session_id = ${mixed.sessionId}
+      `;
+      yield* sql`
+        UPDATE auth_sessions
+        SET scopes = ${encodeJson(["orchestration:future"])}
+        WHERE session_id = ${unknownOnly.sessionId}
+      `;
+
+      const listed = yield* sessions.listActive();
+      expect(listed.find((entry) => entry.sessionId === mixed.sessionId)?.scopes).toEqual([
+        "orchestration:read",
+      ]);
+      // A session holding only unknown scopes stays valid, so it can be seen and revoked, but it
+      // grants no permission this build can name.
+      expect(listed.find((entry) => entry.sessionId === unknownOnly.sessionId)?.scopes).toEqual([]);
+      expect((yield* sessions.verify(mixed.token)).scopes).toEqual(["orchestration:read"]);
+    }).pipe(Effect.provide(Layer.mergeAll(makeSessionStoreLayer(), SqlitePersistenceMemory))),
+  );
+
   it.effect("rejects malformed session tokens", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
@@ -451,6 +517,35 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
           error.expiresAt.epochMilliseconds,
         );
       }
+    }).pipe(Effect.provide(Layer.merge(makeSessionStoreLayer(), TestClock.layer()))),
+  );
+
+  it.effect("says a session is live only while it is neither revoked nor expired", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const revoked = yield* sessions.issue({ method: "bearer-access-token", subject: "a" });
+      const expiring = yield* sessions.issue({
+        method: "bearer-access-token",
+        subject: "b",
+        ttl: Duration.seconds(10),
+      });
+      const durable = yield* sessions.issue({ method: "bearer-access-token", subject: "c" });
+      yield* sessions.markConnected(expiring.sessionId);
+
+      expect(yield* sessions.isLive(revoked.sessionId)).toBe(true);
+      expect(yield* sessions.isLive(expiring.sessionId)).toBe(true);
+      expect(yield* sessions.isLive(AuthSessionId.make("no-such-session"))).toBe(false);
+
+      expect(yield* sessions.revoke(revoked.sessionId)).toBe(true);
+      expect(yield* sessions.isLive(revoked.sessionId)).toBe(false);
+
+      yield* TestClock.adjust(Duration.seconds(11));
+      // A connected socket keeps an expired session in `listActive`, but not live.
+      expect((yield* sessions.listActive()).map((entry) => entry.sessionId)).toContain(
+        expiring.sessionId,
+      );
+      expect(yield* sessions.isLive(expiring.sessionId)).toBe(false);
+      expect(yield* sessions.isLive(durable.sessionId)).toBe(true);
     }).pipe(Effect.provide(Layer.merge(makeSessionStoreLayer(), TestClock.layer()))),
   );
 

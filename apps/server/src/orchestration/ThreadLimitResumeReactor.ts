@@ -34,6 +34,8 @@ import {
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
+import { turnStartedByExternalText } from "../assistantInbox/externalTurn.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { LIMIT_RESUME_STALE_DETAIL } from "./decider.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -65,6 +67,7 @@ const ACTIVITY_KINDS = [
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  const turns = yield* ProjectionTurnRepository;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const switchProbe = yield* Effect.serviceOption(AccountSwitchProbe);
@@ -141,6 +144,14 @@ const make = Effect.gen(function* () {
         session.providerInstanceId !== shell.value.modelSelection.instanceId)
     )
       return;
+
+    // A turn that began from external assistant text is never continued on its own, whether on
+    // the same account or another: its follow-up would carry the thread's authority without the
+    // external-text limits. A person continues it.
+    if (yield* turnStartedByExternalText(turns, threadId, turn.turnId)) {
+      handled.set(threadId, turn.turnId);
+      return;
+    }
 
     const instanceId = shell.value.modelSelection.instanceId;
     const providers = yield* providerRegistry.getProviders;

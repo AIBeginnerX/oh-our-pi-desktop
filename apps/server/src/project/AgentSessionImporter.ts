@@ -3,11 +3,11 @@ import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
   AgentSessionSource,
   AgentSessionScanError,
+  capRuntimeMode,
   isImportedAgentSessionMessageId,
   MessageId,
   ProjectId,
@@ -16,8 +16,10 @@ import {
   type AgentSessionImportInput,
   type AgentSessionImportResult,
   type OrchestrationThread,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -29,6 +31,7 @@ import * as Stream from "effect/Stream";
 import * as OrchestrationEngine from "../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ProviderSessionDirectory from "../provider/Services/ProviderSessionDirectory.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   nativeSessionRefOf,
   type ProviderSessionRef,
@@ -178,12 +181,17 @@ export const repairInjectedImportedThreadTitles = Effect.fn("repairInjectedImpor
 /** Import recent transcript text and persist the cursor needed to resume its provider session. */
 export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(function* (
   input: AgentSessionImportInput,
+  options?: {
+    /** A session with a runtime mode ceiling imports threads no higher than it. */
+    readonly runtimeModeCeiling?: RuntimeMode;
+  },
 ) {
   const scanner = yield* AgentSessionScanner.AgentSessionScanner;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
   const crypto = yield* Crypto.Crypto;
+  const serverSettings = yield* ServerSettingsService;
   // A stale title must never fail the import the user asked for.
   yield* repairInjectedImportedThreadTitles().pipe(
     Effect.catchCause((cause) =>
@@ -201,6 +209,18 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
     ),
   );
   const workspaceRoot = project.workspaceRoot;
+  // Imported sessions become new threads, so they start in the mode a new thread would.
+  const defaultRuntimeMode = resolveProjectSettings(
+    yield* serverSettings.getSettings.pipe(
+      Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
+    ),
+    input.projectId,
+    project,
+  ).settings.defaultRuntimeMode;
+  const runtimeMode =
+    options?.runtimeModeCeiling === undefined
+      ? defaultRuntimeMode
+      : capRuntimeMode(defaultRuntimeMode, options.runtimeModeCeiling);
   if (
     input.expectedWorkspaceRoot !== undefined &&
     normalizeProjectPathForComparison(workspaceRoot) !==
@@ -392,7 +412,7 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
               provider,
               providerInstanceId: thread.providerInstanceId,
               status: "stopped",
-              runtimeMode: DEFAULT_RUNTIME_MODE,
+              runtimeMode,
               resumeCursor:
                 thread.source === "codex"
                   ? { threadId: thread.providerSessionId }
@@ -411,7 +431,7 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
             projectId: input.projectId,
             title: thread.title,
             modelSelection: { instanceId: thread.providerInstanceId, model },
-            runtimeMode: DEFAULT_RUNTIME_MODE,
+            runtimeMode,
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             branch: null,
             worktreePath: null,

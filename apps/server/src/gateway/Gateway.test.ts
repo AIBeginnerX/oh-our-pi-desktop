@@ -310,8 +310,9 @@ it.live("rejects unauthenticated callers and non-admin registration", () =>
       const forwarded = `${gatewayEnvironmentPath("env-a")}/echo/x`;
       expect((yield* gateway.call(forwarded)).status).toBe(401);
       expect((yield* gateway.call(forwarded, {}, "standard")).status).toBe(200);
-      // A read-only host session may not borrow the upstream bearer for mutations.
+      // A read-only host session may not borrow the upstream bearer, for reads or mutations.
       expect((yield* gateway.call(forwarded, { method: "POST" }, "read")).status).toBe(403);
+      expect((yield* gateway.call(forwarded, {}, "read")).status).toBe(403);
       expect(upstream.seen.filter((request) => request.url.startsWith("/echo"))).toHaveLength(1);
     }),
   ),
@@ -370,7 +371,8 @@ it.live("lists environments without URLs or credentials and reports reachability
       yield* gateway.register(upstream.baseUrl);
       // Nothing listens on port 1.
       yield* gateway.register("http://127.0.0.1:1", "env-down");
-      const response = yield* gateway.call(GATEWAY_ENVIRONMENTS_PATH, {}, "read");
+      expect((yield* gateway.call(GATEWAY_ENVIRONMENTS_PATH, {}, "read")).status).toBe(403);
+      const response = yield* gateway.call(GATEWAY_ENVIRONMENTS_PATH, {}, "standard");
       const text = yield* response.text;
       expect(decodeJson(Schema.Unknown)(text)).toEqual({
         environments: [
@@ -416,7 +418,7 @@ it.live("marks an upstream auth-failed after it rejects the bearer", () =>
         ),
       );
       expect(socket).toBe("rejected");
-      const list = yield* gateway.call(GATEWAY_ENVIRONMENTS_PATH, {}, "read");
+      const list = yield* gateway.call(GATEWAY_ENVIRONMENTS_PATH, {}, "standard");
       expect(decodeJson(Environments)(yield* list.text).environments[0]?.status).toBe(
         "auth-failed",
       );
@@ -504,13 +506,17 @@ it.live("sandboxes relayed HTML and preserves the permissions needed by signed H
       const gateway = yield* startGateway;
       yield* gateway.register(upstream.baseUrl);
       const base = gatewayEnvironmentPath("env-a");
-      const response = yield* gateway.call(`${base}/echo-html/page.pdf`, {}, "read");
+      const response = yield* gateway.call(`${base}/echo-html/page.pdf`, {}, "standard");
       expect(response.headers["content-security-policy"]).toBe("frame-ancestors 'none', sandbox");
       expect(yield* response.text).toBe("<p>Relayed document</p>");
 
-      const ambiguous = yield* gateway.call(`${base}/api/assets/test/ambiguous.pdf`, {}, "read");
+      const ambiguous = yield* gateway.call(
+        `${base}/api/assets/test/ambiguous.pdf`,
+        {},
+        "standard",
+      );
       expect(ambiguous.headers["content-type"]).toBe("application/pdf");
-      const preview = yield* gateway.call(`${base}/api/assets/test/example.html`, {}, "read");
+      const preview = yield* gateway.call(`${base}/api/assets/test/example.html`, {}, "standard");
       expect(preview.headers["content-security-policy"]).toBe(
         "sandbox allow-scripts allow-forms allow-popups allow-modals",
       );
@@ -526,16 +532,20 @@ it.live("leaves inline asset PDFs viewable and sandboxes other PDF responses", (
       const gateway = yield* startGateway;
       yield* gateway.register(upstream.baseUrl);
       const base = gatewayEnvironmentPath("env-a");
-      const ambiguous = yield* gateway.call(`${base}/api/assets/test/ambiguous.pdf`, {}, "read");
+      const ambiguous = yield* gateway.call(
+        `${base}/api/assets/test/ambiguous.pdf`,
+        {},
+        "standard",
+      );
       expect(ambiguous.headers["content-type"]).toBe("application/pdf");
-      const preview = yield* gateway.call(`${base}/api/assets/test/preview.pdf`, {}, "read");
+      const preview = yield* gateway.call(`${base}/api/assets/test/preview.pdf`, {}, "standard");
       expect(preview.headers["content-type"]).toBe("application/pdf");
       expect(preview.headers["content-security-policy"]).toBeUndefined();
       expect(preview.headers["x-content-type-options"]).toBe("nosniff");
       expect(yield* preview.text).toBe("%PDF-1.7");
 
       for (const path of ["/api/assets/test/download.pdf", "/echo-pdf/preview.pdf"]) {
-        const response = yield* gateway.call(`${base}${path}`, {}, "read");
+        const response = yield* gateway.call(`${base}${path}`, {}, "standard");
         expect(response.headers["content-security-policy"]).toBe("sandbox");
       }
     }),

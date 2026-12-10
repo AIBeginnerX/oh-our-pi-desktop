@@ -47,6 +47,13 @@ effectDescribe("fetchGatewayEnvironments", () => {
     }),
   );
 
+  effectIt.effect("treats a session that may not use the gateway (403) as having none", () =>
+    Effect.gen(function* () {
+      const source = listFrom(() => new Response("forbidden", { status: 403 }));
+      effectExpect(yield* source.fetch).toEqual([]);
+    }),
+  );
+
   effectIt.effect("fails on other errors so the caller keeps its current list", () =>
     Effect.gen(function* () {
       const serverError = yield* Effect.flip(

@@ -1,6 +1,7 @@
 import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationProposeScope,
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
@@ -20,7 +21,6 @@ import {
   authorizeWsRpcHandlers,
   RPC_REQUIRED_SCOPES,
   requiredScopeForRpcMethod,
-  requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
@@ -30,12 +30,9 @@ describe("RPC authorization scopes", () => {
 
   it.effect("refuses every RPC above read scope even with unwrapped handlers", () => {
     type Rpcs = RpcGroup.Rpcs<typeof WsRpcGroup>;
+    // The group's handler type with no service requirements, so the layer built from it has none.
     type FixtureHandlers = {
-      readonly [Current in Rpcs as Current["_tag"]]: (
-        ...args: Parameters<RpcGroup.HandlerFrom<Rpcs, Current["_tag"]>>
-      ) => Rpc.Success<Current> extends Stream.Stream<infer A, infer E>
-        ? Stream.Stream<A, E>
-        : Effect.Effect<Rpc.Success<Current>>;
+      readonly [Current in Rpcs as Current["_tag"]]: Rpc.ToHandlerFn<Current, never>;
     };
     // The fixtures have no request schema dependencies and do no work.
     const handlers = Object.fromEntries(
@@ -80,11 +77,81 @@ describe("RPC authorization scopes", () => {
     }).pipe(Effect.scoped, Effect.provide(layer));
   });
 
-  it("separates inbox reads, panel actions, and credential management", () => {
+  it("lets the propose scope call exactly the two proposal writes, and only operate decide", () => {
+    expect(
+      [...WsRpcGroup.requests.keys()]
+        .filter((tag) => requiredScopeForRpcMethod(tag) === AuthOrchestrationProposeScope)
+        .toSorted(),
+    ).toEqual([WS_METHODS.threadProposalSubmit, WS_METHODS.threadProposalWithdraw].toSorted());
+    expect(requiredScopeForRpcMethod(WS_METHODS.threadProposalResolve)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.subscribeThreadProposals)).toBe(
+      AuthOrchestrationReadScope,
+    );
+  });
+
+  it.effect(
+    "refuses every RPC but the two proposal writes to a session holding only propose",
+    () => {
+      type Rpcs = RpcGroup.Rpcs<typeof WsRpcGroup>;
+      type FixtureHandlers = {
+        readonly [Current in Rpcs as Current["_tag"]]: (
+          ...args: Parameters<RpcGroup.HandlerFrom<Rpcs, Current["_tag"]>>
+        ) => Rpc.Success<Current> extends Stream.Stream<infer A, infer E>
+          ? Stream.Stream<A, E>
+          : Effect.Effect<Rpc.Success<Current>>;
+      };
+      const handlers = Object.fromEntries(
+        Array.from(WsRpcGroup.requests, ([method, rpc]) => [
+          method,
+          RpcSchema.isStreamSchema(rpc.successSchema) ? () => Stream.empty : () => Effect.void,
+        ]),
+      ) as unknown as FixtureHandlers;
+      const layer = WsRpcGroup.toLayer(
+        authorizeWsRpcHandlers([AuthOrchestrationProposeScope], handlers),
+      );
+      return Effect.gen(function* () {
+        const replies = yield* Queue.unbounded<RpcMessage.ResponseExit<Rpcs>>();
+        const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+          onFromServer: (response) =>
+            response._tag === "Exit"
+              ? Queue.offer(replies, response).pipe(Effect.asVoid)
+              : Effect.void,
+        });
+        const allowed: Array<string> = [];
+        for (const tag of WsRpcGroup.requests.keys()) {
+          const id = RpcMessage.RequestId(tag);
+          yield* server.write(0, {
+            _tag: "Request",
+            id,
+            tag: tag as Rpcs["_tag"],
+            payload: undefined as never,
+            headers: Headers.empty,
+          });
+          const reply = yield* Queue.take(replies);
+          const denied =
+            reply.exit._tag === "Failure" &&
+            Cause.findErrorOption(reply.exit.cause)._tag === "Some" &&
+            (
+              Cause.findErrorOption(reply.exit.cause) as {
+                readonly value: { readonly _tag?: string };
+              }
+            ).value._tag === "EnvironmentAuthorizationError";
+          if (!denied) allowed.push(tag);
+        }
+        expect(allowed.toSorted()).toEqual(
+          [WS_METHODS.threadProposalSubmit, WS_METHODS.threadProposalWithdraw].toSorted(),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    },
+  );
+
+  it("keeps the whole inbox and the room timeline behind operate, and credential management behind access", () => {
     const expected = {
-      "assistantInbox.status": AuthOrchestrationReadScope,
-      "assistantInbox.subscribe": AuthOrchestrationReadScope,
-      "assistantInbox.accounts.list": AuthOrchestrationReadScope,
+      "assistantInbox.status": AuthOrchestrationOperateScope,
+      "assistantInbox.subscribe": AuthOrchestrationOperateScope,
+      "assistantInbox.accounts.list": AuthOrchestrationOperateScope,
       "assistantInbox.send": AuthOrchestrationOperateScope,
       "assistantInbox.answer": AuthOrchestrationOperateScope,
       "assistantInbox.cancel": AuthOrchestrationOperateScope,
@@ -315,16 +382,12 @@ describe("RPC authorization scopes", () => {
   });
 });
 
-it("requires operate permission for host retry while preserving read-only listing", () => {
-  expect(requiredScopeForDeviceList({})).toBe(AuthOrchestrationReadScope);
-  expect(requiredScopeForDeviceList({ retryHostId: "remote-host" })).toBe(
-    AuthOrchestrationOperateScope,
-  );
-});
-
-it("requires operate permission for tool updates even alongside a read-only check", () => {
-  expect(requiredScopeForDeviceList({ updateTool: "agent", inspectOnly: true })).toBe(
-    AuthOrchestrationOperateScope,
-  );
-  expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
+it("keeps every device read, not only host retry, behind operate", () => {
+  for (const method of [
+    WS_METHODS.deviceList,
+    WS_METHODS.deviceDetail,
+    WS_METHODS.subscribeDeviceState,
+  ]) {
+    expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
+  }
 });

@@ -1,4 +1,9 @@
-import type { MessageId, OrchestrationSession, ThreadId } from "@t3tools/contracts";
+import {
+  LEGACY_RUNTIME_MODE,
+  type MessageId,
+  type OrchestrationSession,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -8,7 +13,6 @@ import type { OrchestrationEngineService } from "../Services/OrchestrationEngine
 import { PROVIDER_STOPPED_START_DETAIL } from "../../crew/crewLogic.ts";
 import {
   type ProviderIntentEvent,
-  DEFAULT_RUNTIME_MODE,
   formatFailureDetail,
   type makeProviderFailureReporting,
 } from "./ProviderCommandReactor.helpers.ts";
@@ -566,7 +570,7 @@ export const makeProviderLifecycleOperations = ({
                     ...(thread.session?.providerInstanceId !== undefined
                       ? { providerInstanceId: thread.session.providerInstanceId }
                       : {}),
-                    runtimeMode: thread.session?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+                    runtimeMode: thread.session?.runtimeMode ?? LEGACY_RUNTIME_MODE,
                     activeTurnId: null,
                     lastError: thread.session?.lastError ?? null,
                     updatedAt: now,

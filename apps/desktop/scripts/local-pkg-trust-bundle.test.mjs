@@ -26,6 +26,12 @@ const syntheticSignedPolicy = {
   leafPins: ["ab".repeat(32)],
 };
 const syntheticSignedMarker = encodeTrustPolicyMarker(syntheticSignedPolicy);
+// SYNTHETIC feed keys: public values with no private half anywhere.
+const syntheticSignedFeedPolicy = {
+  mode: "signed-feed",
+  feedKeys: ["ab".repeat(32), "cd".repeat(32)],
+};
+const syntheticSignedFeedMarker = encodeTrustPolicyMarker(syntheticSignedFeedPolicy);
 
 const mainPack = () => {
   assert.ok(Array.isArray(desktopConfig.pack));
@@ -143,6 +149,21 @@ console.log("OOP_BUNDLE_RESULT:" + JSON.stringify({ embedded: EMBEDDED_LOCAL_PKG
         const rebuiltMarkers = findTrustPolicyMarkers(rebuiltLegacy.source);
         assert.ok(rebuiltMarkers.length > 0);
         assert.ok(rebuiltMarkers.every((marker) => marker === legacyMarker));
+
+        // A signed-feed build is admitted at runtime and is found again, exactly, in the emitted bundle.
+        const signedFeed = yield* buildAndRun(syntheticSignedFeedMarker, legacyMarker);
+        assert.deepEqual(signedFeed.receipt, {
+          embedded: syntheticSignedFeedPolicy,
+          admission: { kind: "accepted", policy: syntheticSignedFeedPolicy },
+        });
+        const signedFeedMarkers = findTrustPolicyMarkers(signedFeed.source);
+        assert.ok(signedFeedMarkers.length > 0);
+        assert.ok(signedFeedMarkers.every((marker) => marker === syntheticSignedFeedMarker));
+        assert.deepEqual(yield* markerVerdict(mainCjs, syntheticSignedFeedMarker), { kind: "ok" });
+        assert.deepEqual(yield* markerVerdict(mainCjs, legacyMarker), {
+          kind: "error",
+          found: "mismatch",
+        });
 
         const preE23 = yield* buildAndRun(undefined, syntheticSignedMarker);
         assert.deepEqual(preE23.receipt, legacy.receipt);

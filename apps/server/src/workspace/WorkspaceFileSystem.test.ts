@@ -12,6 +12,7 @@ import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import type { ReadOnlySessionFilePolicyContext } from "./readOnlySessionFilePolicy.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
@@ -133,6 +134,147 @@ it.layer(TestLayer, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           }
         }),
     );
+
+    describe("for a session without orchestration:operate", () => {
+      const initGitRepository = Effect.fn("initGitRepository")(function* (
+        cwd: string,
+        files: ReadonlyArray<string> = [],
+      ) {
+        NodeChildProcess.execFileSync("git", ["init", "--quiet"], { cwd });
+        if (files.length > 0) {
+          NodeChildProcess.execFileSync("git", ["add", "--", ...files], { cwd });
+        }
+      });
+      const makePolicy = Effect.fn("makePolicy")(function* () {
+        return {
+          homeDir: yield* makeTempDir,
+          stateDirs: [yield* makeTempDir],
+        };
+      });
+      const readAsReadOnly = (
+        cwd: string,
+        relativePath: string,
+        policy: ReadOnlySessionFilePolicyContext,
+      ) =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          return yield* workspaceFileSystem.readFile(
+            { cwd, relativePath },
+            { workspaceOnly: true, readOnlySession: policy },
+          );
+        });
+
+      it.effect(
+        "reads tracked and unignored files but refuses git metadata, secrets and ignored files",
+        () =>
+          Effect.gen(function* () {
+            const cwd = yield* makeTempDir;
+            const policy = yield* makePolicy();
+            yield* writeTextFile(cwd, "src/index.ts", "tracked");
+            yield* writeTextFile(cwd, "notes.md", "untracked");
+            yield* writeTextFile(cwd, ".gitignore", "ignored.txt\n");
+            yield* writeTextFile(cwd, "ignored.txt", "ignored");
+            yield* writeTextFile(cwd, ".env", "TOKEN=SECRET-SENTINEL");
+            yield* writeTextFile(cwd, "keys/server.pem", "SECRET-SENTINEL");
+            yield* initGitRepository(cwd, ["src/index.ts"]);
+
+            expect((yield* readAsReadOnly(cwd, "src/index.ts", policy)).contents).toBe("tracked");
+            expect((yield* readAsReadOnly(cwd, "notes.md", policy)).contents).toBe("untracked");
+            for (const relativePath of [
+              ".git/config",
+              ".GIT/HEAD",
+              ".env",
+              "keys/server.pem",
+              "ignored.txt",
+            ]) {
+              const error = yield* readAsReadOnly(cwd, relativePath, policy).pipe(Effect.flip);
+              expect(error._tag).toBe("WorkspaceFilePathEscapeError");
+            }
+          }),
+      );
+
+      it.effect("still reads the same files for a session that may operate", () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const cwd = yield* makeTempDir;
+          yield* writeTextFile(cwd, ".gitignore", "ignored.txt\n");
+          yield* writeTextFile(cwd, "ignored.txt", "ignored");
+          yield* writeTextFile(cwd, ".env", "TOKEN=1");
+          yield* initGitRepository(cwd);
+
+          for (const relativePath of ["ignored.txt", ".env", ".git/config"]) {
+            const result = yield* workspaceFileSystem.readFile(
+              { cwd, relativePath },
+              { workspaceOnly: true },
+            );
+            expect(result.byteLength).toBeGreaterThan(0);
+          }
+        }),
+      );
+
+      it.effect("refuses every file of a folder that is not a git repository", () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTempDir;
+          const policy = yield* makePolicy();
+          yield* writeTextFile(cwd, "plain.txt", "plain");
+
+          const error = yield* readAsReadOnly(cwd, "plain.txt", policy).pipe(Effect.flip);
+          expect(error._tag).toBe("WorkspaceFilePathEscapeError");
+        }),
+      );
+
+      it.effect("refuses a workspace that is the home directory", () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const cwd = yield* makeTempDir;
+          const stateDir = yield* makeTempDir;
+          yield* writeTextFile(cwd, "a.txt", "a");
+          yield* initGitRepository(cwd, ["a.txt"]);
+          const homeDir = yield* fileSystem.realPath(cwd);
+
+          const error = yield* readAsReadOnly(cwd, "a.txt", {
+            homeDir,
+            stateDirs: [stateDir],
+          }).pipe(Effect.flip);
+          expect(error._tag).toBe("WorkspaceFilePathEscapeError");
+        }),
+      );
+
+      it.effect("refuses a file inside the server's state directory", () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const homeDir = yield* makeTempDir;
+          yield* writeTextFile(cwd, "state/settings.json", "{}");
+          yield* initGitRepository(cwd);
+          const stateDir = path.join(yield* fileSystem.realPath(cwd), "state");
+
+          const error = yield* readAsReadOnly(cwd, "state/settings.json", {
+            homeDir,
+            stateDirs: [stateDir],
+          }).pipe(Effect.flip);
+          expect(error._tag).toBe("WorkspaceFilePathEscapeError");
+        }),
+      );
+
+      it.effect.skipIf(!symlinksSupported)("refuses a link that points into .git", () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const policy = yield* makePolicy();
+          yield* initGitRepository(cwd);
+          yield* fileSystem.symlink(
+            path.join(cwd, ".git", "config"),
+            path.join(cwd, "innocent.txt"),
+          );
+
+          const error = yield* readAsReadOnly(cwd, "innocent.txt", policy).pipe(Effect.flip);
+          expect(error._tag).toBe("WorkspaceFilePathEscapeError");
+        }),
+      );
+    });
 
     it.effect("does not disclose whether an outside file exists", () =>
       Effect.gen(function* () {
@@ -477,6 +619,148 @@ it.layer(TestLayer, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           expect(yield* fileSystem.exists(outsideFile)).toBe(false);
         }),
     );
+
+    describe("with denyGitMetadata", () => {
+      const denied = { denyGitMetadata: true };
+
+      it.effect("refuses git metadata in any letter case and in nested repositories", () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          yield* fileSystem.makeDirectory(path.join(cwd, ".git", "hooks"), { recursive: true });
+
+          for (const relativePath of [
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".GIT/hooks/pre-commit",
+            ".Git/config",
+            "vendor/dep/.git/hooks/post-checkout",
+            ".git",
+          ]) {
+            const error = yield* workspaceFileSystem
+              .writeFile({ cwd, relativePath, contents: "#!/bin/sh\n" }, denied)
+              .pipe(Effect.flip);
+            expect(error._tag).toBe("WorkspacePathOutsideRootError");
+          }
+          expect(yield* fileSystem.exists(path.join(cwd, ".git", "hooks", "pre-commit"))).toBe(
+            false,
+          );
+          expect(yield* fileSystem.exists(path.join(cwd, "vendor"))).toBe(false);
+        }),
+      );
+
+      it.effect("refuses a root HEAD, which would make the workspace a bare repository", () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+
+          for (const relativePath of ["HEAD", "head", "Head", "./HEAD"]) {
+            const error = yield* workspaceFileSystem
+              .writeFile({ cwd, relativePath, contents: "ref: refs/heads/main\n" }, denied)
+              .pipe(Effect.flip);
+            expect(error._tag).toBe("WorkspacePathOutsideRootError");
+          }
+          expect(yield* fileSystem.exists(path.join(cwd, "HEAD"))).toBe(false);
+
+          yield* workspaceFileSystem.writeFile(
+            { cwd, relativePath: "docs/HEAD", contents: "ok\n" },
+            denied,
+          );
+          expect(yield* fileSystem.readFileString(path.join(cwd, "docs", "HEAD"))).toBe("ok\n");
+          yield* workspaceFileSystem.writeFile({ cwd, relativePath: "HEAD", contents: "ok\n" });
+          expect(yield* fileSystem.readFileString(path.join(cwd, "HEAD"))).toBe("ok\n");
+        }),
+      );
+
+      it.effect("writes ordinary files, including ones that merely mention git", () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+
+          for (const relativePath of [
+            "package.json",
+            ".husky/pre-commit",
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            "docs/.gitkeep",
+          ]) {
+            yield* workspaceFileSystem.writeFile({ cwd, relativePath, contents: "ok\n" }, denied);
+            expect(yield* fileSystem.readFileString(path.join(cwd, relativePath))).toBe("ok\n");
+          }
+        }),
+      );
+
+      it.effect.skipIf(!symlinksSupported)(
+        "refuses a symlink inside the workspace that points into git metadata",
+        () =>
+          Effect.gen(function* () {
+            const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const cwd = yield* makeTempDir;
+            yield* fileSystem.makeDirectory(path.join(cwd, ".git", "hooks"), { recursive: true });
+            yield* fileSystem.symlink(path.join(cwd, ".git", "hooks"), path.join(cwd, "hooks"));
+            yield* fileSystem.writeFileString(path.join(cwd, ".git", "config"), "[core]\n");
+            yield* fileSystem.symlink(path.join(cwd, ".git", "config"), path.join(cwd, "cfg"));
+
+            for (const relativePath of ["hooks/pre-commit", "cfg"]) {
+              const error = yield* workspaceFileSystem
+                .writeFile({ cwd, relativePath, contents: "evil" }, denied)
+                .pipe(Effect.flip);
+              expect(error._tag).toBe("WorkspacePathOutsideRootError");
+            }
+            expect(yield* fileSystem.exists(path.join(cwd, ".git", "hooks", "pre-commit"))).toBe(
+              false,
+            );
+            expect(yield* fileSystem.readFileString(path.join(cwd, ".git", "config"))).toBe(
+              "[core]\n",
+            );
+          }),
+      );
+
+      it.effect.skipIf(!symlinksSupported)(
+        "still refuses a symlink that leaves the workspace",
+        () =>
+          Effect.gen(function* () {
+            const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const cwd = yield* makeTempDir;
+            const outsideDir = yield* makeTempDir;
+            yield* fileSystem.symlink(outsideDir, path.join(cwd, "outside-link"));
+
+            const error = yield* workspaceFileSystem
+              .writeFile({ cwd, relativePath: "outside-link/note.md", contents: "x" }, denied)
+              .pipe(Effect.flip);
+            expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+            expect(yield* fileSystem.exists(path.join(outsideDir, "note.md"))).toBe(false);
+          }),
+      );
+
+      it.effect("leaves a write without the option exactly as it was", () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: ".git/hooks/pre-commit",
+            contents: "owner\n",
+          });
+          expect(
+            yield* fileSystem.readFileString(path.join(cwd, ".git", "hooks", "pre-commit")),
+          ).toBe("owner\n");
+        }),
+      );
+    });
 
     it.effect("writes into a new nested subdirectory of the workspace", () =>
       Effect.gen(function* () {

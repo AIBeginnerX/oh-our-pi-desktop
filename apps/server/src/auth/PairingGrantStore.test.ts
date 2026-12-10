@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
@@ -34,6 +35,15 @@ const makePairingGrantStoreLayer = (
 ) =>
   PairingGrantStore.layer.pipe(
     Layer.provide(SqlitePersistenceMemory),
+    Layer.provide(makeServerConfigLayer(overrides)),
+  );
+
+/** Same store, with the SQL client exposed so a test can write rows the way older servers did. */
+const makePairingGrantStoreSqlLayer = (
+  overrides?: Partial<Pick<ServerConfig.ServerConfig["Service"], "desktopBootstrapToken">>,
+) =>
+  PairingGrantStore.layer.pipe(
+    Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provide(makeServerConfigLayer(overrides)),
   );
 
@@ -70,7 +80,10 @@ it.layer(NodeServices.layer)("PairingGrantStore.layer", (it) => {
   it.effect("issues one-time bootstrap tokens that can only be consumed once", () =>
     Effect.gen(function* () {
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
-      const issued = yield* bootstrapCredentials.issueOneTimeToken({ label: "Julius iPhone" });
+      const issued = yield* bootstrapCredentials.issueOneTimeToken({
+        label: "Julius iPhone",
+        fullAccess: true,
+      });
       const first = yield* bootstrapCredentials.consume(issued.credential);
       const second = yield* Effect.flip(bootstrapCredentials.consume(issued.credential));
 
@@ -82,12 +95,102 @@ it.layer(NodeServices.layer)("PairingGrantStore.layer", (it) => {
         "review:write",
         "relay:read",
       ]);
+      expect(first.runtimeModeCeiling).toBeUndefined();
       expect(first.subject).toBe("one-time-token");
       expect(first.label).toBe("Julius iPhone");
       expect(issued.label).toBe("Julius iPhone");
       expect(second._tag).toBe("UnknownBootstrapCredentialError");
       expect(second.message).toContain("Unknown bootstrap credential");
     }).pipe(Effect.provide(makePairingGrantStoreLayer())),
+  );
+
+  it.effect(
+    "pairs a device with the auto ceiling and no terminal access unless full access is chosen",
+    () =>
+      Effect.gen(function* () {
+        const grants = yield* PairingGrantStore.PairingGrantStore;
+        const standard = [
+          "orchestration:read",
+          "orchestration:operate",
+          "terminal:operate",
+          "review:write",
+          "relay:read",
+        ] as const;
+
+        for (const input of [{}, { fullAccess: false }]) {
+          const issued = yield* grants.issueOneTimeToken(input);
+          const listed = (yield* grants.listActive()).find((link) => link.id === issued.id);
+          const consumed = yield* grants.consume(issued.credential);
+
+          expect(listed?.fullAccess).toBe(false);
+          expect(listed?.scopes).toEqual([
+            "orchestration:read",
+            "orchestration:operate",
+            "review:write",
+            "relay:read",
+          ]);
+          expect(consumed.runtimeModeCeiling).toBe("auto");
+          expect(consumed.scopes).toEqual(listed?.scopes);
+        }
+
+        const full = yield* grants.issueOneTimeToken({ fullAccess: true });
+        const listedFull = (yield* grants.listActive()).find((link) => link.id === full.id);
+        const consumedFull = yield* grants.consume(full.credential);
+        expect(listedFull?.fullAccess).toBe(true);
+        expect(consumedFull.runtimeModeCeiling).toBeUndefined();
+        expect(consumedFull.scopes).toEqual(standard);
+      }).pipe(Effect.provide(makePairingGrantStoreLayer())),
+  );
+
+  it.effect("keeps a narrower requested scope list narrower than the restricted default", () =>
+    Effect.gen(function* () {
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+      const readOnly = yield* grants.issueOneTimeToken({ scopes: ["orchestration:read"] });
+      const consumed = yield* grants.consume(readOnly.credential);
+
+      expect(consumed.scopes).toEqual(["orchestration:read"]);
+      expect(consumed.runtimeModeCeiling).toBe("auto");
+    }).pipe(Effect.provide(makePairingGrantStoreLayer())),
+  );
+
+  it.effect("reads a pairing link stored before the full-access flag existed as restricted", () =>
+    Effect.gen(function* () {
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-01-01T00:00:00.000Z";
+      const later = "2999-01-01T00:00:00.000Z";
+      // The column list is what a pre-flag server wrote; full_access takes its default.
+      yield* sql`
+        INSERT INTO auth_pairing_links (
+          id, credential, method, scopes, subject, label, proof_key_thumbprint,
+          created_at, expires_at, consumed_at, revoked_at
+        )
+        VALUES (
+          ${"legacy-link"}, ${"LEGACYCREDENTIAL"}, ${"one-time-token"},
+          ${'["orchestration:read","orchestration:operate","terminal:operate"]'},
+          ${"one-time-token"}, NULL, NULL, ${now}, ${later}, NULL, NULL
+        )
+      `;
+
+      const listed = (yield* grants.listActive()).find((link) => link.id === "legacy-link");
+      const consumed = yield* grants.consume("LEGACYCREDENTIAL");
+
+      expect(listed?.fullAccess).toBe(false);
+      expect(listed?.scopes).toEqual(["orchestration:read", "orchestration:operate"]);
+      expect(consumed.runtimeModeCeiling).toBe("auto");
+      expect(consumed.scopes).toEqual(["orchestration:read", "orchestration:operate"]);
+    }).pipe(Effect.provide(makePairingGrantStoreSqlLayer())),
+  );
+
+  it.effect("never limits the desktop bootstrap grant", () =>
+    Effect.gen(function* () {
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+      const grant = yield* grants.consume("desktop-seed");
+
+      expect(grant.method).toBe("desktop-bootstrap");
+      expect(grant.runtimeModeCeiling).toBeUndefined();
+      expect(grant.scopes).toContain("terminal:operate");
+    }).pipe(Effect.provide(makePairingGrantStoreLayer({ desktopBootstrapToken: "desktop-seed" }))),
   );
 
   it.effect("atomically consumes a one-time token when multiple requests race", () =>

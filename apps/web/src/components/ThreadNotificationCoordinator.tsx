@@ -16,6 +16,9 @@ import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { t } from "../i18n";
 import { useEnvironments } from "../state/environments";
 import { environmentShell } from "../state/shell";
+import { useEnvironmentAccessTier } from "../state/session";
+import { useEnvironmentThreadProposals } from "../state/threadProposals";
+import { newProposalAlerts, proposalAlertCopy } from "./chat/threadProposals.logic";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
@@ -266,6 +269,27 @@ function EnvironmentNotifications({
     }
     previous.current = next;
   }, [deliverAlert, shell]);
+
+  // A suggestion from another device alerts like any other need for the person's attention, but
+  // says only which device sent it, never what it wrote.
+  const accessTier = useEnvironmentAccessTier(environmentId);
+  const proposals = useEnvironmentThreadProposals(environmentId);
+  const seenProposals = useRef<ReadonlySet<string> | null>(null);
+  useEffect(() => {
+    const next = newProposalAlerts(seenProposals.current, proposals, accessTier);
+    seenProposals.current = next.seen;
+    for (const proposal of next.alerts) {
+      const copy = proposalAlertCopy(proposal);
+      deliverAlert({
+        title: t(copy.title),
+        description: t(copy.description, copy.values),
+        toastType: "warning",
+        icon: <MessageCircleQuestionIcon aria-hidden className="size-4 text-info-foreground" />,
+        sound: "input",
+        threadId: proposal.threadId,
+      });
+    }
+  }, [accessTier, deliverAlert, proposals]);
 
   // The no-activity alert works from the passage of time, not from an event: a
   // quiet running thread only pushes shell updates about twice a minute. So it

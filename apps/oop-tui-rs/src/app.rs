@@ -381,7 +381,9 @@ pub struct App {
     /// (the server may not echo a mode change to this stream before the next turn).
     runtime_intent: Option<String>,
     pub(crate) interaction_intent: Option<String>,
-    draft_runtime_mode: String,
+    /// A mode picked (`/mode`, `--mode`) before the conversation exists; without one, a new
+    /// conversation takes the server's default (`default_runtime_mode`).
+    draft_runtime_mode: Option<String>,
     draft_interaction_mode: String,
     /// The crew picked on a conversation not started yet; it goes out with the first message.
     pub(crate) draft_crew: Option<Value>,
@@ -522,7 +524,7 @@ impl App {
             model_override: None,
             runtime_intent: None,
             interaction_intent: None,
-            draft_runtime_mode: "full-access".into(),
+            draft_runtime_mode: None,
             draft_interaction_mode: "default".into(),
             draft_crew: None,
             visited: HashMap::new(),
@@ -692,8 +694,23 @@ impl App {
             Active::Thread(_) if !self.conv.thread.runtime_mode.is_empty() => {
                 self.conv.thread.runtime_mode.clone()
             }
-            _ => self.draft_runtime_mode.clone(),
+            _ => self
+                .draft_runtime_mode
+                .clone()
+                .unwrap_or_else(|| self.default_runtime_mode()),
         }
+    }
+
+    /// The mode a new conversation starts in: the project's own setting, else the server's
+    /// `defaultRuntimeMode`. Until the server's settings arrive, the restrictive `auto`.
+    fn default_runtime_mode(&self) -> String {
+        let settings = &self.config["settings"];
+        self.draft_project
+            .as_deref()
+            .and_then(|id| settings["projectSettingsOverrides"][id]["defaultRuntimeMode"].as_str())
+            .or_else(|| settings["defaultRuntimeMode"].as_str())
+            .unwrap_or("auto")
+            .to_string()
     }
 
     pub fn interaction_mode(&self) -> String {
@@ -1058,7 +1075,7 @@ impl App {
     /// project, or a new one in it; the message goes out as soon as the conversation is open.
     fn run_launch(&mut self, launch: Launch) {
         if let Some(mode) = launch.mode {
-            self.draft_runtime_mode = mode;
+            self.draft_runtime_mode = Some(mode);
         }
         if launch.continue_last
             && let Some(project) = self.cwd_project.clone()

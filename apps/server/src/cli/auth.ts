@@ -11,6 +11,7 @@ import * as References from "effect/References";
 import { Argument, Command, Flag, GlobalFlag } from "effect/unstable/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { resolveViewAndSuggestLink, viewAndSuggestFlag } from "./viewAndSuggest.ts";
 
 import {
   formatIssuedPairingCredential,
@@ -81,35 +82,53 @@ const tokenOnlyFlag = Flag.Boolean("token-only").pipe(
   Flag.withDefault(false),
 );
 
+const fullAccessFlag = Flag.Boolean("full-access").pipe(
+  Flag.withDescription(
+    "Let the paired device run in any runtime mode and use terminals. Without it the link is limited to the auto mode and no terminals.",
+  ),
+  Flag.withDefault(false),
+);
+
 const pairingCreateCommand = Command.make("create", {
   ...authLocationFlags,
   ttl: ttlFlag,
   label: labelFlag,
+  fullAccess: fullAccessFlag,
+  viewAndSuggest: viewAndSuggestFlag,
   baseUrl: baseUrlFlag,
   json: jsonFlag,
 }).pipe(
   Command.withDescription("Issue a new client pairing token."),
   Command.withHandler((flags) =>
-    runWithEnvironmentAuth(
-      flags,
-      (environmentAuth) =>
-        Effect.gen(function* () {
-          const issued = yield* environmentAuth.createPairingLink({
-            scopes: AuthStandardClientScopes,
-            subject: "one-time-token",
-            ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
-            ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
-          });
-          const output = formatIssuedPairingCredential(issued, {
-            json: flags.json,
-            ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value } : {}),
-          });
-          yield* Console.log(output);
-        }),
-      {
-        quietLogs: flags.json,
-      },
-    ),
+    Effect.gen(function* () {
+      // Refuse bad flag combinations before opening the auth runtime.
+      const suggest = flags.viewAndSuggest ? yield* resolveViewAndSuggestLink(flags) : undefined;
+      return yield* runWithEnvironmentAuth(
+        flags,
+        (environmentAuth) =>
+          Effect.gen(function* () {
+            const issued = yield* environmentAuth.createPairingLink({
+              scopes: suggest?.scopes ?? AuthStandardClientScopes,
+              subject: "one-time-token",
+              fullAccess: flags.fullAccess,
+              ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
+              ...(suggest !== undefined
+                ? { label: suggest.label }
+                : Option.isSome(flags.label)
+                  ? { label: flags.label.value }
+                  : {}),
+            });
+            const output = formatIssuedPairingCredential(issued, {
+              json: flags.json,
+              ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value } : {}),
+            });
+            yield* Console.log(output);
+          }),
+        {
+          quietLogs: flags.json,
+        },
+      );
+    }),
   ),
 );
 

@@ -117,13 +117,13 @@ export const make = Effect.gen(function* () {
     yield* Ref.set(connectedRef, false);
   });
 
-  // The relay forwards to the backend, so it only runs while the backend accepts paired network
-  // clients; in local-only mode pairing tokens are refused anyway.
+  // The relay forwards to the loopback backend, so it only runs while the backend accepts paired
+  // remote clients; in local-only mode pairing tokens are refused anyway.
   const startTunnel = (settings: DesktopAppSettings.DesktopSettings) =>
     Effect.gen(function* () {
       yield* stopTunnel;
       const document = yield* Ref.get(documentRef);
-      if (document.url === null || settings.serverExposureMode !== "network-accessible") return;
+      if (document.url === null || settings.serverExposureMode === "local-only") return;
       const tunnel = startRemoteRelayTunnel({
         relayUrl: document.url,
         secret: document.secret,

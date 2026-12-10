@@ -13,6 +13,8 @@ const REASONS = [
   "drive-folder-unavailable",
   "manifest-invalid",
   "manifest-unsupported",
+  "feed-signature-missing",
+  "feed-signature-invalid",
   "version-unknown",
   "package-mismatch",
   "source-timeout",
@@ -39,6 +41,10 @@ const MESSAGES: Record<(typeof REASONS)[number], string> = {
   "manifest-invalid":
     "The update manifest in the local update folder is invalid. Rebuild the update package.",
   "manifest-unsupported": "The update in the local update folder is not built for this Mac.",
+  "feed-signature-missing":
+    "The update manifest in the local update folder has no publisher signature. Publish it with the feed signing key.",
+  "feed-signature-invalid":
+    "The update manifest in the local update folder is not signed by the trusted OOP publisher and was rejected.",
   "version-unknown": "This app's version cannot be compared with the local update.",
   "package-mismatch":
     "The update package does not match its manifest. Rebuild the update package and check again.",

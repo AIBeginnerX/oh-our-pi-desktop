@@ -78,6 +78,8 @@ import { buildPhysicalToLogicalProjectKeyMap } from "~/sidebarProjectGrouping";
 import { useProjects, useServerConfigs } from "~/state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { useEnvironmentQuery } from "~/state/query";
+import { useEnvironmentAccessTier } from "~/state/session";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import {
   pullRequestEnvironment,
@@ -869,6 +871,10 @@ export function PullRequestDetailPanel({
     appliedForcedToken.current = forcedRefreshToken;
     void refreshFromHost();
   }, [forcedRefreshToken, refreshFromHost]);
+  // Every control below that writes to the host or starts work on the computer needs operate scope
+  // on this pull request's environment. While the session is still loading this reads as true, so
+  // a device that can operate never sees the controls come and go.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
   const runAction = useAtomCommand(pullRequestEnvironment.runAction, { reportFailure: false });
   const postComment = useAtomCommand(pullRequestEnvironment.comment, { reportFailure: false });
   // Which action is in flight, not merely that one is: every control here is disabled while any
@@ -1069,6 +1075,9 @@ export function PullRequestDetailPanel({
   };
 
   const attachTarget = composerDraftTarget ?? null;
+  // A question or a finding handed to the composer beside a thread is a local draft edit and works
+  // for a suggesting device too; opening a thread or a checkout is a server command.
+  const canStartTasks = canOperate || attachTarget !== null;
   const handoffLabels = pullRequestHandoffLabels(attachTarget !== null);
 
   const writeTaskToComposer = (target: ScopedThreadRef | DraftId, task: ThreadTask) => {
@@ -1437,7 +1446,10 @@ export function PullRequestDetailPanel({
     detail?.state === "open" ? (detail.workflowApprovalsRequired ?? 0) : 0;
   // Out of date with the base, and still cleanly mergeable — the one pairing an update button
   // exists for. Null everywhere else, including hosts that cannot compare at all.
-  const freshness = detail === null ? null : resolveBaseFreshness(detail);
+  const baseFreshness = detail === null ? null : resolveBaseFreshness(detail);
+  // Without operate scope the warning stays as news and offers no way to update the branch.
+  const freshness =
+    baseFreshness !== null && !canOperate ? { ...baseFreshness, methods: [] } : baseFreshness;
   // A host that cannot produce a patch has no Code tab to open. While detail is loading the ghost
   // uses this optimistic tab set to reserve the same chrome; a host without a patch removes Code
   // when its capabilities arrive.
@@ -1454,6 +1466,7 @@ export function PullRequestDetailPanel({
   // whether this account may. A reader with read access on someone else's project sees the pull
   // request and none of the buttons that would only ever be refused.
   const can = (action: PullRequestAction) =>
+    canOperate &&
     detail?.capabilities.actions.includes(action) === true &&
     detail.viewerPermissions.actions.includes(action);
   const detailChecksState = detail ? pullRequestChecksState(detail.checks) : null;
@@ -1539,7 +1552,7 @@ export function PullRequestDetailPanel({
       : 0;
 
   const checkoutControl =
-    context === "page" ? (
+    context === "page" && canOperate ? (
       <Menu>
         <Tooltip>
           <TooltipTrigger
@@ -1595,7 +1608,7 @@ export function PullRequestDetailPanel({
       </Menu>
     ) : null;
 
-  const resolveConflictsControl = (
+  const resolveConflictsControl = !canStartTasks ? null : (
     <Tooltip>
       <TooltipTrigger
         render={
@@ -1837,6 +1850,7 @@ export function PullRequestDetailPanel({
                   canRebase={
                     nativeStackQuery.isFresh &&
                     supportsStackActions &&
+                    canOperate &&
                     detail.viewerPermissions.stackRebase === true
                   }
                   onActed={() => {
@@ -2033,31 +2047,35 @@ export function PullRequestDetailPanel({
                     <RefreshIcon size="sm" refreshing={refreshing} />
                     Refresh
                   </MenuItem>
-                  <MenuItem disabled={handoff !== null} onClick={askAboutPullRequest}>
-                    <MessageCircleQuestionIcon className="mt-1 size-3.5 shrink-0 self-start" />
-                    <span className="flex min-w-0 flex-col">
-                      <span>{handoff === "ask" ? "Opening..." : "Ask a question"}</span>
-                      <span className="text-xs text-muted-foreground">
-                        {attachTarget !== null
-                          ? "Adds the pull request to this thread's composer."
-                          : "Opens a thread that knows which pull request you mean."}
-                      </span>
-                    </span>
-                  </MenuItem>
-                  <MenuItem disabled={handoff !== null} onClick={explainPullRequest}>
-                    <BookOpenIcon className="mt-1 size-3.5 shrink-0 self-start" />
-                    <span className="flex min-w-0 flex-col">
-                      <span>{handoff === "explain" ? "Opening..." : "Explain this PR"}</span>
-                      <span className="text-xs text-muted-foreground">
-                        A walk through the diff and what to read closely.
-                      </span>
-                    </span>
-                  </MenuItem>
-                  <MenuItem disabled={handoff !== null} onClick={startFixFindings}>
-                    <HammerIcon className="size-3.5" />
-                    {handoff === "findings" ? "Preparing..." : handoffLabels.fixFindings}
-                  </MenuItem>
-                  {pickableEnvironments.length > 0 ? (
+                  {canStartTasks ? (
+                    <>
+                      <MenuItem disabled={handoff !== null} onClick={askAboutPullRequest}>
+                        <MessageCircleQuestionIcon className="mt-1 size-3.5 shrink-0 self-start" />
+                        <span className="flex min-w-0 flex-col">
+                          <span>{handoff === "ask" ? "Opening..." : "Ask a question"}</span>
+                          <span className="text-xs text-muted-foreground">
+                            {attachTarget !== null
+                              ? "Adds the pull request to this thread's composer."
+                              : "Opens a thread that knows which pull request you mean."}
+                          </span>
+                        </span>
+                      </MenuItem>
+                      <MenuItem disabled={handoff !== null} onClick={explainPullRequest}>
+                        <BookOpenIcon className="mt-1 size-3.5 shrink-0 self-start" />
+                        <span className="flex min-w-0 flex-col">
+                          <span>{handoff === "explain" ? "Opening..." : "Explain this PR"}</span>
+                          <span className="text-xs text-muted-foreground">
+                            A walk through the diff and what to read closely.
+                          </span>
+                        </span>
+                      </MenuItem>
+                      <MenuItem disabled={handoff !== null} onClick={startFixFindings}>
+                        <HammerIcon className="size-3.5" />
+                        {handoff === "findings" ? "Preparing..." : handoffLabels.fixFindings}
+                      </MenuItem>
+                    </>
+                  ) : null}
+                  {canOperate && pickableEnvironments.length > 0 ? (
                     <ActOnEnvironmentPicker
                       environments={pickableEnvironments}
                       value={actingEnvironmentId}
@@ -2378,7 +2396,7 @@ export function PullRequestDetailPanel({
                       />
                       <TooltipPopup side="top">{detail.title}</TooltipPopup>
                     </Tooltip>
-                    {canEditPullRequestChangeRequest(detail) ? (
+                    {canOperate && canEditPullRequestChangeRequest(detail) ? (
                       <PullRequestEditButton
                         aria-label="Edit title"
                         onClick={() => setTitleScope({ pullRequestKey, text: detail.title })}
@@ -2732,7 +2750,7 @@ export function PullRequestDetailPanel({
                   pendingFinding={handoff}
                   fixFindingLabel={handoffLabels.fixFinding}
                   fixCheckLabel={handoffLabels.fixCheck}
-                  onFixFinding={startFixFinding}
+                  {...(canStartTasks ? { onFixFinding: startFixFinding } : {})}
                   onRefresh={refreshDetail}
                   onRefreshChecks={refreshFromHost}
                 />
@@ -2764,7 +2782,7 @@ export function PullRequestDetailPanel({
               <div className={cn("absolute inset-0", tab !== "code" && "invisible")}>
                 <Suspense fallback={<DiffPanelLoadingState label="Loading pull request diff..." />}>
                   <PullRequestCodeTab
-                    onAddToAgentSelection={addSelectionToAgent}
+                    {...(canStartTasks ? { onAddToAgentSelection: addSelectionToAgent } : {})}
                     environmentId={environmentId}
                     reference={reference}
                     detail={detail}
@@ -2772,7 +2790,7 @@ export function PullRequestDetailPanel({
                     onSelectedCommitChange={selectCodeCommit}
                     pendingFinding={handoff}
                     fixFindingLabel={handoffLabels.fixFinding}
-                    onFixFinding={startFixFinding}
+                    {...(canStartTasks ? { onFixFinding: startFixFinding } : {})}
                     onRefresh={refreshDetail}
                     refreshToken={codeRefreshToken}
                   />
@@ -2784,7 +2802,7 @@ export function PullRequestDetailPanel({
       </div>
 
       {/* Float over the content; do not reserve a footer or padding in the PR tabs. */}
-      {detail ? (
+      {detail && canOperate ? (
         <div className="absolute right-4 bottom-3 z-20">
           <PullRequestComposer
             key={JSON.stringify([

@@ -54,7 +54,7 @@ import {
   shouldShowResourceMonitorRetry,
   visibleResourceTelemetryProcesses,
 } from "./ResourceTelemetryDiagnostics.logic";
-import { SettingsSection, useRelativeTimeTick } from "./settingsLayout";
+import { SettingsSection, useRelativeTimeTick, useSettingsViewOnly } from "./settingsLayout";
 
 const HISTORY_WINDOWS = [
   { label: "5m", windowMs: 5 * 60_000, bucketMs: 15_000 },
@@ -823,6 +823,8 @@ export function ResourceTelemetryDiagnostics({
     HISTORY_WINDOWS.find((option) => option.windowMs === windowMs) ?? HISTORY_WINDOWS[1];
   const telemetry = useResourceTelemetry(environmentId);
   const retryTelemetry = telemetry.retry;
+  // Restarting the monitor needs operate scope.
+  const viewOnly = useSettingsViewOnly();
   const history = useResourceTelemetryHistory(
     {
       windowMs: selectedWindow.windowMs,
@@ -1083,7 +1085,7 @@ export function ResourceTelemetryDiagnostics({
         title="Host & collection"
         icon={<GaugeIcon className="size-4 text-muted-foreground" />}
         headerAction={
-          collectorNeedsRetry ? (
+          collectorNeedsRetry && !viewOnly ? (
             <Button size="xs" variant="outline" disabled={isRetrying} onClick={retryCollector}>
               <RefreshIcon size="xs" refreshing={isRetrying} />
               Retry monitor

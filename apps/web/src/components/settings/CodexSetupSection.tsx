@@ -1035,7 +1035,15 @@ export function CodexManagedRuntimeFields({
               aria-label="Codex binary path"
               value={executablePath}
               title={executablePath}
-              placeholder={installation.error ? "Could not read runtime path" : "Not installed"}
+              placeholder={
+                installation.error
+                  ? "Could not read runtime path"
+                  : installation.data?.installedVersion != null
+                    ? installation.data.source === "local"
+                      ? "Using your installed Codex"
+                      : "Managed by OOP"
+                    : "Not installed"
+              }
               disabled
             />
           </div>

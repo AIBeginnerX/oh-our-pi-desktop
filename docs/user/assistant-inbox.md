@@ -31,7 +31,9 @@ environment:
 - `command` uses absolute paths. OOP runs it with a minimal environment and
   stops it after 25 seconds.
 - `autoWake` lets a reply start a new turn in the thread that delegated the
-  errand. It can only be changed in this file.
+  errand, only when that thread is in approval-required mode. In other modes,
+  or with `autoWake` off, the reply waits in the inbox and the thread shows an
+  approval card (see below). It can only be changed in this file.
 - Restart OOP after editing the file. Without the file the feature stays off
   and nothing is shown.
 
@@ -66,10 +68,58 @@ means OOP could not confirm the message arrived; check the conversation before
 sending it again. **Also sent from the app** means someone wrote in the
 service's own app during the errand, so the thread is not woken automatically.
 
+## When a reply arrives
+
+- A thread in approval-required mode whose connector has `autoWake` on is woken
+  automatically: the agent is told a reply came and reads it with
+  `assistant_check`.
+- Any other thread (another mode, or `autoWake` off) shows an **Assistant
+  reply** card. Nothing reaches the agent until a session that can operate
+  approves the card; the agent then reads the reply and continues with the
+  thread's own permissions. The agent reads only the replies that have arrived
+  so far; a reply that arrives later needs your approval again, and if one
+  arrives while you approve, the approval is refused and the card shows the new
+  reply. The card does not show the reply: open **View in inbox** to read it
+  first. Rejecting the card leaves the reply in the inbox; a later reply raises a
+  new card.
+- A card is not raised while the assistant is asking you to choose (answer
+  that in the inbox panel), or for progress updates. It disappears if the agent
+  reads the reply some other way, the errand ends, or the thread is archived.
+
+Only sessions that can operate see these cards.
+
+## Assistant room
+
+Open **Assistant room** from the current thread's right-panel add menu.
+Choose an assistant account to see its conversation alongside messages you
+send from the room to coding threads in the same project and their replies.
+Use **Assistant inbox** to answer cards.
+
+Click **Forward** on a reply to attach it as a quote. Choose the assistant or
+a project thread in **Send to**, write your message, and send it yourself.
+Coding threads receive assistant replies as reference material. To send a
+coding thread's reply, choose an assistant as the recipient. Remove the quote
+to send your message to a coding thread.
+
+Without a quote, you can pick up to three recipients, at most one of them an
+assistant, and send the same message to all of them. Turn on **Auto review
+once** to have each answer shared with the other recipients for one review
+round. Only Codex threads in approval-required mode take part in the review;
+other recipients answer once. A discussion stops after five minutes or six
+messages, and you can stop it from the room at any time. A recipient that is
+busy, asks for approval, or loses its session is left out, and the room shows
+why. While a discussion uses an assistant account, the inbox cannot send to
+that account.
+
 ## Safety
 
-- Replies are treated as untrusted text. Agents see them only as tool results.
-- Agents can answer only simple choice questions. Payment, call, and send
+- Assistant replies are untrusted text.
+- Agents cannot answer the assistant's cards. Choices, payment, call, and send
   confirmations, one-time codes, and sign-ins are for you, in the panel or the
   service's app.
-- A turn that was started by an assistant reply cannot send a new errand.
+- A turn that was started by an assistant reply or from the assistant room
+  cannot send a new errand, send messages to other threads, or delegate tasks.
+- **Forward** refuses a reply that contains text an agent could read as a
+  command (a `$skill` or an `@file`), and drops characters you cannot see
+  from what it forwards. When the target thread can run without approval, the
+  room warns you before you send.

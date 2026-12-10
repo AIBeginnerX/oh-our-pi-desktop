@@ -1,12 +1,15 @@
 import * as NodeCrypto from "node:crypto";
-import type {
-  AssistantInboxAnswerInput,
-  AssistantInboxCard,
-  AssistantInboxEntry,
-  AssistantInboxLoginFinishInput,
-  AssistantInboxLoginStartInput,
-  AssistantInboxSubscribeInput,
-  AssistantInboxUpdate,
+import {
+  ASSISTANT_ROOM_QUOTE_LABEL_LIMIT,
+  ASSISTANT_ROOM_QUOTE_TEXT_LIMIT,
+  type AssistantInboxAnswerInput,
+  type AssistantInboxCard,
+  type AssistantInboxEntry,
+  type AssistantInboxLoginFinishInput,
+  type AssistantInboxLoginStartInput,
+  type AssistantInboxSubscribeInput,
+  type AssistantInboxUpdate,
+  type AssistantRoomQuoteReference,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -18,6 +21,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 
 import {
   type Connector,
@@ -34,7 +38,6 @@ import {
   Head,
   isReply,
   LedgerEntry,
-  Numbered,
   openCardNumbers,
   Page,
   SendResult,
@@ -78,7 +81,6 @@ const maxOpenCards = 8;
 const responseBytes = 256 * 1024;
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isAccountId = Schema.is(AccountId);
-const isNumbered = Schema.is(Numbered);
 const isSequence = Schema.is(Sequence);
 const jsonSize = (value: unknown) => Buffer.byteLength(encodeJson(value)) + 1;
 
@@ -130,6 +132,30 @@ const settledMixed = (exchange: Exchange) =>
   exchange.quiet === 1 &&
   exchange.has_reply === 1 &&
   openCardNumbers(exchange).length === 0;
+
+export type RoomExchangeOutcome =
+  | { reason: string }
+  | { text: string; generation: number; replyN: number };
+
+const roomReason = (error: string | null) => {
+  switch (error) {
+    case "assistant_needs_input":
+      return "assistant-needs-input";
+    case "connector_generation_changed":
+      return "generation-changed";
+    case "connector_ledger_gap":
+      return "ledger-gap";
+    case "login_required":
+    case "relogin_required":
+      return "login-required";
+    case "send_interrupted":
+      return "send-unknown";
+    case "room_send_failed":
+      return "dispatch-rejected";
+    default:
+      return undefined;
+  }
+};
 
 export const make = Effect.fnUntraced(function* (
   connectors: ReadonlyArray<Connector>,
@@ -197,17 +223,37 @@ export const make = Effect.fnUntraced(function* (
     exchange ? PubSub.publish(events, exchange).pipe(Effect.asVoid) : Effect.void;
 
   const setError = Effect.fnUntraced(function* (exchange: Exchange, code: string) {
+    if (exchange.room_delivery_id && roomReason(exchange.error)) return;
     if (exchange.error !== code) yield* publish(yield* repo.update({ ...exchange, error: code }));
   });
 
   const poll = Effect.fnUntraced(function* (exchange: Exchange, knownHead?: number) {
+    if (
+      exchange.room_delivery_id &&
+      (exchange.status === "send_unknown" ||
+        exchange.status === "mixed" ||
+        exchange.status === "needs_input" ||
+        roomReason(exchange.error))
+    )
+      return;
     if (exchange.status === "send_unknown" && exchange.base_n === null) {
-      yield* repo.update({ ...exchange, status: "failed", error: "send_interrupted" });
+      yield* repo.update({
+        ...exchange,
+        status: "failed",
+        error: "send_interrupted",
+      });
       return;
     }
     const { connectorId, account } = splitKey(exchange.account_key);
     const connector = byId.get(connectorId);
     if (!connector) return yield* inboxError("connector_unavailable");
+    if (exchange.room_delivery_id) {
+      const listing = yield* call(connector, { command: "accounts", account }, AccountList);
+      const current = listing.accounts.find(({ id }) => id === account);
+      if (current && current.generation !== exchange.generation)
+        return yield* inboxError("connector_generation_changed");
+      if (!current?.loggedIn) return yield* inboxError("login_required");
+    }
     const head = knownHead ?? (yield* call(connector, { command: "poll", account }, Head)).head;
     const cursor = yield* repo.cursor(exchange.account_key);
     let consumed = Math.max(cursor?.consumed_n ?? 0, exchange.base_n ?? 0);
@@ -222,12 +268,21 @@ export const make = Effect.fnUntraced(function* (
       if (!last) return yield* inboxError("connector_ledger_gap", true, true);
       current = applyLedger(current, entries, own);
       consumed = last.n;
+      if (current.room_delivery_id && (current.status === "mixed" || roomReason(current.error)))
+        break;
     }
     if (current.sent_n === null) {
       // Only settle after reading through the head. A later page could contain the send.
       if (current.status === "send_unknown")
         current = { ...current, status: "failed", error: current.error ?? "send_interrupted" };
       else if (settledMixed(current)) current = { ...current, status: "done", error: null };
+    }
+    if (
+      !current.room_delivery_id &&
+      current.status === "replied" &&
+      current.delivered_n >= current.last_reply_n
+    ) {
+      current = { ...current, status: "done" };
     }
     if (consumed > (cursor?.consumed_n ?? 0)) {
       yield* repo.transaction(
@@ -251,12 +306,20 @@ export const make = Effect.fnUntraced(function* (
     if (result._tag === "Failure") {
       const error = result.failure;
       if (error._tag !== "AssistantInboxError") return yield* error;
+      if (current.room_delivery_id && roomReason(error.code)) {
+        yield* setError(current, error.code);
+        return { stop: true, retry: false };
+      }
       const stop =
         (!error.retryable && blockingErrors.has(error.code)) ||
         error.code === "connector_unavailable";
       if (stop) paused.set(exchange.account_key, error.code);
       yield* setError(current, error.code);
       return { stop, retry: true };
+    }
+    if (current.room_delivery_id && roomReason(current.error)) {
+      if (current.error !== exchange.error) yield* publish(current);
+      return { stop: true, retry: false };
     }
     if (current.error) yield* publish(yield* repo.update({ ...current, error: null }));
     else if (current.status !== exchange.status || current.last_reply_n !== exchange.last_reply_n)
@@ -363,34 +426,25 @@ export const make = Effect.fnUntraced(function* (
     return lists.flat();
   });
 
-  const send = Effect.fn("AssistantInbox.send")(function* (input: {
-    readonly threadId: string;
-    readonly account?: string;
-    readonly text: string;
-  }) {
+  const sendToAccount = Effect.fnUntraced(function* (
+    input: { threadId: string; text: string },
+    accountKey: string,
+    connector: Connector,
+    account: string,
+    room?: { id: string; canSend: Effect.Effect<boolean, SqlError> },
+  ) {
     if (!input.text.trim() || Buffer.byteLength(input.text) > 32_768)
       return yield* inboxError("invalid_text");
-    const accounts = yield* listAccounts();
-    const defaults = accounts.filter((account) => account.isDefault);
-    const selected =
-      input.account !== undefined
-        ? accounts.find((account) => account.accountKey === input.account)
-        : accounts.length === 1
-          ? accounts[0]
-          : defaults.length === 1
-            ? defaults[0]
-            : undefined;
-    if (!selected)
-      return yield* inboxError(
-        input.account !== undefined ? "account_not_found" : "account_required",
-      );
-    const { id: account, accountKey, connectorId } = selected;
-    const connector = byId.get(connectorId)!;
 
     return yield* serial(
       accountKey,
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          if (room) {
+            const saved = yield* repo.load(room.id);
+            if (saved) return { exchangeId: saved.id, status: saved.status };
+            if (!(yield* room.canSend)) return yield* inboxError("exchange_closed");
+          }
           const existing = yield* repo.loadActive(accountKey);
           if (existing) {
             const wasPaused = paused.delete(accountKey);
@@ -402,18 +456,27 @@ export const make = Effect.fnUntraced(function* (
           const currentAccount = listing.accounts.find(({ id }) => id === account);
           if (!currentAccount?.loggedIn) return yield* inboxError("login_required");
           const { generation } = currentAccount;
-          const exchange = yield* repo.reserve({
-            id: NodeCrypto.randomUUID(),
+          const reserve = repo.reserve({
+            id: room?.id ?? NodeCrypto.randomUUID(),
             threadId: input.threadId,
             accountKey,
             generation,
+            ...(room ? { roomDeliveryId: room.id } : {}),
           });
+          const exchange = yield* room
+            ? repo.transaction(
+                Effect.gen(function* () {
+                  if (!(yield* room.canSend)) return yield* inboxError("exchange_closed");
+                  return yield* reserve;
+                }),
+              )
+            : reserve;
           if (!exchange) return yield* inboxError("account_busy");
           yield* publish(exchange);
           const prepare = Effect.gen(function* () {
             const { head } = yield* call(connector, { command: "poll", account }, Head);
             const cursor = yield* repo.cursor(accountKey);
-            let after = cursor?.consumed_n ?? 0;
+            let after = cursor?.generation === generation ? cursor.consumed_n : 0;
             if (after > head) return yield* inboxError("connector_ledger_gap", true, true);
             while (after < head) {
               const page = yield* read(connector, account, after);
@@ -435,7 +498,11 @@ export const make = Effect.fnUntraced(function* (
             restore(prepare).pipe(
               Effect.onInterrupt(() =>
                 repo
-                  .update({ ...exchange, status: "failed", error: "send_interrupted" })
+                  .update({
+                    ...exchange,
+                    status: room ? "send_unknown" : "failed",
+                    error: "send_interrupted",
+                  })
                   .pipe(Effect.flatMap(publish), Effect.ignore),
               ),
             ),
@@ -443,12 +510,19 @@ export const make = Effect.fnUntraced(function* (
           if (primed._tag === "Failure") {
             const error = primed.failure;
             if (error._tag !== "AssistantInboxError") return yield* error;
-            yield* publish(
-              yield* repo.update({ ...exchange, status: "failed", error: error.code }),
-            );
-            return { exchangeId: exchange.id, status: "failed" as const };
+            const saved = yield* repo.update({
+              ...exchange,
+              status: room ? "waiting" : "failed",
+              error: room && !roomReason(error.code) ? "room_send_failed" : error.code,
+            });
+            yield* publish(saved);
+            if (!saved) return yield* inboxError("exchange_closed");
+            return { exchangeId: exchange.id, status: saved.status };
           }
           const prepared = primed.success;
+          if (room && !(yield* room.canSend)) {
+            return yield* inboxError("exchange_closed");
+          }
           const sent = yield* Effect.result(
             restore(
               call(connector, { command: "send", account, text: input.text }, SendResult),
@@ -476,14 +550,18 @@ export const make = Effect.fnUntraced(function* (
             Effect.gen(function* () {
               const updated = yield* repo.update({
                 ...prepared,
-                status,
+                status: room && status === "failed" ? "waiting" : status,
                 sent_n: outcome?.sentN ?? null,
                 error:
-                  sent._tag === "Failure"
-                    ? sent.failure.code
-                    : status === "failed"
-                      ? "send_rejected"
-                      : null,
+                  room && status === "failed"
+                    ? sent._tag === "Failure" && roomReason(sent.failure.code)
+                      ? sent.failure.code
+                      : "room_send_failed"
+                    : sent._tag === "Failure"
+                      ? sent.failure.code
+                      : status === "failed"
+                        ? "send_rejected"
+                        : null,
               });
               if (updated && outcome?.sentN != null)
                 yield* repo.recordOwnSend(updated, outcome.sentN);
@@ -499,9 +577,151 @@ export const make = Effect.fnUntraced(function* (
     );
   });
 
+  const send = Effect.fn("AssistantInbox.send")(function* (input: {
+    readonly threadId: string;
+    readonly account?: string;
+    readonly text: string;
+  }) {
+    if (!input.text.trim() || Buffer.byteLength(input.text) > 32_768)
+      return yield* inboxError("invalid_text");
+    const accounts = yield* listAccounts();
+    const defaults = accounts.filter((account) => account.isDefault);
+    const selected =
+      input.account !== undefined
+        ? accounts.find((account) => account.accountKey === input.account)
+        : accounts.length === 1
+          ? accounts[0]
+          : defaults.length === 1
+            ? defaults[0]
+            : undefined;
+    if (!selected)
+      return yield* inboxError(
+        input.account !== undefined ? "account_not_found" : "account_required",
+      );
+    return yield* sendToAccount(
+      input,
+      selected.accountKey,
+      byId.get(selected.connectorId)!,
+      selected.id,
+    );
+  });
+
+  const sendRoom = Effect.fnUntraced(function* (input: {
+    threadId: string;
+    accountKey: string;
+    text: string;
+    id: string;
+    canSend: Effect.Effect<boolean, SqlError>;
+  }) {
+    const existing = yield* repo.load(input.id);
+    if (existing) return { exchangeId: existing.id, status: existing.status };
+    const selection = target(input.accountKey);
+    if (!selection) return yield* inboxError("account_not_found");
+    return yield* sendToAccount(
+      input,
+      input.accountKey,
+      selection.connector,
+      selection.account,
+      input,
+    );
+  });
+
+  const settleRoom = Effect.fnUntraced(function* (
+    id: string,
+    accountKey: string,
+    finish: (outcome: RoomExchangeOutcome) => Effect.Effect<void, SqlError>,
+  ) {
+    yield* serial(
+      accountKey,
+      Effect.gen(function* () {
+        let exchange = yield* repo.load(id);
+        if (!exchange || exchange.room_delivery_id !== id || exchange.account_key !== accountKey)
+          return yield* finish({ reason: "send-unknown" });
+        const settle = (outcome: RoomExchangeOutcome) =>
+          finish(outcome).pipe(Effect.andThen(repo.load(id)), Effect.flatMap(publish));
+        if (exchange.status === "send_unknown" || exchange.status === "sending")
+          return yield* settle({ reason: "send-unknown" });
+        const error = roomReason(exchange.error);
+        if (error) return yield* settle({ reason: error });
+        if (exchange.status === "mixed") return yield* settle({ reason: "mixed" });
+        if (exchange.status === "needs_input")
+          return yield* settle({ reason: "assistant-needs-input" });
+        if (!isActive(exchange.status))
+          return yield* settle({
+            reason: exchange.status === "cancelled" ? "generation-changed" : "dispatch-rejected",
+          });
+        if (exchange.status !== "replied" || exchange.error) return;
+
+        // Recheck the head under the account lock before consuming a quiet reply.
+        yield* refresh(exchange);
+        exchange = yield* repo.load(id);
+        if (
+          !exchange ||
+          !isActive(exchange.status) ||
+          exchange.error ||
+          exchange.status !== "replied" ||
+          exchange.quiet !== 1 ||
+          openCardNumbers(exchange).length !== 0
+        )
+          return;
+        const { sent_n: sentN, generation, last_reply_n: through } = exchange;
+        if (sentN === null) return yield* settle({ reason: "send-unknown" });
+        if (exchange.base_n === null || sentN <= exchange.base_n)
+          return yield* settle({ reason: "ledger-gap" });
+        const own = yield* repo.ownSends(id);
+        if (own.size !== 1 || !own.has(sentN)) return yield* settle({ reason: "mixed" });
+        const selection = target(accountKey);
+        if (!selection) return yield* settle({ reason: "target-unavailable" });
+        const consumed = (yield* repo.cursor(accountKey))?.consumed_n ?? 0;
+        let observedHead = consumed;
+        let after = sentN;
+        let replyN = sentN;
+        const pieces: string[] = [];
+        while (after < through) {
+          const result = yield* Effect.result(read(selection.connector, selection.account, after));
+          if (result._tag === "Failure") {
+            const reason = roomReason(result.failure.code);
+            if (reason) yield* settle({ reason });
+            else yield* setError(exchange, result.failure.code);
+            return;
+          }
+          observedHead = Math.max(observedHead, result.success.head);
+          const entries = result.success.entries.filter((row) => row.n <= through);
+          if (!entries.length) return yield* settle({ reason: "ledger-gap" });
+          for (const row of entries) {
+            if (row.generation !== generation)
+              return yield* settle({ reason: "generation-changed" });
+            if (row.kind === "sent") return yield* settle({ reason: "mixed" });
+            if (row.kind === "reply") {
+              replyN = row.n;
+              if (row.text !== undefined) pieces.push(row.text);
+            }
+            after = row.n;
+          }
+        }
+        if (observedHead > consumed) {
+          yield* refresh(exchange, observedHead);
+          const current = yield* repo.load(id);
+          if (
+            !current ||
+            current.status !== "replied" ||
+            current.error ||
+            current.last_reply_n !== through ||
+            current.quiet !== 1 ||
+            openCardNumbers(current).length !== 0
+          )
+            return;
+        }
+        const text = pieces.join("\n\n");
+        if (!text.trim()) return yield* settle({ reason: "no-final-answer" });
+        yield* settle({ text, generation, replyN });
+      }),
+    );
+  });
+
   const authorized = Effect.fnUntraced(function* ({ exchangeId, threadId }: Access) {
     const exchange = yield* repo.load(exchangeId);
-    if (!exchange || exchange.thread_id !== threadId)
+    if (!exchange || exchange.room_delivery_id || exchange.thread_id !== threadId)
       return yield* inboxError("exchange_not_found");
     return exchange;
   });
@@ -526,7 +746,13 @@ export const make = Effect.fnUntraced(function* (
     return card;
   });
 
-  const replay = Effect.fnUntraced(function* (exchange: Exchange, requestedAfter: number) {
+  const replay = Effect.fnUntraced(function* (
+    exchange: Exchange,
+    requestedAfter: number,
+    replyCap?: number,
+  ) {
+    // Replies after the cap exist but are not this call's to read.
+    const limit = Math.min(exchange.last_reply_n, replyCap ?? exchange.last_reply_n);
     const { connectorId, account } = splitKey(exchange.account_key);
     const connector = byId.get(connectorId);
     if (!connector) return yield* inboxError("connector_unavailable");
@@ -537,7 +763,8 @@ export const make = Effect.fnUntraced(function* (
     let cardBytes = responseBytes;
     let replyBytes = responseBytes;
     const open = openCardNumbers(exchange);
-    for (const cardN of open.slice(0, maxOpenCards)) {
+    const visibleCards = open.filter((cardN) => cardN <= limit);
+    for (const cardN of visibleCards.slice(0, maxOpenCards)) {
       const card = {
         ...(yield* readCard(connector, account, exchange.generation, cardN)),
         state: "open",
@@ -546,10 +773,10 @@ export const make = Effect.fnUntraced(function* (
       if (cardBytes < 0) break;
       cards.push(card);
     }
-    pages: for (let i = 0; after < exchange.last_reply_n && i < replayPages; i++) {
+    pages: for (let i = 0; after < limit && i < replayPages; i++) {
       const page = yield* read(connector, account, after);
       for (const row of page.entries) {
-        if (row.n > exchange.last_reply_n) break pages;
+        if (row.n > limit) break pages;
         if (row.generation === exchange.generation && isReply(row)) {
           const size = jsonSize(row);
           if (size > responseBytes && replies.length === 0) {
@@ -563,19 +790,27 @@ export const make = Effect.fnUntraced(function* (
       }
       if (!page.more) break;
     }
-    const nextAfter = after < exchange.last_reply_n ? after : undefined;
+    const nextAfter = after < limit ? after : undefined;
     return {
       start,
-      through: Math.min(after, exchange.last_reply_n),
+      through: Math.min(after, limit),
       replies,
       cards,
-      more: nextAfter !== undefined || cards.length < open.length,
+      more:
+        nextAfter !== undefined ||
+        cards.length < visibleCards.length ||
+        limit < exchange.last_reply_n,
       ...(nextAfter !== undefined ? { nextAfter } : {}),
     };
   });
 
   const check = Effect.fn("AssistantInbox.check")(function* (
-    input: Access & { readonly waitSeconds?: number; readonly afterN?: number },
+    input: Access & {
+      readonly waitSeconds?: number;
+      readonly afterN?: number;
+      /** A wake turn's bound: replies and cards past this number stay unread. */
+      readonly replyCap?: number;
+    },
   ) {
     const seconds = input.waitSeconds ?? 0;
     const after = input.afterN ?? 0;
@@ -614,7 +849,7 @@ export const make = Effect.fnUntraced(function* (
         return yield* access(
           input,
           Effect.fnUntraced(function* (exchange) {
-            const result = yield* Effect.result(replay(exchange, after));
+            const result = yield* Effect.result(replay(exchange, after, input.replyCap));
             if (result._tag === "Failure") {
               return {
                 status: exchange.status,
@@ -626,9 +861,7 @@ export const make = Effect.fnUntraced(function* (
             }
             const { start, through, ...page } = result.success;
             if (
-              (exchange.status === "replied" ||
-                exchange.status === "needs_input" ||
-                settledMixed(exchange)) &&
+              isActive(exchange.status) &&
               start <= Math.max(exchange.base_n ?? 0, exchange.delivered_n)
             ) {
               const delivered_n = Math.max(exchange.delivered_n, through);
@@ -646,55 +879,6 @@ export const make = Effect.fnUntraced(function* (
               ...page,
               ...(exchange.error ? { accountError: exchange.error } : {}),
             } satisfies CheckResult;
-          }),
-        );
-      }),
-    );
-  });
-
-  const answer = Effect.fn("AssistantInbox.answer")(function* (
-    input: Access & { readonly cardN: number; readonly choice: number },
-  ) {
-    if (!isNumbered(input.cardN) || !isNumbered(input.choice))
-      return yield* inboxError("invalid_choice");
-    return yield* access(
-      input,
-      Effect.fnUntraced(function* (exchange) {
-        if (
-          !isActive(exchange.status) ||
-          exchange.status === "mixed" ||
-          exchange.status === "send_unknown"
-        ) {
-          return yield* inboxError("exchange_not_answerable");
-        }
-        const { connectorId, account } = splitKey(exchange.account_key);
-        const connector = byId.get(connectorId);
-        if (!connector) return yield* inboxError("connector_unavailable");
-        if (paused.has(exchange.account_key))
-          return yield* inboxError(paused.get(exchange.account_key)!);
-        yield* refresh(exchange);
-        const current = yield* authorized(input);
-        if (current.error) return yield* inboxError(current.error);
-        if (current.status !== "needs_input" || !openCardNumbers(current).includes(input.cardN)) {
-          return yield* inboxError("card_not_open");
-        }
-        const card = yield* readCard(connector, account, current.generation, input.cardN);
-        if (card.card_kind !== "choice" || card.multiple)
-          return yield* inboxError("card_requires_human_in_app");
-        if (!card.options?.length || input.choice > card.options.length)
-          return yield* inboxError("invalid_choice");
-
-        return yield* Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
-            const result = yield* restore(
-              call(
-                connector,
-                { command: "answer", account, cardN: input.cardN, choice: input.choice },
-                SendResult,
-              ),
-            );
-            if (result.sentN != null) yield* repo.recordOwnSend(current, result.sentN);
-            return result;
           }),
         );
       }),
@@ -734,6 +918,30 @@ export const make = Effect.fnUntraced(function* (
         return selection
           ? use(selection.connector, selection.account)
           : Effect.fail(inboxError("account_not_found"));
+      }),
+    );
+
+  const readQuote = ({ accountKey, entry }: AssistantRoomQuoteReference) =>
+    withAccount(accountKey, (connector, account) =>
+      Effect.gen(function* () {
+        const { accounts } = yield* call(connector, { command: "accounts", account }, AccountList);
+        const selected = accounts.find(({ id }) => id === account);
+        if (!selected?.loggedIn) return undefined;
+
+        const { entries } = yield* read(connector, account, entry - 1, 1);
+        const row = entries[0];
+        if (
+          !row ||
+          (row.kind !== "reply" && row.kind !== "progress") ||
+          row.answerTo != null ||
+          !row.text?.trim()
+        ) {
+          return undefined;
+        }
+        return {
+          label: selected.label.slice(0, ASSISTANT_ROOM_QUOTE_LABEL_LIMIT),
+          text: row.text.slice(0, ASSISTANT_ROOM_QUOTE_TEXT_LIMIT),
+        };
       }),
     );
 
@@ -789,8 +997,15 @@ export const make = Effect.fnUntraced(function* (
         Math.min(end - after, panelPageSize - (after - start)),
       );
       if (page.entries.length === 0) break;
-      for (const { n, kind, state, text, cardN, answerTo } of page.entries) {
-        let entry = { n, kind, state, text: answerTo == null ? text : undefined, cardN };
+      for (const { n, kind, state, text, cardN, answerTo, observedAt } of page.entries) {
+        let entry = {
+          n,
+          kind,
+          state,
+          text: answerTo == null ? text : undefined,
+          cardN,
+          observedAt,
+        };
         let bytes = jsonSize(entry);
         if (bytes > responseBytes - panelCardBytes - 2048) {
           // Keep the ledger position usable even when a connector supplies a very large body.
@@ -918,6 +1133,7 @@ export const make = Effect.fnUntraced(function* (
     return yield* withAccount(input.accountKey, (connector, account) =>
       Effect.gen(function* () {
         const exchange = yield* repo.loadActive(input.accountKey);
+        if (exchange?.room_delivery_id) return yield* inboxError("account_room_busy");
         const result = yield* unknownAfterRun(
           call(connector, { command: "send", account, text: input.text }, SendResult),
         );
@@ -944,6 +1160,7 @@ export const make = Effect.fnUntraced(function* (
     withAccount(input.accountKey, (connector, account) =>
       Effect.gen(function* () {
         const exchange = yield* repo.loadActive(input.accountKey);
+        if (exchange?.room_delivery_id) return yield* inboxError("account_room_busy");
         const response =
           input.text !== undefined
             ? { text: Redacted.value(input.text) }
@@ -973,6 +1190,7 @@ export const make = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         const current = yield* repo.load(id);
         if (!current) return yield* inboxError("exchange_not_found");
+        if (current.room_delivery_id) return yield* inboxError("account_room_busy");
         const cancelled = yield* cancelExchange(current);
         if (panels.has(current.account_key)) yield* activate(current.account_key);
         return panelExchange(cancelled);
@@ -1038,7 +1256,8 @@ export const make = Effect.fnUntraced(function* (
 
   const cancelActive = Effect.fnUntraced(function* (key: string) {
     const exchange = yield* repo.loadActive(key);
-    if (exchange) yield* cancelExchange(exchange);
+    if (exchange?.room_delivery_id) yield* setError(exchange, "connector_generation_changed");
+    else if (exchange) yield* cancelExchange(exchange);
   });
 
   const disconnect = (key: string, purge?: boolean) =>
@@ -1112,9 +1331,11 @@ export const make = Effect.fnUntraced(function* (
     );
 
   const wakeRepository = {
+    load: repo.load,
     loadActiveExchanges: repo.loadActiveExchanges,
     recordWakeAttempt: repo.recordWakeAttempt,
     markWoken: repo.markWoken,
+    settleWake: repo.settleWake,
     clearBusyWakeAttempt: repo.clearBusyWakeAttempt,
     wakeWasAccepted: repo.wakeWasAccepted,
     wakeLifecycle: repo.wakeLifecycle,
@@ -1130,6 +1351,7 @@ export const make = Effect.fnUntraced(function* (
     enabled: connectors.length > 0,
     subscribe,
     panelAccounts,
+    readQuote,
     panelSend,
     panelAnswer,
     panelCancel,
@@ -1142,11 +1364,22 @@ export const make = Effect.fnUntraced(function* (
     accountLogout: (accountKey: string) => disconnect(accountKey),
     autoWakeEnabled: (accountKey: string) =>
       byId.get(splitKey(accountKey).connectorId)?.autoWake === true,
+    /** The account's display label, for a thread card; the account id when it cannot be read. */
+    accountLabel: (accountKey: string) =>
+      listAccounts().pipe(
+        Effect.map(
+          (accounts) =>
+            accounts.find((account) => account.accountKey === accountKey)?.label ??
+            splitKey(accountKey).account,
+        ),
+        Effect.orElseSucceed(() => splitKey(accountKey).account),
+      ),
     subscribeChanges: PubSub.subscribe(events).pipe(Effect.map(Stream.fromSubscription)),
     listAccounts,
     send,
+    sendRoom,
+    settleRoom,
     check,
-    answer,
     cancel,
     changes: Stream.fromPubSub(events),
     repository: wakeRepository,

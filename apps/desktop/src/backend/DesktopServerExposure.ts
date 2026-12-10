@@ -37,6 +37,8 @@ interface ResolvedDesktopServerExposure {
   readonly localWsUrl: string;
   readonly endpointUrl: string | null;
   readonly advertisedHost: string | null;
+  /** Whether remote devices may pair, directly or through a local proxy. */
+  readonly remotePairing: boolean;
 }
 
 interface DesktopAdvertisedEndpointInput {
@@ -117,6 +119,22 @@ const resolveDesktopServerExposure = (input: {
       localWsUrl,
       endpointUrl: null,
       advertisedHost: null,
+      remotePairing: false,
+    };
+  }
+
+  // Remote devices reach the loopback backend only through a proxy on this
+  // machine (relay tunnel, Tailscale Serve), so nothing listens on the LAN
+  // and no plaintext LAN endpoint is advertised.
+  if (input.mode === "tunnel-only") {
+    return {
+      mode: input.mode,
+      bindHost: DESKTOP_LOOPBACK_HOST,
+      localHttpUrl,
+      localWsUrl,
+      endpointUrl: null,
+      advertisedHost: null,
+      remotePairing: true,
     };
   }
 
@@ -132,6 +150,7 @@ const resolveDesktopServerExposure = (input: {
     localWsUrl,
     endpointUrl: advertisedHost ? `http://${advertisedHost}:${input.port}` : null,
     advertisedHost,
+    remotePairing: true,
   };
 };
 
@@ -257,6 +276,7 @@ export type DesktopServerExposureError = typeof DesktopServerExposureError.Type;
 export interface DesktopServerExposureBackendConfig {
   readonly port: number;
   readonly bindHost: string;
+  readonly remotePairing: boolean;
   readonly httpBaseUrl: URL;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -291,6 +311,7 @@ interface RuntimeState {
   readonly mode: DesktopServerExposureMode;
   readonly port: number;
   readonly bindHost: string;
+  readonly remotePairing: boolean;
   readonly localHttpUrl: string;
   readonly localWsUrl: string;
   readonly httpBaseUrl: URL;
@@ -328,6 +349,7 @@ const toContractState = (state: RuntimeState): DesktopServerExposureState => ({
 const toBackendConfig = (state: RuntimeState): DesktopServerExposureBackendConfig => ({
   port: state.port,
   bindHost: state.bindHost,
+  remotePairing: state.remotePairing,
   httpBaseUrl: state.httpBaseUrl,
   tailscaleServeEnabled: state.tailscaleServeEnabled,
   tailscaleServePort: state.tailscaleServePort,
@@ -340,6 +362,7 @@ const toResolvedExposure = (state: RuntimeState): ResolvedDesktopServerExposure 
   localWsUrl: state.localWsUrl,
   endpointUrl: Option.getOrNull(state.endpointUrl),
   advertisedHost: Option.getOrNull(state.advertisedHost),
+  remotePairing: state.remotePairing,
 });
 
 function runtimeStateFromResolvedExposure(input: {
@@ -353,6 +376,7 @@ function runtimeStateFromResolvedExposure(input: {
     mode: input.exposure.mode,
     port: input.port,
     bindHost: input.exposure.bindHost,
+    remotePairing: input.exposure.remotePairing,
     localHttpUrl: input.exposure.localHttpUrl,
     localWsUrl: input.exposure.localWsUrl,
     httpBaseUrl: new URL(input.exposure.localHttpUrl),
@@ -550,6 +574,9 @@ export const make = Effect.gen(function* () {
       serveEnabled: state.tailscaleServeEnabled,
       servePort: state.tailscaleServePort,
       networkInterfaces: currentNetworkInterfaces,
+      // Tailscale IP endpoints are plaintext HTTP straight to the bind address,
+      // which tunnel-only does not open; only the Serve HTTPS endpoint works.
+      includeIpEndpoints: state.mode !== "tunnel-only",
       readMagicDnsName: cachedReadMagicDnsName,
     }).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),

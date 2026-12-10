@@ -10,6 +10,7 @@ export const Numbered = Sequence.check(Schema.isGreaterThan(0));
 export const LedgerEntry = Schema.Struct({
   n: Numbered,
   generation: Sequence,
+  observedAt: Schema.optional(Schema.Number),
   kind: Schema.Literals([
     "sent",
     "send_result",
@@ -63,7 +64,18 @@ export function applyLedger(
   let { status, has_reply, quiet, last_reply_n } = exchange;
   const open = new Set(openCardNumbers(exchange));
   for (const row of entries) {
-    if (row.generation !== exchange.generation || row.n <= exchange.base_n) continue;
+    if (row.n <= exchange.base_n) continue;
+    if (row.generation !== exchange.generation) {
+      if (exchange.room_delivery_id) return { ...exchange, error: "connector_generation_changed" };
+      continue;
+    }
+    if (exchange.room_delivery_id) {
+      if (row.n === exchange.sent_n && row.kind !== "sent")
+        return { ...exchange, error: "connector_ledger_gap" };
+      if (row.kind === "sent" && row.n !== exchange.sent_n) return { ...exchange, status: "mixed" };
+      if (row.n <= (exchange.sent_n ?? exchange.base_n)) continue;
+      if (row.kind === "reply") quiet = 0;
+    }
     if (row.kind === "sent" && !own.has(row.n)) {
       status = "mixed";
       if (exchange.sent_n === null) quiet = 0;
@@ -78,8 +90,17 @@ export function applyLedger(
     if (row.kind === "card" || row.kind === "card_state") {
       const cardN = row.kind === "card" ? row.n : row.cardN;
       if (cardN != null && cardN > exchange.base_n) {
-        if (isOpen(row.state)) open.add(cardN);
-        else open.delete(cardN);
+        if (isOpen(row.state)) {
+          open.add(cardN);
+          if (exchange.room_delivery_id)
+            return {
+              ...exchange,
+              status: "needs_input",
+              error: "assistant_needs_input",
+              last_reply_n,
+              open_cards: JSON.stringify([...open]),
+            };
+        } else open.delete(cardN);
       }
     }
     if (row.kind === "phase") {

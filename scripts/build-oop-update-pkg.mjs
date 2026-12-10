@@ -15,6 +15,11 @@ import {
   releaseProductElement,
   signedExtractedSha1s,
 } from "../apps/desktop/src/updates/LocalPkgReleaseBinding.ts";
+import {
+  FEED_SIGNATURE_FILE_NAME,
+  verifyFeedSignature,
+} from "../apps/desktop/src/updates/LocalPkgFeedSignature.ts";
+import { publicKeyHex, readFeedSigningKey, signFeedManifest } from "./feed-signing-key.mjs";
 import { developerIdRequirement } from "./macos.mjs";
 import { RELEASE_FILE_NAME, macUpdatePkgName } from "./oop-release-names.mjs";
 
@@ -25,7 +30,9 @@ export const TERMINAL_APP_RELATIVE = "Contents/Resources/oop/OOP Terminal.app";
 const UPDATE_FEED_NAME = "oop-update.json";
 const SIGNING_MODE = "developer-id";
 const USAGE =
-  "Usage: node scripts/build-oop-update-pkg.mjs --dmg PATH --sha256 HEX --version X.Y.Z --output PATH.pkg [--signing-mode developer-id]";
+  "Usage: node scripts/build-oop-update-pkg.mjs --dmg PATH --sha256 HEX --version X.Y.Z --output PATH.pkg [--signing-mode developer-id] [--feed-signing-key PATH] [--require-feed-signature]";
+// Names the private key file that signs the published feed; the option wins over it.
+export const FEED_SIGNING_KEY_ENV = "OOP_FEED_SIGNING_KEY_FILE";
 const DEFAULT_REPO_ROOT = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "..",
@@ -58,8 +65,20 @@ export function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 2) {
     const key = argv[index];
     const value = argv[index + 1];
+    if (key === "--require-feed-signature" && values[key] === undefined) {
+      values[key] = true;
+      index -= 1;
+      continue;
+    }
     if (
-      !["--dmg", "--sha256", "--version", "--output", "--signing-mode"].includes(key) ||
+      ![
+        "--dmg",
+        "--sha256",
+        "--version",
+        "--output",
+        "--signing-mode",
+        "--feed-signing-key",
+      ].includes(key) ||
       !value ||
       value.startsWith("--") ||
       values[key] !== undefined
@@ -70,8 +89,11 @@ export function parseArgs(argv) {
   }
   const signingMode = values["--signing-mode"];
   if (signingMode !== undefined && signingMode !== SIGNING_MODE) throw new Error(USAGE);
+  const optionCount = ["--signing-mode", "--feed-signing-key", "--require-feed-signature"].filter(
+    (key) => values[key] !== undefined,
+  ).length;
   if (
-    Object.keys(values).length - (signingMode === undefined ? 0 : 1) !== 4 ||
+    Object.keys(values).length - optionCount !== 4 ||
     !/^[a-fA-F0-9]{64}$/u.test(values["--sha256"]) ||
     !/^\d+\.\d+\.\d+$/u.test(values["--version"]) ||
     !values["--dmg"].endsWith(".dmg") ||
@@ -86,6 +108,10 @@ export function parseArgs(argv) {
     version: values["--version"],
     output: NodePath.resolve(values["--output"]),
     ...(signingMode === undefined ? {} : { signingMode }),
+    ...(values["--feed-signing-key"] === undefined
+      ? {}
+      : { feedSigningKey: NodePath.resolve(values["--feed-signing-key"]) }),
+    ...(values["--require-feed-signature"] === undefined ? {} : { requireFeedSignature: true }),
   };
 }
 
@@ -661,7 +687,14 @@ export async function buildOopUpdatePkg(input, dependencies = {}) {
   const dmgStat = await NodeFSP.lstat(input.dmg);
   if (!dmgStat.isFile()) throw new Error("DMG must be a regular file, not a symlink.");
   await NodeFSP.mkdir(outDir, { recursive: true });
+  if (input.requireFeedSignature && !publishFeed) {
+    throw new Error(
+      "--require-feed-signature applies only to the canonical update package that publishes the feed.",
+    );
+  }
   if (!publishFeed) return buildPackage(input, dependencies, false);
+  // A bad or missing key fails before the lock is taken or anything is built.
+  const feedSigningKey = await resolveFeedSigningKey(input, dependencies);
   const lockPath = NodePath.join(outDir, PUBLISH_LOCK_NAME);
   try {
     await NodeFSP.mkdir(lockPath);
@@ -683,7 +716,7 @@ export async function buildOopUpdatePkg(input, dependencies = {}) {
         `OOP update ${input.version} is already published or older than the published feed version ${previousFeed.version}; use a newer version to preserve the active feed.`,
       );
     }
-    manifest = await buildPackage(input, dependencies, true);
+    manifest = await buildPackage(input, dependencies, true, undefined, feedSigningKey);
   } catch (error) {
     failure = error;
   }
@@ -781,7 +814,35 @@ function signedCandidateManifest(input, signing, packageDigest, inputDmgDigest, 
 
 // Builds the package, then renames it, its sidecars, and (when publishFeed) the feed last. `signed` ({ helper, signing })
 // adds the Developer ID checks and finalization; a signed build never publishes the feed.
-async function buildPackage(input, dependencies, publishFeed, signed = undefined) {
+/**
+ * The private key that signs the published feed: `--feed-signing-key`, else OOP_FEED_SIGNING_KEY_FILE.
+ * Without either the feed is published unsigned (a signed-feed app then refuses it), with a warning,
+ * unless `--require-feed-signature` makes that a failure.
+ */
+async function resolveFeedSigningKey(input, dependencies) {
+  const keyPath =
+    input.feedSigningKey ?? ((dependencies.env ?? process.env)[FEED_SIGNING_KEY_ENV] || undefined);
+  if (keyPath === undefined) {
+    if (input.requireFeedSignature) {
+      throw new Error(
+        `--require-feed-signature needs a feed signing key: pass --feed-signing-key or set ${FEED_SIGNING_KEY_ENV}.`,
+      );
+    }
+    (dependencies.warn ?? console.error)(
+      `[oop-update-pkg] Warning: no feed signing key; publishing ${UPDATE_FEED_NAME} without ${FEED_SIGNATURE_FILE_NAME}. Apps built with feed keys will refuse it.`,
+    );
+    return undefined;
+  }
+  return readFeedSigningKey(keyPath);
+}
+
+async function buildPackage(
+  input,
+  dependencies,
+  publishFeed,
+  signed = undefined,
+  feedSigningKey = undefined,
+) {
   const runCommand = dependencies.run ?? run;
   const inspect = dependencies.inspectApp ?? inspectApp;
   const readAsar = dependencies.readAsar ?? readAppAsar;
@@ -804,6 +865,8 @@ async function buildPackage(input, dependencies, publishFeed, signed = undefined
     `.${NodePath.basename(input.output)}.${NodeCrypto.randomUUID()}.tmp.pkg`,
   );
   const feedTemp = NodePath.join(outDir, `.${UPDATE_FEED_NAME}.${NodeCrypto.randomUUID()}.tmp`);
+  const feedSignatureTemp = `${feedTemp}.sig`;
+  const feedSignaturePath = NodePath.join(outDir, FEED_SIGNATURE_FILE_NAME);
   let mountMayRemain = false;
   try {
     await NodeFSP.copyFile(input.dmg, copiedDmg);
@@ -982,6 +1045,21 @@ async function buildPackage(input, dependencies, publishFeed, signed = undefined
         packageDigest,
       );
       await NodeFSP.writeFile(feedTemp, JSON.stringify(feed, null, 2) + "\n");
+      if (feedSigningKey !== undefined) {
+        // The signature covers the bytes that are on disk, not the object they were serialized from.
+        const feedBytes = await NodeFSP.readFile(feedTemp);
+        const signatureText = signFeedManifest(feedSigningKey, feedBytes);
+        if (
+          !verifyFeedSignature({
+            manifestBytes: feedBytes,
+            signatureFileBytes: Buffer.from(signatureText),
+            feedKeys: [publicKeyHex(feedSigningKey)],
+          })
+        ) {
+          throw new Error("The feed signature did not verify against its own public key.");
+        }
+        await NodeFSP.writeFile(feedSignatureTemp, signatureText);
+      }
     }
     // Commit. Every check and temp write has passed, so only now are the previous sidecars removed: a failure
     // before this point leaves the earlier package and both sidecars untouched, and a failure partway through the
@@ -993,6 +1071,11 @@ async function buildPackage(input, dependencies, publishFeed, signed = undefined
     await NodeFSP.rename(finalTemp, input.output);
     await NodeFSP.rename(checksumTemp, `${input.output}.sha256`);
     await NodeFSP.rename(manifestTemp, `${input.output}.json`);
+    // The signature is placed first and the feed last: the manifest replacement stays the commit point.
+    if (feedSigningKey !== undefined) await NodeFSP.rename(feedSignatureTemp, feedSignaturePath);
+    // Without a key an older signature must not stay beside the new manifest. It is removed before the manifest
+    // is replaced, so a signed-feed app sees "no signature" (closed), never a stale signature beside a new feed.
+    else if (publishFeed) await NodeFSP.rm(feedSignaturePath, { force: true });
     if (publishFeed) await NodeFSP.rename(feedTemp, feedPath);
     return manifest;
   } finally {
@@ -1001,6 +1084,7 @@ async function buildPackage(input, dependencies, publishFeed, signed = undefined
     await NodeFSP.rm(`${finalTemp}.sha256`, { force: true });
     await NodeFSP.rm(`${finalTemp}.json`, { force: true });
     await NodeFSP.rm(feedTemp, { force: true });
+    await NodeFSP.rm(feedSignatureTemp, { force: true });
   }
 }
 

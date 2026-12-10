@@ -42,7 +42,7 @@ import {
   type ScheduledPromptRepeat,
   type ScheduledPromptSchedule,
 } from "./scopedSettings";
-import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { SettingsRow, SettingsSection, useSettingsViewOnly } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
 
 function formatTime({ hour, minute }: Pick<ScheduledPrompt, "hour" | "minute">): string {
@@ -67,7 +67,10 @@ function dateName(language: string, date: string): string {
 export function ProjectScheduledPromptsSettings() {
   const t = useT();
   const { scope, targets } = useSettingsScope();
-  if (scope.kind !== "project" && scope.kind !== "checkout") return null;
+  // The server withholds the prompts from a device that can only view, so the list would read as
+  // empty; there is nothing to show or change.
+  const viewOnly = useSettingsViewOnly();
+  if (viewOnly || (scope.kind !== "project" && scope.kind !== "checkout")) return null;
   const target = targets[0];
 
   return (

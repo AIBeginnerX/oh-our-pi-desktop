@@ -7,6 +7,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 interface PanelLayoutControlsProps {
   showTerminalControl?: boolean;
   terminalAvailable: boolean;
+  /** Why the terminal toggle is disabled for this device, shown in its tooltip. */
+  terminalUnavailableReason?: string | null;
   terminalOpen: boolean;
   terminalShortcutLabel: string | null;
   rightPanelAvailable: boolean;
@@ -22,6 +24,7 @@ interface PanelLayoutControlsProps {
 export const PanelLayoutControls = memo(function PanelLayoutControls({
   showTerminalControl = true,
   terminalAvailable,
+  terminalUnavailableReason = null,
   terminalOpen,
   terminalShortcutLabel,
   rightPanelAvailable,
@@ -55,7 +58,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
           <TooltipPopup side="bottom">
             {terminalAvailable
               ? `Toggle terminal drawer${terminalShortcutLabel ? ` (${terminalShortcutLabel})` : ""}`
-              : "Terminal drawer is unavailable"}
+              : (terminalUnavailableReason ?? "Terminal drawer is unavailable")}
           </TooltipPopup>
         </Tooltip>
       ) : null}

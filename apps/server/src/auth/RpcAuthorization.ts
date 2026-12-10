@@ -1,9 +1,9 @@
 import {
-  type DeviceListInput,
   EnvironmentAuthorizationError,
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationProposeScope,
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
@@ -116,7 +116,9 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.pullRequestsRequestReviewers]: AuthOrchestrationOperateScope,
   [WS_METHODS.pullRequestsLabelCandidates]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsSetLabels]: AuthOrchestrationOperateScope,
-  [WS_METHODS.sourceControlLookupRepository]: AuthOrchestrationReadScope,
+  // Only the add-project clone flow calls this, and it runs a provider CLI (network egress with the
+  // host's credentials) on an arbitrary locator, so it is an operate action.
+  [WS_METHODS.sourceControlLookupRepository]: AuthOrchestrationOperateScope,
   [WS_METHODS.sourceControlCloneRepository]: AuthOrchestrationOperateScope,
   [WS_METHODS.sourceControlPublishRepository]: AuthOrchestrationOperateScope,
   [WS_METHODS.projectCloneStart]: AuthOrchestrationOperateScope,
@@ -227,10 +229,23 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.previewAutomationFocusHost]: AuthOrchestrationOperateScope,
   [WS_METHODS.subscribePreviewEvents]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeDiscoveredLocalServers]: AuthOrchestrationReadScope,
-  [WS_METHODS.assistantInboxStatus]: AuthOrchestrationReadScope,
-  [WS_METHODS.assistantInboxSubscribe]: AuthOrchestrationReadScope,
-  [WS_METHODS.assistantInboxAccountsList]: AuthOrchestrationReadScope,
+  // A "view and suggest" device holds only these two besides reads. Deciding on a proposal is an
+  // operate action: it starts a turn with the text.
+  [WS_METHODS.threadProposalSubmit]: AuthOrchestrationProposeScope,
+  [WS_METHODS.threadProposalWithdraw]: AuthOrchestrationProposeScope,
+  [WS_METHODS.threadProposalResolve]: AuthOrchestrationOperateScope,
+  [WS_METHODS.subscribeThreadProposals]: AuthOrchestrationReadScope,
+  // The inbox holds conversations with an outside assistant service, and subscribing runs the
+  // connector program with this computer's credentials; the room timeline relays that
+  // conversation. Neither belongs to "view and suggest coding threads".
+  [WS_METHODS.assistantInboxStatus]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantInboxSubscribe]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantInboxAccountsList]: AuthOrchestrationOperateScope,
   [WS_METHODS.assistantInboxSend]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantRoomStart]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantRoomStop]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantRoomForward]: AuthOrchestrationOperateScope,
+  [WS_METHODS.assistantRoomTimeline]: AuthOrchestrationOperateScope,
   [WS_METHODS.assistantInboxAnswer]: AuthOrchestrationOperateScope,
   [WS_METHODS.assistantInboxCancel]: AuthOrchestrationOperateScope,
   [WS_METHODS.assistantInboxAccountsAdd]: AuthAccessWriteScope,
@@ -239,15 +254,17 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.assistantInboxAccountsLoginStart]: AuthAccessWriteScope,
   [WS_METHODS.assistantInboxAccountsLoginFinish]: AuthAccessWriteScope,
   [WS_METHODS.assistantInboxAccountsLogout]: AuthAccessWriteScope,
+  // Device state names the machine's SSH hosts and attached devices and its errors quote the
+  // hosts' own output; the screens are operate-only too (see DeviceHubProxy).
   [WS_METHODS.deviceConfigure]: AuthOrchestrationOperateScope,
   [WS_METHODS.deviceTestHost]: AuthOrchestrationOperateScope,
-  [WS_METHODS.deviceList]: AuthOrchestrationReadScope,
+  [WS_METHODS.deviceList]: AuthOrchestrationOperateScope,
   [WS_METHODS.deviceOpen]: AuthOrchestrationOperateScope,
   [WS_METHODS.deviceClose]: AuthOrchestrationOperateScope,
   [WS_METHODS.deviceShutdown]: AuthOrchestrationOperateScope,
-  [WS_METHODS.deviceDetail]: AuthOrchestrationReadScope,
+  [WS_METHODS.deviceDetail]: AuthOrchestrationOperateScope,
   [WS_METHODS.deviceAction]: AuthOrchestrationOperateScope,
-  [WS_METHODS.subscribeDeviceState]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeDeviceState]: AuthOrchestrationOperateScope,
   [WS_METHODS.subscribeServerConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,
@@ -289,9 +306,3 @@ export function authorizeWsRpcHandlers<
   );
   return Object.assign({}, handlers, denied);
 }
-
-/** Retrying can install or restart tools even though ordinary listing is readable. */
-export const requiredScopeForDeviceList = (input: DeviceListInput): AuthEnvironmentScope =>
-  input.retryHostId || input.updateTool
-    ? AuthOrchestrationOperateScope
-    : AuthOrchestrationReadScope;

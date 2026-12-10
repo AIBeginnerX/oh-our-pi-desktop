@@ -177,3 +177,51 @@ describe("normalizeDispatchCommand project-skill retention", () => {
       }).pipe(Effect.provide(normalizerTestLayer)),
   );
 });
+
+describe("normalizeDispatchCommand assistant room namespace", () => {
+  effectIt.effect("rejects a client turn that uses the assistant room message ID prefix", () =>
+    Effect.gen(function* () {
+      const command: ClientOrchestrationCommand = {
+        type: "thread.turn.start",
+        commandId: CommandId.make("command-room-forgery"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: MessageId.make("room:thread-2:00000000-0000-8000-8000-000000000000"),
+          role: "user",
+          text: "forged room message",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: "2026-08-01T00:00:00.000Z",
+      };
+      const error = yield* normalizeDispatchCommand(command).pipe(Effect.flip);
+      expect(error.message).toBe("The assistant room message ID namespace is reserved.");
+    }).pipe(Effect.provide(normalizerTestLayer)),
+  );
+});
+
+describe("normalizeDispatchCommand assistant wake namespace", () => {
+  const turn = (commandId: string, messageId: string): ClientOrchestrationCommand => ({
+    type: "thread.turn.start",
+    commandId: CommandId.make(commandId),
+    threadId: ThreadId.make("thread-1"),
+    message: { messageId: MessageId.make(messageId), role: "user", text: "x", attachments: [] },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdAt: "2026-08-01T00:00:00.000Z",
+  });
+
+  for (const [name, commandId, messageId] of [
+    ["an automatic wake command id", "server:assistant:wake-command:m", "ordinary"],
+    ["an approved wake command id", "server:assistant:wake-approved-command:m", "ordinary"],
+    ["a wake message id", "ordinary", "server:assistant:wake:exchange:1"],
+  ] as const) {
+    effectIt.effect(`rejects a client turn that uses ${name}`, () =>
+      Effect.gen(function* () {
+        const error = yield* normalizeDispatchCommand(turn(commandId, messageId)).pipe(Effect.flip);
+        expect(error.message).toBe("The assistant wake-up ID namespace is reserved.");
+      }).pipe(Effect.provide(normalizerTestLayer)),
+    );
+  }
+});

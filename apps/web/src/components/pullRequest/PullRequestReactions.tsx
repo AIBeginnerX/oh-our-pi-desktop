@@ -9,7 +9,9 @@ import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { useEnvironmentAccessTier } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { toastManager } from "../ui/toast";
@@ -37,7 +39,7 @@ function reactionsSignature(reactions: ReadonlyArray<PullRequestReaction>): stri
 /** Reaction counts and an always-visible picker, routed to the supplied host subject. */
 export function PullRequestReactionBar({
   reactions,
-  canReact,
+  canReact: hostAllowsReaction,
   subjectId,
   environmentId,
   reference,
@@ -53,6 +55,10 @@ export function PullRequestReactionBar({
   readonly onRefresh: () => void;
   readonly className?: string | undefined;
 }) {
+  // Reacting writes to the host through the server, which needs operate scope; a device without
+  // it still reads the counts.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
+  const canReact = hostAllowsReaction && canOperate;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pending, setPending] = useState<{
     readonly signature: string;

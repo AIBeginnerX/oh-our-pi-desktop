@@ -14,6 +14,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/unstable/cli";
 
 import { cli } from "../bin.ts";
+import { ViewAndSuggestOptionsError } from "./viewAndSuggest.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -194,6 +195,158 @@ describe("t3 pair", () => {
         off: () => undefined,
       }),
     ),
+  );
+
+  it.effect("limits the link by default and gives full access only with --full-access", () =>
+    withDescriptorServer((origin) =>
+      Effect.gen(function* () {
+        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-full-test-"));
+        const port = Number(new URL(origin).port);
+        const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+        yield* persistServerRuntimeState({
+          path: statePath,
+          state: yield* makePersistedServerRuntimeState({
+            config: { host: "127.0.0.1", devUrl: undefined },
+            port,
+          }),
+        });
+
+        yield* captureStdout(runCli(["pair", "--base-dir", baseDir]));
+        yield* captureStdout(runCli(["pair", "--base-dir", baseDir, "--full-access"]));
+        yield* captureStdout(
+          runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--label", "plain"]),
+        );
+        yield* captureStdout(
+          runCli([
+            "auth",
+            "pairing",
+            "create",
+            "--base-dir",
+            baseDir,
+            "--label",
+            "full",
+            "--full-access",
+          ]),
+        );
+
+        const listed = yield* captureStdout(
+          runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+        );
+        // @effect-diagnostics-next-line preferSchemaOverJson:off - CLI JSON output is decoded as a presentation DTO.
+        const links = JSON.parse(listed) as ReadonlyArray<{
+          readonly label?: string;
+          readonly scopes: ReadonlyArray<string>;
+        }>;
+        assert.equal(links.length, 4);
+        const pairLinks = links.filter((link) => link.label === "oop server pair");
+        assert.equal(pairLinks.length, 2);
+        // Without the flag a link carries no terminal access; with it, exactly one does.
+        assert.equal(
+          pairLinks.filter((link) => link.scopes.includes("terminal:operate")).length,
+          1,
+        );
+        assert.isFalse(
+          links.find((link) => link.label === "plain")?.scopes.includes("terminal:operate"),
+        );
+        assert.isTrue(
+          links.find((link) => link.label === "full")?.scopes.includes("terminal:operate"),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses bad view-and-suggest flags before looking for a server", () =>
+    Effect.gen(function* () {
+      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-suggest-early-"));
+      const noName = yield* Effect.flip(
+        captureStdout(runCli(["pair", "--base-dir", baseDir, "--view-and-suggest"])),
+      );
+      assert.instanceOf(noName, ViewAndSuggestOptionsError);
+      assert.strictEqual(
+        noName.message,
+        "--view-and-suggest needs --label with the device's name.",
+      );
+      const authNoName = yield* Effect.flip(
+        captureStdout(
+          runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--view-and-suggest"]),
+        ),
+      );
+      assert.instanceOf(authNoName, ViewAndSuggestOptionsError);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("mints a view-and-suggest link only with a name and without full access", () =>
+    withDescriptorServer((origin) =>
+      Effect.gen(function* () {
+        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-suggest-test-"));
+        const port = Number(new URL(origin).port);
+        yield* persistServerRuntimeState({
+          path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+          state: yield* makePersistedServerRuntimeState({
+            config: { host: "127.0.0.1", devUrl: undefined },
+            port,
+          }),
+        });
+
+        const noName = yield* Effect.flip(
+          captureStdout(runCli(["pair", "--base-dir", baseDir, "--view-and-suggest"])),
+        );
+        assert.instanceOf(noName, ViewAndSuggestOptionsError);
+        const withFullAccess = yield* Effect.flip(
+          captureStdout(
+            runCli([
+              "pair",
+              "--base-dir",
+              baseDir,
+              "--view-and-suggest",
+              "--label",
+              "iPad",
+              "--full-access",
+            ]),
+          ),
+        );
+        assert.instanceOf(withFullAccess, ViewAndSuggestOptionsError);
+        const authNoName = yield* Effect.flip(
+          captureStdout(
+            runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--view-and-suggest"]),
+          ),
+        );
+        assert.instanceOf(authNoName, ViewAndSuggestOptionsError);
+
+        yield* captureStdout(
+          runCli(["pair", "--base-dir", baseDir, "--view-and-suggest", "--label", "Kitchen iPad"]),
+        );
+        yield* captureStdout(
+          runCli([
+            "auth",
+            "pairing",
+            "create",
+            "--base-dir",
+            baseDir,
+            "--view-and-suggest",
+            "--label",
+            "Guest phone",
+          ]),
+        );
+
+        const listed = yield* captureStdout(
+          runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+        );
+        // @effect-diagnostics-next-line preferSchemaOverJson:off - CLI JSON output is decoded as a presentation DTO.
+        const links = JSON.parse(listed) as ReadonlyArray<{
+          readonly label?: string;
+          readonly scopes: ReadonlyArray<string>;
+        }>;
+        // The refused attempts minted nothing.
+        assert.equal(links.length, 2);
+        for (const label of ["Kitchen iPad", "Guest phone"]) {
+          assert.deepStrictEqual(
+            [...(links.find((link) => link.label === label)?.scopes ?? [])].toSorted(),
+            ["orchestration:propose", "orchestration:read"],
+          );
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("pairs through the recorded dev web URL for dev servers", () =>

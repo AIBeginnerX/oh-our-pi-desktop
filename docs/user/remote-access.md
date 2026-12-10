@@ -34,13 +34,31 @@ disconnect an otherwise healthy conversation.
 
 Use direct pairing when the other device can reach the host's network address.
 
-On a desktop host, open **Settings → Connections**, enable **Network access**,
-then create a pairing link using an address the other device can reach. Changing
-network access restarts the desktop app. You can turn it off in the same place.
+A desktop host has three network modes in **Settings → Connections**. Changing
+the mode restarts the desktop app.
+
+- **Local only** (default): only this computer can connect.
+- **Remote access** (**Network access** switch, recommended): OOP still listens
+  only on this computer, and other devices connect through an OOP Connect relay
+  or Tailscale HTTPS (Tailscale Serve). Both encrypt the connection. You can pair
+  devices in this mode, but each needs one of those routes to be set up.
+- **Direct access on the same network (LAN)**: a second switch, shown once remote
+  access is on. OOP also listens on every network interface of this computer over
+  unencrypted HTTP, so anyone on the network can reach the sign-in page and read
+  pairing links and sessions in transit. Turn it on only on a network you trust,
+  after the warning.
+
+Existing settings do not change when you update: a host that already had
+**Network access** on keeps both switches on. Turning remote access off always
+returns to local only.
+
+For direct access, create a pairing link using an address the other device can
+reach.
 
 To use the desktop from a phone, click the phone icon next to Settings in the
-sidebar. It turns on network access if needed and shows a one-time QR code for
-this computer. Scan it with the phone camera. The code opens the relay mobile web
+sidebar. If the computer is local only, it switches to remote access (never to
+direct LAN access) and shows a one-time QR code once a relay or Tailscale HTTPS
+address exists; otherwise it points you to the settings to set one up. Scan it with the phone camera. The code opens the relay mobile web
 in your phone browser, the only supported way to work from a phone, with the full
 web features. The native OOP app is no longer supported.
 
@@ -67,6 +85,9 @@ If a server is already running, generate a fresh link without restarting it:
 oop server pair
 ```
 
+The link is limited by default (see below). Add `--full-access` for your own device that needs the
+same authority as this computer; `oop server auth pairing create` takes the same flag.
+
 Scan the QR code on your phone or paste the pairing URL into **Add environment**
 in the receiving app. Connection settings are under **Settings → Connections**,
 including on a phone. A loopback address such as `127.0.0.1` reaches only the
@@ -77,6 +98,82 @@ for each new device; you do not need the original token to reconnect. Links
 created in Settings can only be copied from the client that created them while
 its Connections page stays open. If you leave or reload that page, create
 another link to share.
+
+### What a paired device can do
+
+A paired device has one of four access levels. You choose it when you create its pairing link in
+**Settings → Connections**.
+
+| Level                     | What the device can do                                                                                                                                                                                | If it is lost or stolen                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Full access**           | Everything you can do at this computer, including terminals and threads in **Full access** mode. Turn on **Allow full access on this device** when you create the link.                               | Someone holding it can run anything on this computer. Revoke it at once.                                                                                                                   |
+| **Limited** (the default) | Run threads in **Auto** mode or below, run the project scripts and checks already set up, and answer an agent's requests. It cannot open terminals or create or move threads in **Full access** mode. | The limit is not a barrier: a limited device can still edit files in a project and approve what an agent asks for, so someone holding it can still get commands to run. Revoke it at once. |
+| **View and suggest**      | Read threads, diffs, and status, and suggest messages for existing threads. A suggestion runs only after you approve it at this computer.                                                             | It cannot make this computer run anything. It can still read what it could read before, so revoke it.                                                                                      |
+| **View only**             | Read threads, diffs, and status. It cannot send messages, answer an agent's requests, or start a thread.                                                                                              | It cannot make this computer run anything. It can still read what it could read before, so revoke it.                                                                                      |
+
+A limited device is limited in what it can do through OOP, not isolated from the host. The QR code in
+**Connect mobile** always pairs a limited phone; create a link in Settings for a phone that needs
+more or less.
+
+A device that cannot run threads (**View and suggest** and **View only**) reads only files git does
+not ignore, and never the `.git` folder or files that usually hold credentials, such as `.env` or
+private keys. It needs a git repository to read from: a project that is not one, or one whose
+folder is your home folder, shows it no files. It cannot reach other environments through this
+computer, look up repositories, open the assistant inbox or assistant room, or see device screens
+and their state. It sees pull requests only from a project's own repository, not from any other
+repository on the same host. Settings sent to it leave out folder paths on this computer and the
+names of signed-in accounts. A pull request of a project's own repository shows its committed
+content as it is, and a turn's list of changed files still names files the diff leaves out.
+
+#### Suggest messages from a device
+
+To pair a device that suggests, choose **View and suggest** in **Create pairing link** and enter a
+name for the device; the name is required, and **Allow full access on this device** does not apply.
+From a command line, run:
+
+```bash
+oop server pair --view-and-suggest --label "Kitchen iPad"
+```
+
+On the device, open an existing thread and write in the box at the bottom. **Send suggestion**
+sends the text to this computer; nothing is sent to the agent yet. The device sees its own
+suggestions as waiting, approved, or rejected, and can withdraw a waiting one. A device cannot
+start a thread.
+
+At this computer, a card appears at the top of that thread, apart from the agent's own approval
+requests, and the thread shows **Suggestion** in the
+sidebar. If notifications are on, you are told which device sent one; the notification never
+includes the text. The card shows the device's name, the date it was paired, when the suggestion
+was sent, and the whole text as plain text. Then choose:
+
+- **Approve suggestion** to start a turn with exactly that text, in the thread's current mode.
+  The card shows the mode. The thread must be idle, with no turn running and no approval or
+  question waiting for you; otherwise approval is refused and you can try again later. If the
+  thread's mode changed since the card appeared, approval is refused and you read it again.
+- **Reject** to discard it.
+- **Edit and send** to copy the text into this thread's message box and reject the suggestion,
+  so you can change it and send it yourself.
+
+Approve each suggestion separately; there is no approve-all. Read the text before you approve: the
+agent treats it as if you had typed it. A card warns when a word mixes letters of different
+alphabets, such as a Latin and a Cyrillic letter, which can make a word look like another one.
+
+A device can have 5 suggestions waiting and make 20 in an hour. A suggestion holds up to 4,000
+characters of plain text. These are refused: invisible characters, some emoji (those that use a
+variation selector), special spaces, long runs of blank lines or spaces, text that starts with a
+currency symbol such as `$`, text that contains a skill mention such as `$name`, and any line that
+starts with `/` or `!`. If you revoke a device, its waiting suggestions are withdrawn.
+
+The terminal UI (`oop`) does not show or approve suggestions. Use the desktop or web app.
+
+#### What this does not protect
+
+Approving a suggestion hands its text to the agent, and OOP does not limit what the agent does with
+it, so approve only what you would be willing to type yourself. A device that can read can read your
+project's source and your threads for as long as it stays paired.
+
+A device keeps the level it was paired with: one paired before limited access existed keeps full
+access. To change a device, open **Settings → Connections**, revoke its session, and pair it again.
 
 ### Balance new threads across machines
 

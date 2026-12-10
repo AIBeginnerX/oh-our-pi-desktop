@@ -158,6 +158,7 @@ export const provisionDesktopSshEnvironment = Effect.fn(
     try: () =>
       bridge.ensureSshEnvironment(target, {
         issuePairingToken: true,
+        fullAccess: true,
       }),
     catch: sshPreparationError,
   });
@@ -256,6 +257,7 @@ const capabilitiesLayer = Layer.effectContext(
           try: () =>
             bridge.ensureSshEnvironment(input.target, {
               issuePairingToken: true,
+              fullAccess: true,
             }),
           catch: sshPreparationError,
         });

@@ -123,7 +123,7 @@ export function useSettingsRestore(onRestored?: () => void) {
     clearThemeHalves,
     themeHalves,
   } = useTheme();
-  const { scope, connectedEnvironments } = useSettingsScope();
+  const { scope, connectedEnvironments, viewOnly } = useSettingsScope();
   const clientSettings = useClientSettings();
   const persistServer = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const { plan, settingLabels } = useMemo(() => {
@@ -133,7 +133,12 @@ export function useSettingsRestore(onRestored?: () => void) {
     const devicePlan = planScopedSettingsPatch(scope, [], defaultsPatch(deviceKeys));
     const labels = new Set(deviceKeys.map((key) => restoreLabels[key]));
     const serverWrites = connectedEnvironments.flatMap((environment) => {
-      if (!environment.serverConfig || (scope.kind !== "all" && scope.kind !== "environment")) {
+      // A device that can only view has no server setting it could restore.
+      if (
+        viewOnly ||
+        !environment.serverConfig ||
+        (scope.kind !== "all" && scope.kind !== "environment")
+      ) {
         return [];
       }
       const keys = changedRestoreKeys(
@@ -146,7 +151,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       return serverWrites;
     });
     return { plan: { ...devicePlan, serverWrites }, settingLabels: [...labels] };
-  }, [clientSettings, connectedEnvironments, scope]);
+  }, [clientSettings, connectedEnvironments, scope, viewOnly]);
   const changedSettingLabels = useMemo(
     () => [
       ...(theme !== "system" ? ["Theme"] : []),

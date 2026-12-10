@@ -488,4 +488,77 @@ describe("CheckpointDiffQuery.layer", () => {
       );
     }),
   );
+  it.effect("asks the store to leave out the files the caller may not read", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-readable");
+      const threadId = ThreadId.make("thread-readable");
+      const toCheckpointRef = checkpointRefForThreadTurn(threadId, 2);
+      const calls: Array<{
+        readonly format: string | undefined;
+        readonly excludePaths: ReadonlyArray<string> | undefined;
+      }> = [];
+      const checkpointStore: CheckpointStore.CheckpointStore["Service"] = {
+        isGitRepository: () => Effect.succeed(true),
+        captureCheckpoint: () => Effect.void,
+        hasCheckpointRef: () => Effect.succeed(true),
+        diffCheckpoints: ({ format, excludePaths }) =>
+          Effect.sync(() => {
+            calls.push({ format, excludePaths });
+            return format === "paths" ? "src/a.ts\0.envrc\0keys/server.pem\0" : "patch";
+          }),
+        deleteCheckpointRefs: () => Effect.void,
+        deleteThreadCheckpointRefs: () => Effect.void,
+      };
+      const layer = CheckpointDiffQuery.layer.pipe(
+        Layer.provideMerge(Layer.succeed(CheckpointStore.CheckpointStore, checkpointStore)),
+        Layer.provideMerge(
+          Layer.mock(ProjectionSnapshotQuery.ProjectionSnapshotQuery)({
+            getFullThreadDiffContext: () =>
+              Effect.succeed(
+                Option.some({
+                  threadId,
+                  projectId,
+                  workspaceRoot: "/tmp/workspace",
+                  worktreePath: "/tmp/worktree",
+                  latestCheckpointTurnCount: 2,
+                  toCheckpointRef,
+                }),
+              ),
+          }),
+        ),
+      );
+      const readable: Array<{ root: string; paths: ReadonlyArray<string> }> = [];
+
+      const restricted = yield* Effect.gen(function* () {
+        const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+        return yield* query.getFullThreadDiff(
+          { threadId, toTurnCount: 2, ignoreWhitespace: true },
+          {
+            readablePaths: (root, paths) =>
+              Effect.sync(() => {
+                readable.push({ root, paths });
+                return new Set(paths.filter((path) => path === "src/a.ts"));
+              }),
+          },
+        );
+      }).pipe(Effect.provide(layer));
+
+      expect(restricted.diff).toBe("patch");
+      expect(readable).toEqual([
+        { root: "/tmp/worktree", paths: ["src/a.ts", ".envrc", "keys/server.pem"] },
+      ]);
+      expect(calls).toEqual([
+        { format: "paths", excludePaths: undefined },
+        { format: undefined, excludePaths: [".envrc", "keys/server.pem"] },
+      ]);
+
+      // Without a read policy (a session that may operate) the patch is asked for once, whole.
+      calls.length = 0;
+      yield* Effect.gen(function* () {
+        const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+        return yield* query.getFullThreadDiff({ threadId, toTurnCount: 2, ignoreWhitespace: true });
+      }).pipe(Effect.provide(layer));
+      expect(calls).toEqual([{ format: undefined, excludePaths: undefined }]);
+    }),
+  );
 });

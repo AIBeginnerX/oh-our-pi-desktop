@@ -402,15 +402,16 @@ const isTrustableStagedPath = (staged: StagedPkg) =>
   !staged.path.split("/").includes("..");
 
 /**
- * Checks who published the staged package. `legacy-unsigned` does nothing and
- * spawns nothing. `developer-id` runs pkgutil, then spctl, and the first
+ * Checks who published the staged package. `legacy-unsigned` and `signed-feed`
+ * (whose signature covers the manifest and is checked at the update check) do
+ * nothing and spawn nothing. `developer-id` runs pkgutil, then spctl, and the first
  * failure wins. Callers re-verify the staged bytes afterwards.
  */
 export const verifyPublisher = Effect.fn("desktop.updates.localPkg.verifyPublisher")(function* (
   policy: TrustPolicy,
   staged: StagedPkg,
 ) {
-  if (policy.mode === "legacy-unsigned") return;
+  if (policy.mode !== "developer-id") return;
   if (!isTrustableStagedPath(staged)) {
     return yield* new LocalPkgUpdateError({ reason: "staged-changed" });
   }

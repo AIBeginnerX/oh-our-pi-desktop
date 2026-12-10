@@ -8,10 +8,11 @@ import {
   ProviderApprovalOption,
   ThreadId,
   UserInputRequestedPayload,
+  capRuntimeMode,
+  exceedsRuntimeModeCeiling,
   type ModelSelection,
   type OrchestrationThread,
   type OrchestrationThreadShell,
-  type RuntimeMode,
   type ServerProvider,
   type UserInputQuestion,
 } from "@t3tools/contracts";
@@ -82,13 +83,6 @@ const USER_FACING_INVARIANT_DETAILS = new Set([
   "Answer each question before sending.",
   "This question does not accept file references.",
 ]);
-
-const RUNTIME_MODE_ORDER: ReadonlyArray<RuntimeMode> = [
-  "approval-required",
-  "auto-accept-edits",
-  "auto",
-  "full-access",
-];
 
 const isApprovalRequestId = Schema.is(ApprovalRequestId);
 const isProviderApprovalOption = Schema.is(ProviderApprovalOption);
@@ -250,11 +244,6 @@ const buildValidatedUserInputAnswers = (
 
     return resolved;
   });
-
-const runtimeModeRank = (mode: RuntimeMode): number => RUNTIME_MODE_ORDER.indexOf(mode);
-
-const capRuntimeMode = (requested: RuntimeMode, ceiling: RuntimeMode): RuntimeMode =>
-  runtimeModeRank(requested) <= runtimeModeRank(ceiling) ? requested : ceiling;
 
 const resolveThreadTitle = (messageBody: string, rawTitle: string | undefined): string => {
   const explicit = rawTitle?.trim();
@@ -459,7 +448,7 @@ const make = Effect.gen(function* () {
       }
 
       const ceiling = clientRuntimeModeCeiling(scope.client);
-      if (runtimeModeRank(thread.runtimeMode) > runtimeModeRank(ceiling)) {
+      if (exceedsRuntimeModeCeiling(thread.runtimeMode, ceiling)) {
         return yield* reject(
           "This thread runs with more access than this MCP client was approved for.",
         );

@@ -55,6 +55,8 @@ import {
 } from "~/reviewCommentContext";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
+import { useEnvironmentAccessTier } from "~/state/session";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { DiffPanelLoadingState } from "../DiffPanelShell";
@@ -222,6 +224,7 @@ function PullRequestCodeTab({
 }) {
   const { resolvedTheme } = useTheme();
   const settings = useClientSettings();
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
   const [toggledFiles, setToggledFiles] = useState<ReadonlySet<string>>(() => new Set());
   // A change of any size can carry hundreds of commits, and a menu that long is a scroll rather
   // than a choice. The rest arrive ten at a time, on request.
@@ -367,15 +370,17 @@ function PullRequestCodeTab({
   // What is offered is the intersection of two different questions: what this host can do at
   // all, and what this account may do on this repository. Either one saying no means a control
   // that would only ever end in a refusal.
+  // A third question comes first: every one of these is posted through the server, which needs
+  // operate scope on this environment.
   const review = useMemo(() => {
     const hostReview = detail.capabilities.review;
     const viewer = detail.viewerPermissions;
     return {
-      inlineComment: hostReview.inlineComment && viewer.comment,
-      reply: hostReview.reply && viewer.comment,
-      resolve: hostReview.resolve && viewer.resolve,
+      inlineComment: canOperate && hostReview.inlineComment && viewer.comment,
+      reply: canOperate && hostReview.reply && viewer.comment,
+      resolve: canOperate && hostReview.resolve && viewer.resolve,
     };
-  }, [detail.capabilities.review, detail.viewerPermissions]);
+  }, [canOperate, detail.capabilities.review, detail.viewerPermissions]);
   // A comment is posted against the pull request's head diff, so a line number taken from one
   // commit's own diff would land somewhere else entirely. Commenting waits for the whole change.
   const canCommentOnLines = review.inlineComment && commit === null;
@@ -416,7 +421,9 @@ function PullRequestCodeTab({
   const filesViewed = usePullRequestFilesViewed({
     environmentId,
     reference,
-    enabled: viewedFilesStore !== undefined,
+    // Ticking a file writes to the host, so a device without operate scope gets no ticks at all
+    // rather than a count it cannot change.
+    enabled: viewedFilesStore !== undefined && canOperate,
     paths: filePaths,
   });
   const {
@@ -951,6 +958,7 @@ function PullRequestCodeTab({
         }
         // A conversation on a line is made of review comments, whatever the host filed them as.
         canEditComment={(comment) =>
+          canOperate &&
           canEditPullRequestComment(detail, { author: comment.author, kind: "review-comment" })
         }
         onEditComment={(commentId, body) =>
@@ -980,6 +988,7 @@ function PullRequestCodeTab({
       onRefresh,
       onFixFinding,
       pendingFinding,
+      canOperate,
       reference,
       replyToThread,
       review.reply,

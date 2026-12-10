@@ -1,4 +1,8 @@
-import { AuthOrchestrationReadScope, EnvironmentHttpApi } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  EnvironmentHttpApi,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 
@@ -15,8 +19,13 @@ export const pullRequestHttpApiLayer = HttpApiBuilder.group(
       "diff",
       Effect.fn("environment.pullRequests.diff")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-        return yield* pullRequests.diff(args.payload);
+        const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+        // Without operate scope only the project's own repository is served, as over the socket.
+        return yield* (
+          session.scopes.has(AuthOrchestrationOperateScope)
+            ? pullRequests
+            : PullRequestService.restrictToOwnRepository(pullRequests)
+        ).diff(args.payload);
       }),
     );
   }),

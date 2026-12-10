@@ -65,7 +65,11 @@ export class DesktopGatewayUpstream extends Context.Service<
       { readonly accessToken: string; readonly scopes: ReadonlyArray<string> },
       DesktopGatewayError
     >;
-    /** Asks an administrative bearer session for a pairing credential limited to `scopes`. */
+    /**
+     * Asks an administrative bearer session for a pairing credential limited to `scopes`. It is
+     * for phones reached through the gateway, so it never asks for `fullAccess`: the server limits
+     * the paired session to `auto` and no terminals.
+     */
     readonly mintPairingCredential: (input: {
       readonly httpBaseUrl: string;
       readonly bearerToken: string;

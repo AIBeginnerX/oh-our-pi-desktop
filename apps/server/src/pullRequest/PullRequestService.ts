@@ -76,6 +76,7 @@ import {
   type PullRequestProviderApi,
   PullRequestProviderError,
 } from "./PullRequestProvider.ts";
+import { isDeniedWorkspaceRelativePath } from "../workspace/readOnlySessionFilePolicy.ts";
 import * as PullRequestReadCache from "./PullRequestReadCache.ts";
 import { PullRequestProviderRegistry } from "./PullRequestProviderRegistry.ts";
 import * as ViewedFiles from "./pullRequestViewedFiles.ts";
@@ -129,6 +130,40 @@ const routingCredential = Context.Reference<{
   readonly credentialFingerprint: string;
   readonly viewer: string;
 } | null>("t3/PullRequestService/routingCredential", { defaultValue: () => null });
+/**
+ * Whether the caller may only read the registered project's own repository. A session without
+ * `orchestration:operate` is served through {@link restrictToOwnRepository}, which sets this for
+ * every service call, so `requireProject` (the one place a reference is turned into a checkout and
+ * credentials) refuses any other repository before a hosting CLI or API is called.
+ */
+const ownRepositoryOnly = Context.Reference<boolean>("t3/PullRequestService/ownRepositoryOnly", {
+  defaultValue: () => false,
+});
+
+/**
+ * The service with every method and stream bound to {@link ownRepositoryOnly}. Wrapping the whole
+ * service rather than each caller means a lookup added later is restricted without being listed.
+ */
+export const restrictToOwnRepository = (
+  service: PullRequestService["Service"],
+): PullRequestService["Service"] => {
+  const restrict = (value: unknown): unknown => {
+    // Kept as a plain boolean so `value` is not narrowed to an `any`-channel Effect.
+    const isEffect: boolean = Effect.isEffect(value);
+    if (isEffect) {
+      return Effect.provideService(value as Effect.Effect<unknown>, ownRepositoryOnly, true);
+    }
+    if (Stream.isStream(value)) return Stream.provideService(value, ownRepositoryOnly, true);
+    if (typeof value === "function") {
+      return (...args: ReadonlyArray<unknown>) => restrict(value(...args));
+    }
+    return value;
+  };
+  return Object.fromEntries(
+    Object.entries(service).map(([name, member]) => [name, restrict(member)]),
+  ) as PullRequestService["Service"];
+};
+
 // Internal only: the client cannot choose its cache's credential namespace.
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
@@ -416,13 +451,22 @@ export const make = Effect.gen(function* () {
     );
 
   /**
-   * The project whose checkout and credentials serve a reference. The project's own
+   * The project whose checkout and credentials serve a reference. A caller restricted by
+   * `ownRepositoryOnly` gets only the project's own repository. The project's own
    * repository is the default; a reference that names a `host` may instead point at any
    * repository on that host. Prefer its own checkout; providers with explicit repository
    * targeting can fall back to another checkout on the host. Azure derives its organization
    * from the checkout, so it requires a matching repository.
    */
   const requireProject = (ref: PullRequestRef): Effect.Effect<SupportedProject, PullRequestError> =>
+    Effect.gen(function* () {
+      return yield* requireProjectFor(ref, yield* ownRepositoryOnly);
+    });
+
+  const requireProjectFor = (
+    ref: PullRequestRef,
+    ownOnly: boolean,
+  ): Effect.Effect<SupportedProject, PullRequestError> =>
     listWorkspaceProjects({ projectId: ref.projectId }).pipe(
       Effect.flatMap(({ supported }): Effect.Effect<SupportedProject, PullRequestError> => {
         const own = supported[0];
@@ -432,6 +476,18 @@ export const make = Effect.gen(function* () {
           // Hostless references only ever meant the project's own repository, and a hosted one
           // naming it still is; either way the project serves itself.
           if (host === undefined || host === own.host) return Effect.succeed(own);
+        }
+        // Only the project's own repository, on its own host, is served: no other repository of
+        // the host, and no other checkout standing in for the project.
+        if (ownOnly) {
+          return Effect.fail(
+            own === undefined
+              ? new PullRequestUnavailableError({ reason: "provider-unsupported" })
+              : new PullRequestOperationError({
+                  operation: "resolveRepository",
+                  detail: "The change request does not belong to the selected project.",
+                }),
+          );
         }
         if (host === undefined) {
           if (own === undefined) {
@@ -447,6 +503,29 @@ export const make = Effect.gen(function* () {
           );
         }
         const repositoryKey = canonicalRepositoryKey(`${host}/${repository}`.toLowerCase());
+        // A reference that names a host may point at any repository on it, and the repository is
+        // spliced into request paths: every element (GitLab nests groups) must be a plain name.
+        // Azure names organizations, projects and repositories with spaces and non-ASCII
+        // letters, so there only what could change the path or an argument is refused.
+        const isAzure = repositoryKey.startsWith("dev.azure.com/");
+        const validSegment = isAzure
+          ? (segment: string) =>
+              segment !== "." &&
+              segment !== ".." &&
+              segment.length > 0 &&
+              !segment.startsWith("-") &&
+              // oxlint-disable-next-line no-control-regex -- control characters are the point
+              !/[\u0000-\u001f\u007f]/u.test(segment)
+          : (segment: string) =>
+              segment !== "." && segment !== ".." && /^[A-Za-z0-9._-]+$/.test(segment);
+        if (!repository.split("/").every(validSegment)) {
+          return Effect.fail(
+            new PullRequestOperationError({
+              operation: "resolveRepository",
+              detail: "The repository is not a valid owner/name path.",
+            }),
+          );
+        }
         // Azure SSH and legacy clone hosts differ from the browser URL's host. Compare
         // the complete repository identity before narrowing those checkouts by host.
         return listWorkspaceProjects(
@@ -1431,28 +1510,55 @@ export const make = Effect.gen(function* () {
     );
 
   const diffFileContents: PullRequestService["Service"]["diffFileContents"] = (input) =>
-    requireProject(input).pipe(
-      Effect.flatMap((project) => {
-        const read = project.api.getDiffFileContents;
-        return project.api.capabilities.diff && read
-          ? read({
-              cwd: project.project.workspaceRoot,
-              repository: project.repository,
-              host: project.host,
-              number: input.number,
-              ...(input.commit === undefined ? {} : { commit: input.commit }),
-              changeType: input.changeType,
-              oldPath: input.oldPath,
-              newPath: input.newPath,
-            }).pipe(Effect.mapError(toPullRequestError("diffFileContents")))
-          : Effect.fail(
-              new PullRequestOperationError({
-                operation: "diffFileContents",
-                detail: "This host cannot expand unchanged pull request lines.",
-              }),
-            );
-      }),
-    );
+    Effect.gen(function* () {
+      return yield* diffFileContentsFor(input, yield* ownRepositoryOnly);
+    });
+
+  const diffFileContentsFor = (
+    input: PullRequestDiffFileContentsInput,
+    ownOnly: boolean,
+  ): Effect.Effect<PullRequestDiffFileContentsResult, PullRequestError> =>
+    [input.oldPath, input.newPath].some((filePath) =>
+      filePath.split("/").some((part) => part === "" || part === "." || part === ".."),
+    )
+      ? Effect.fail(
+          new PullRequestOperationError({
+            operation: "diffFileContents",
+            detail: "The diff file path is not a plain repository path.",
+          }),
+        )
+      : // The paths a read-only session may not read from the checkout are no more readable
+        // through the host: git metadata, credential stores and files that hold secrets. The
+        // ignored-file rule is local to a checkout and has no meaning for a remote repository.
+        ownOnly && [input.oldPath, input.newPath].some(isDeniedWorkspaceRelativePath)
+        ? Effect.fail(
+            new PullRequestOperationError({
+              operation: "diffFileContents",
+              detail: "This file is not available to this session.",
+            }),
+          )
+        : requireProject(input).pipe(
+            Effect.flatMap((project) => {
+              const read = project.api.getDiffFileContents;
+              return project.api.capabilities.diff && read
+                ? read({
+                    cwd: project.project.workspaceRoot,
+                    repository: project.repository,
+                    host: project.host,
+                    number: input.number,
+                    ...(input.commit === undefined ? {} : { commit: input.commit }),
+                    changeType: input.changeType,
+                    oldPath: input.oldPath,
+                    newPath: input.newPath,
+                  }).pipe(Effect.mapError(toPullRequestError("diffFileContents")))
+                : Effect.fail(
+                    new PullRequestOperationError({
+                      operation: "diffFileContents",
+                      detail: "This host cannot expand unchanged pull request lines.",
+                    }),
+                  );
+            }),
+          );
 
   const context = yield* Effect.context<never>();
   /** Runs a refresh as its own fiber, for the reads that answer from a held value first. */

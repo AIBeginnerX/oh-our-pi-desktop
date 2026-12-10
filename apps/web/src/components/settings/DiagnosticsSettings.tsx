@@ -36,7 +36,12 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import { ExpandableText } from "./ExpandableText";
 import { ResourceTelemetryDiagnostics } from "./ResourceTelemetryDiagnostics";
-import { SettingsPageContainer, SettingsSection, useRelativeTimeTick } from "./settingsLayout";
+import {
+  SettingsPageContainer,
+  SettingsSection,
+  useRelativeTimeTick,
+  useSettingsViewOnly,
+} from "./settingsLayout";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSettingsScope } from "./SettingsScopeContext";
 
@@ -713,6 +718,8 @@ function DiagnosticsRefreshButton({
 
 export function DiagnosticsSettingsPanel() {
   const { environment } = useSettingsScope();
+  // Opening the logs folder in an editor runs on the server and needs operate scope.
+  const viewOnly = useSettingsViewOnly();
   // The boundary only mounts this page when the selection resolves to one
   // connected environment, so the representative is the one to inspect.
   const environmentId = environment?.environmentId ?? null;
@@ -1041,22 +1048,24 @@ export function DiagnosticsSettingsPanel() {
         headerAction={
           <div className="flex items-center gap-1.5">
             <DiagnosticsLastChecked checkedAt={data?.readAt ?? null} />
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="icon-xs"
-                    variant="ghost-muted"
-                    disabled={!observability?.logsDirectoryPath || isOpeningLogsDirectory}
-                    onClick={openLogsDirectory}
-                    aria-label="Open logs folder"
-                  >
-                    <FolderOpenIcon />
-                  </Button>
-                }
-              />
-              <TooltipPopup side="top">Open logs folder</TooltipPopup>
-            </Tooltip>
+            {viewOnly ? null : (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="icon-xs"
+                      variant="ghost-muted"
+                      disabled={!observability?.logsDirectoryPath || isOpeningLogsDirectory}
+                      onClick={openLogsDirectory}
+                      aria-label="Open logs folder"
+                    >
+                      <FolderOpenIcon />
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">Open logs folder</TooltipPopup>
+              </Tooltip>
+            )}
             <DiagnosticsRefreshButton
               isPending={isPending}
               label="Refresh trace diagnostics"

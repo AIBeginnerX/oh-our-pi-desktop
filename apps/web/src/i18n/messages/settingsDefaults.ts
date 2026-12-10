@@ -374,4 +374,10 @@ export const SETTINGS_DEFAULTS_MESSAGES: MessageCatalog = {
     "zh-CN": "当前检出",
     es: "Checkout actual",
   },
+  "This device is limited to {mode}. Pair it again with full access to go higher.": {
+    ko: "이 기기는 {mode}까지만 쓸 수 있습니다. 더 높은 권한이 필요하면 전체 권한으로 다시 페어링하세요.",
+    ja: "このデバイスは {mode} までに制限されています。さらに上げるには、フルアクセスで再ペアリングしてください。",
+    "zh-CN": "此设备最高只能使用 {mode}。如需更高权限，请以完全访问权限重新配对。",
+    es: "Este dispositivo está limitado a {mode}. Vuelve a emparejarlo con acceso total para ir más allá.",
+  },
 };

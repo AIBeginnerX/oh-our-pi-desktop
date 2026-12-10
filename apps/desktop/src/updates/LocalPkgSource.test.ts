@@ -18,6 +18,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 
 import * as LocalPkgSource from "./LocalPkgSource.ts";
+import { LEGACY_UNSIGNED_POLICY } from "./LocalPkgTrustPolicy.ts";
 import * as LocalPkgUpdates from "./LocalPkgUpdates.ts";
 
 const tempDirectory = Effect.acquireRelease(
@@ -160,6 +161,7 @@ describe("LocalPkgSource child helper", () => {
           readQuarantine: () => noQuarantine,
         };
         const checking = yield* LocalPkgUpdates.checkLocalPackage({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectory: "/private/test-update",
           currentVersion: "0.0.49",
           appArch: "arm64",
@@ -194,6 +196,7 @@ describe("LocalPkgSource child helper", () => {
         const real = LocalPkgSource.makeChildProcessSource({ workerCommand });
         const source = { ...real, readQuarantine: () => noQuarantine };
         const offer = yield* LocalPkgUpdates.checkLocalPackage({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectory,
           currentVersion: "0.0.49",
           appArch: "arm64",
@@ -251,6 +254,7 @@ describe("LocalPkgSource child helper", () => {
           const source = { ...real, readQuarantine: () => noQuarantine };
           const check = () =>
             LocalPkgUpdates.checkLocalPackage({
+              trustPolicy: LEGACY_UNSIGNED_POLICY,
               sourceDirectory,
               currentVersion: "0.0.49",
               appArch: "arm64",
@@ -410,6 +414,7 @@ describe("LocalPkgSource child helper", () => {
         });
         const check = () =>
           LocalPkgUpdates.checkLocalPackage({
+            trustPolicy: LEGACY_UNSIGNED_POLICY,
             sourceDirectory: directory,
             currentVersion: "0.0.49",
             appArch: "arm64",

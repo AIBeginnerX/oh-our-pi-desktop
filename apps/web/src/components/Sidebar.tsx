@@ -94,7 +94,11 @@ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useRightPanelStore } from "../rightPanelStore";
-import { readPreparedConnection } from "../state/session";
+import {
+  readEnvironmentAccessTier,
+  readPreparedConnection,
+  useEnvironmentAccessTiers,
+} from "../state/session";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import {
   readThreadShell,
@@ -112,6 +116,8 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import { buildThreadActionMenuItems } from "./threadActionMenu.logic";
+import { tierCanOperate } from "./chat/runtimeModeCeiling.logic";
+import { anyEnvironmentCanOperate, environmentCanOperate } from "./environmentOperate.logic";
 import {
   applySidebarThreadDrop,
   buildBulkTitleRegenerationContextMenuItem,
@@ -299,6 +305,20 @@ export default function Sidebar() {
   // the command was in flight, completing it must not yank them away.
   const routeThreadKeyRef = useRef(routeThreadKey);
   routeThreadKeyRef.current = routeThreadKey;
+
+  // Each environment grants this device its own tier. Controls that need operate scope show only
+  // where it is not known to be missing; an unloaded session counts as operating.
+  const environmentIds = useMemo(
+    () => environments.map((environment) => environment.environmentId),
+    [environments],
+  );
+  const environmentAccessTiers = useEnvironmentAccessTiers(environmentIds);
+  const canOperateAnywhere = anyEnvironmentCanOperate(
+    environmentAccessTiers,
+    environments
+      .filter((environment) => environment.connection.phase === "connected")
+      .map((environment) => environment.environmentId),
+  );
 
   const environmentLabelById = useMemo(
     () =>
@@ -628,7 +648,12 @@ export default function Sidebar() {
       if (capabilities?.threadActiveReorder === true) activeReorderable.add(threadKey);
       // Older servers retain their existing drag actions. Active placement
       // additionally requires its own ordering capability at the drop target.
-      if (capabilities?.threadPinning === true && capabilities.threadPinReorder === true) {
+      // Dragging pins, reorders and settles, all of which need operate scope.
+      if (
+        capabilities?.threadPinning === true &&
+        capabilities.threadPinReorder === true &&
+        environmentCanOperate(environmentAccessTiers, thread.environmentId)
+      ) {
         draggable.add(threadKey);
       }
       if (optimisticDrop?.key === threadKey) {
@@ -703,6 +728,7 @@ export default function Sidebar() {
       snoozeNow: preciseNow,
     };
   }, [
+    environmentAccessTiers,
     nowMinute,
     optimisticDrop,
     scopedProjectKeys,
@@ -2017,6 +2043,24 @@ export default function Sidebar() {
         pinnedCount: pinnedSelectedThreads.length,
       });
       const snoozePresets = resolveSnoozePresets(new Date(), timestampFormat);
+      // Every other action needs operate scope on each selected thread's environment, so a
+      // selection that reaches one without it can only be marked unread (a change on this device).
+      if (
+        !selectedThreads.every((thread) =>
+          tierCanOperate(readEnvironmentAccessTier(thread.environmentId)),
+        )
+      ) {
+        const readOnlyClicked = await settlePromise(() =>
+          api.contextMenu.show([{ id: "mark-unread", label: `Mark unread (${count})` }], position),
+        );
+        if (readOnlyClicked._tag === "Failure" || readOnlyClicked.value !== "mark-unread") return;
+        for (const threadKey of threadKeys) {
+          const thread = threadByKeyRef.current.get(threadKey);
+          markThreadUnread(threadKey, thread?.latestTurn?.completedAt);
+        }
+        clearSelection();
+        return;
+      }
       const clicked = await settlePromise(() =>
         api.contextMenu.show(
           [
@@ -2277,6 +2321,7 @@ export default function Sidebar() {
                 isRegeneratingTitle,
                 isRunning:
                   thread.session?.status === "running" && thread.session.activeTurnId != null,
+                canOperate: tierCanOperate(readEnvironmentAccessTier(thread.environmentId)),
                 supports: {
                   settlement: supportsSettlement,
                   autoSettleOptOut: supportsAutoSettleOptOut,
@@ -2667,6 +2712,7 @@ export default function Sidebar() {
                   handleProjectSettings={handleProjectSettings}
                 />
               }
+              canOperate={canOperateAnywhere}
               onNewProject={openAddProjectCommandPalette}
               onNewThread={handleNewThreadClick}
               newThreadDisabled={projects.length === 0}
@@ -3040,14 +3086,16 @@ export default function Sidebar() {
               {projects.length === 0 ? (
                 <>
                   <span>{t("No projects yet")}</span>
-                  <button
-                    type="button"
-                    onClick={openAddProjectCommandPalette}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-                  >
-                    <PlusIcon className="-mx-0.5 size-3" />
-                    {t("Add project")}
-                  </button>
+                  {canOperateAnywhere ? (
+                    <button
+                      type="button"
+                      onClick={openAddProjectCommandPalette}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                    >
+                      <PlusIcon className="-mx-0.5 size-3" />
+                      {t("Add project")}
+                    </button>
+                  ) : null}
                 </>
               ) : scopedEnvironment ? (
                 t("No threads in {name} yet", { name: scopedEnvironment.label })

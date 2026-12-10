@@ -168,6 +168,7 @@ export interface ProviderSkillTrialHandoff {
  * before any adapter entry; interrupts propagate.
  */
 export interface ProviderSendTurnOptions {
+  readonly assistantRoom?: { readonly review: boolean; readonly maySubmit: Effect.Effect<boolean> };
   readonly continuation?: ContinuationToken;
   readonly memoryHandoff?: ProviderMemoryHandoff;
   readonly skillTrialHandoff?: ProviderSkillTrialHandoff;

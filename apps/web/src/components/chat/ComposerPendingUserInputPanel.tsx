@@ -18,6 +18,8 @@ interface PendingUserInputPanelProps {
   onToggleOption: (questionId: string, optionValue: string) => void;
   onAdvance: () => void;
   onDismiss: (requestId: ApprovalRequestId) => void;
+  /** Why the device may not answer (view-only): options are disabled and the reason is shown. */
+  disabledReason?: string | null | undefined;
 }
 
 export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserInputPanel({
@@ -28,6 +30,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   onToggleOption,
   onAdvance,
   onDismiss,
+  disabledReason = null,
 }: PendingUserInputPanelProps) {
   if (pendingUserInputs.length === 0) return null;
   const activePrompt = pendingUserInputs[0];
@@ -37,7 +40,10 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
     <ComposerPendingUserInputCard
       key={activePrompt.requestId}
       prompt={activePrompt}
-      isResponding={respondingRequestIds.includes(activePrompt.requestId)}
+      isResponding={
+        respondingRequestIds.includes(activePrompt.requestId) || disabledReason !== null
+      }
+      disabledReason={disabledReason}
       answers={answers}
       questionIndex={questionIndex}
       onToggleOption={onToggleOption}
@@ -55,7 +61,9 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onToggleOption,
   onAdvance,
   onDismiss,
+  disabledReason,
 }: {
+  disabledReason: string | null;
   prompt: PendingUserInput;
   isResponding: boolean;
   answers: Record<string, PendingUserInputDraftAnswer>;
@@ -233,6 +241,9 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             <p className="text-sm text-foreground/85">{activeQuestion.question}</p>
             {activeQuestion.multiSelect ? (
               <p className="mt-1 text-secondary-label text-xs">Select one or more options.</p>
+            ) : null}
+            {disabledReason !== null ? (
+              <p className="mt-1 text-secondary-label text-xs">{disabledReason}</p>
             ) : null}
             <div className="mt-2 space-y-0.5">
               {activeQuestion.options.map((option, index) => {

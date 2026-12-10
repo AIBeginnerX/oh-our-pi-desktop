@@ -27,6 +27,8 @@ import { CrewScorecardSetting } from "./CrewScorecardSetting";
 import { DefaultCrewSetting } from "./DefaultCrewSetting";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { toastManager } from "../ui/toast";
+import { useEnvironmentRuntimeModeCeiling } from "../../state/session";
+import { isRuntimeModeSelectable } from "../chat/runtimeModeCeiling.logic";
 import { Switch } from "../ui/switch";
 import type { ProjectSettingsCategory } from "./ProjectSettingsPanel";
 import { searchableSetting } from "./settingsSearch";
@@ -79,6 +81,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const mixedModel = useScopedSettingsMixed(["defaultModelSelection"]);
   const mixedPermissions = useScopedSettingsMixed(["defaultRuntimeMode"]);
   const PermissionIcon = runtimeModeConfig[settings.defaultRuntimeMode].icon;
+  const runtimeModeCeiling = useEnvironmentRuntimeModeCeiling(
+    representative?.environmentId ?? null,
+  );
   const mixedWorkspace = useScopedSettingsMixed(["defaultThreadEnvMode"]);
   const mixedSubmodules = useScopedSettingsMixed(["worktreeSubmodules"]);
   const mixedBrowser = useScopedSettingsMixed(["enableAgentBrowserAccess"]);
@@ -332,7 +337,12 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                     const option = runtimeModeConfig[mode];
                     const Icon = option.icon;
                     return (
-                      <SelectItem key={mode} value={mode} className="min-w-64">
+                      <SelectItem
+                        key={mode}
+                        value={mode}
+                        className="min-w-64"
+                        disabled={!isRuntimeModeSelectable(mode, runtimeModeCeiling)}
+                      >
                         <div className="grid gap-0.5">
                           <span className="inline-flex items-center gap-1.5 font-medium">
                             <Icon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -345,6 +355,16 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                       </SelectItem>
                     );
                   })}
+                  {runtimeModeCeiling ? (
+                    <p className="max-w-64 px-2 py-1.5 text-xs leading-4 text-muted-foreground">
+                      {t(
+                        "This device is limited to {mode}. Pair it again with full access to go higher.",
+                        {
+                          mode: t(runtimeModeConfig[runtimeModeCeiling].label),
+                        },
+                      )}
+                    </p>
+                  ) : null}
                 </SelectPopup>
               </Select>
             }

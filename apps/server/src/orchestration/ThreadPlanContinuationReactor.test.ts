@@ -17,6 +17,8 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { ASSISTANT_WAKE_MESSAGE_PREFIX } from "../assistantInbox/wakeIdentity.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -247,6 +249,7 @@ const makeHarness = Effect.fn("makePlanContinuationHarness")(function* (input: {
   readonly settings: Partial<ServerSettings>;
   readonly shell: Shell;
   readonly detail: Detail;
+  readonly pendingMessageId?: string;
 }) {
   const settings = { ...DEFAULT_SERVER_SETTINGS, ...input.settings };
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
@@ -268,6 +271,10 @@ const makeHarness = Effect.fn("makePlanContinuationHarness")(function* (input: {
           Effect.andThen(Effect.succeedSome(input.shell as never)),
         ),
       getThreadDetailById: () => Effect.succeedSome(input.detail as never),
+    }),
+    Layer.mock(ProjectionTurnRepository)({
+      getByTurnId: () =>
+        Effect.succeedSome({ pendingMessageId: input.pendingMessageId ?? "human-1" } as never),
     }),
     Layer.succeed(
       ServerSettingsService,
@@ -312,6 +319,7 @@ const runTurnEnd = (input: {
   readonly settings: Partial<ServerSettings>;
   readonly shell?: Shell;
   readonly detail?: Detail;
+  readonly pendingMessageId?: string;
 }) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -320,6 +328,9 @@ const runTurnEnd = (input: {
         settings: input.settings,
         shell: input.shell ?? shell(),
         detail: input.detail ?? unfinished,
+        ...(input.pendingMessageId === undefined
+          ? {}
+          : { pendingMessageId: input.pendingMessageId }),
       });
       // The reactor stamps its start time when built; the turn then ends 9.5 minutes later.
       return yield* Effect.provide(
@@ -358,6 +369,16 @@ describe("ThreadPlanContinuationReactor", () => {
         messageId: start.message.messageId,
         completedSteps: 1,
       });
+    }),
+  );
+
+  it.effect("does not continue a turn that began from an assistant reply", () =>
+    Effect.gen(function* () {
+      const result = yield* runTurnEnd({
+        settings: { continueUnfinishedPlans: true },
+        pendingMessageId: `${ASSISTANT_WAKE_MESSAGE_PREFIX}exchange:1`,
+      });
+      expect(result.commands).toEqual([]);
     }),
   );
 

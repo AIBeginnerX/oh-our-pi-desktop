@@ -145,6 +145,18 @@ describe("LocalPkgTrust policy", () => {
     }),
   );
 
+  it.effect("admits signed-feed at runtime and still refuses developer-id", () =>
+    Effect.gen(function* () {
+      const signedFeed = { mode: "signed-feed" as const, feedKeys: [pin] };
+      assert.deepEqual(yield* EmbeddedPolicy.loadRuntimeTrustPolicy(signedFeed), signedFeed);
+      yield* expectFailure(
+        EmbeddedPolicy.loadRuntimeTrustPolicy({ mode: "signed-feed", feedKeys: [] }),
+        "config-invalid",
+      );
+      yield* expectFailure(EmbeddedPolicy.loadRuntimeTrustPolicy(policy), "config-invalid");
+    }),
+  );
+
   it.effect("keeps developer-id inactive at runtime until signed release binding exists", () =>
     Effect.gen(function* () {
       assert.deepEqual(yield* EmbeddedPolicy.loadEmbeddedTrustPolicy, {
@@ -632,6 +644,17 @@ describe("LocalPkgTrust verifyPublisher", () => {
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() => Effect.die(new Error("legacy trust spawned a tool"))),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("never spawns under the signed-feed policy", () =>
+    Trust.verifyPublisher({ mode: "signed-feed", feedKeys: [pin] }, staged).pipe(
+      Effect.provide(
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.die(new Error("signed-feed trust spawned a tool"))),
         ),
       ),
     ),

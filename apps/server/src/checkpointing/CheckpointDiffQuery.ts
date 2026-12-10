@@ -33,6 +33,17 @@ import type { CheckpointServiceError } from "./Errors.ts";
 import { checkpointRefForThreadTurn } from "./Utils.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
 
+/**
+ * `readablePaths` returns which of the repository-relative `paths` (under `root`) the caller may
+ * see. A diff then leaves out every other file, as the review diff does.
+ */
+export interface CheckpointDiffReadOptions {
+  readonly readablePaths?: (
+    root: string,
+    paths: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
+}
+
 /** Service tag for checkpoint diff queries. */
 export class CheckpointDiffQuery extends Context.Service<
   CheckpointDiffQuery,
@@ -44,6 +55,7 @@ export class CheckpointDiffQuery extends Context.Service<
      */
     readonly getTurnDiff: (
       input: OrchestrationGetTurnDiffInput,
+      options?: CheckpointDiffReadOptions,
     ) => Effect.Effect<OrchestrationGetTurnDiffResultType, CheckpointServiceError>;
 
     /**
@@ -53,6 +65,7 @@ export class CheckpointDiffQuery extends Context.Service<
      */
     readonly getFullThreadDiff: (
       input: OrchestrationGetFullThreadDiffInput,
+      options?: CheckpointDiffReadOptions,
     ) => Effect.Effect<OrchestrationGetFullThreadDiffResult, CheckpointServiceError>;
   }
 >()("t3/checkpointing/CheckpointDiffQuery") {}
@@ -80,8 +93,27 @@ export const make = Effect.gen(function* () {
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
 
+  /** The patch, without the files `options.readablePaths` does not allow. */
+  const readPatch = (
+    input: CheckpointStore.DiffCheckpointsInput,
+    options: CheckpointDiffReadOptions | undefined,
+  ) => {
+    const readable = options?.readablePaths;
+    if (readable === undefined) return checkpointStore.diffCheckpoints(input);
+    return Effect.gen(function* () {
+      const touched = (yield* checkpointStore.diffCheckpoints({ ...input, format: "paths" }))
+        .split("\0")
+        .filter((path) => path.length > 0);
+      const allowed = yield* readable(input.cwd, touched);
+      return yield* checkpointStore.diffCheckpoints({
+        ...input,
+        excludePaths: touched.filter((path) => !allowed.has(path)),
+      });
+    });
+  };
+
   const getTurnDiff: CheckpointDiffQuery["Service"]["getTurnDiff"] = Effect.fn("getTurnDiff")(
-    function* (input) {
+    function* (input, options) {
       const operation = "CheckpointDiffQuery.getTurnDiff";
       const ignoreWhitespace = input.ignoreWhitespace ?? true;
       yield* Effect.annotateCurrentSpan({
@@ -165,15 +197,16 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const diff = yield* checkpointStore
-        .diffCheckpoints({
+      const diff = yield* readPatch(
+        {
           cwd: workspaceCwd,
           fromCheckpointRef,
           toCheckpointRef,
           fallbackFromToHead: false,
           ignoreWhitespace,
-        })
-        .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
+        },
+        options,
+      ).pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
 
       const turnDiff = buildTurnDiffResult(input, diff);
       if (!isTurnDiffResult(turnDiff)) {
@@ -189,7 +222,7 @@ export const make = Effect.gen(function* () {
 
   const getFullThreadDiff: CheckpointDiffQuery["Service"]["getFullThreadDiff"] = Effect.fn(
     "CheckpointDiffQuery.getFullThreadDiff",
-  )(function* (input) {
+  )(function* (input, options) {
     const operation = "CheckpointDiffQuery.getFullThreadDiff";
     const ignoreWhitespace = input.ignoreWhitespace ?? true;
     yield* Effect.annotateCurrentSpan({
@@ -255,15 +288,16 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const diff = yield* checkpointStore
-      .diffCheckpoints({
+    const diff = yield* readPatch(
+      {
         cwd: workspaceCwd,
         fromCheckpointRef: checkpointRefForThreadTurn(input.threadId, 0),
         toCheckpointRef: threadContext.value.toCheckpointRef as CheckpointRef,
         fallbackFromToHead: false,
         ignoreWhitespace,
-      })
-      .pipe(Effect.withSpan("checkpoint.fullThread.diffCheckpoints"));
+      },
+      options,
+    ).pipe(Effect.withSpan("checkpoint.fullThread.diffCheckpoints"));
 
     const turnDiff = buildTurnDiffResult(
       {

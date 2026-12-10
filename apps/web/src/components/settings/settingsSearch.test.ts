@@ -181,6 +181,36 @@ describe("searchSettings", () => {
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
   });
 
+  it("hides device settings from a device that cannot operate and keeps them otherwise", () => {
+    const availability = {
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      hasMacProviderSettingsEnvironment: false,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      hasProjectMemoryTidy: false,
+      hasProjectMemoryDreaming: false,
+    };
+    const deviceIds = (canOperate?: boolean) =>
+      filterAvailableSettingsSearchItems({
+        ...availability,
+        ...(canOperate === undefined ? {} : { canOperate }),
+      })
+        .map((item) => item.id)
+        .filter((id) => id.startsWith("device-") || id === "agent-device-access");
+
+    expect(deviceIds(false)).toEqual([]);
+    expect(deviceIds(true)).toEqual([
+      "device-hosts",
+      "agent-device-access",
+      "device-hub",
+      "device-platform-support",
+    ]);
+    expect(deviceIds()).toEqual(deviceIds(true));
+  });
+
   it("offers Cursor Keychain settings only when a macOS provider environment is available", () => {
     const availability = {
       hasCloudPublicConfig: false,

@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
+  type RuntimeMode,
   type OrchestrationProjectShell,
   type OrchestrationThread,
   type ProviderSendTurnInput,
@@ -214,6 +215,7 @@ const runImport = (input: {
   readonly directory: ProviderSessionDirectory.ProviderSessionDirectory["Service"];
   readonly snapshots: ReturnType<typeof makeSnapshotsLayer>;
   readonly expectedWorkspaceRoot?: string;
+  readonly defaultRuntimeMode?: RuntimeMode;
 }) =>
   importRecentAgentThreads({
     projectId: PROJECT_ID,
@@ -225,9 +227,18 @@ const runImport = (input: {
     Effect.provideService(OrchestrationEngine.OrchestrationEngineService, input.engine),
     Effect.provideService(ProviderSessionDirectory.ProviderSessionDirectory, input.directory),
     Effect.provide(input.snapshots),
+    Effect.provide(
+      ServerSettingsService.layerTest(
+        input.defaultRuntimeMode === undefined
+          ? {}
+          : { defaultRuntimeMode: input.defaultRuntimeMode },
+      ),
+    ),
   );
 
-it.layer(NodeServices.layer)("AgentSessionImporter", (it) => {
+const importerLayer = Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest());
+
+it.layer(importerLayer)("AgentSessionImporter", (it) => {
   describe("importRecentAgentThreads", () => {
     it.effect("uses the project root and stores provider-specific resume cursors", () =>
       Effect.gen(function* () {
@@ -317,6 +328,51 @@ it.layer(NodeServices.layer)("AgentSessionImporter", (it) => {
           },
         ]);
       }),
+    );
+
+    it.effect.each(["full-access", "auto"] as const)(
+      "creates imported threads in the server default runtime mode (%s)",
+      (defaultRuntimeMode) =>
+        Effect.gen(function* () {
+          const commands: Array<OrchestrationCommand> = [];
+          const bindings: Array<ProviderSessionDirectory.ProviderRuntimeBinding> = [];
+          const scanner = AgentSessionScanner.AgentSessionScanner.of({
+            scan: Effect.die("unused"),
+            recentThreads: () => Stream.succeed(makeThreadOutcome(makeThread("codex"))),
+          });
+          const engine = OrchestrationEngine.OrchestrationEngineService.of({
+            dispatch: (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+            readEvents: () => Stream.empty,
+            readThreadEvents: () => Stream.empty,
+            getThreadReplayStats: () => Effect.die("unused"),
+            streamDomainEvents: Stream.empty,
+            subscribeDomainEvents: Effect.succeed(Stream.empty),
+            latestSequence: Effect.succeed(0),
+          });
+          const directory = ProviderSessionDirectory.ProviderSessionDirectory.of({
+            upsert: (binding) => Effect.sync(() => void bindings.push(binding)),
+            upsertIf: () => Effect.die("unused"),
+            upsertIfCurrent: () => Effect.die("unused"),
+            getProvider: () => Effect.die("unused"),
+            recordImportedTranscript: () => Effect.void,
+            getBinding: () => Effect.succeedNone,
+            listThreadIds: () => Effect.die("unused"),
+            listBindings: () => Effect.succeed([]),
+          });
+
+          yield* runImport({
+            scanner,
+            engine,
+            directory,
+            snapshots: makeSnapshotsLayer({ project: makeProject() }),
+            defaultRuntimeMode,
+          });
+
+          expect(commands.filter((command) => command.type === "thread.create")).toMatchObject([
+            { runtimeMode: defaultRuntimeMode },
+          ]);
+          expect(bindings).toMatchObject([{ runtimeMode: defaultRuntimeMode }]);
+        }),
     );
 
     it.effect("rejects a changed project root before scanning or writing", () =>
@@ -1384,6 +1440,7 @@ const integrationLayer = Layer.mergeAll(
   ProviderSafetyObservations.layer,
   ProviderSessionDirectoryLive.pipe(Layer.provide(integrationRuntimeRepository)),
   Layer.succeed(AgentSessionScanner.AgentSessionScanner, integrationScanner),
+  ServerSettingsService.layerTest(),
 ).pipe(
   Layer.provide(ThreadBackgroundLiveness.layer),
   Layer.provide(ThreadPlanProgress.layer),

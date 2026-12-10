@@ -556,6 +556,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       port: backendExposure.port,
       t3Home: environment.baseDir,
       host: backendExposure.bindHost,
+      remotePairing: backendExposure.remotePairing,
       desktopBootstrapToken: input.bootstrapToken,
       ...(environment.isPackaged &&
       Option.getOrUndefined(environment.buildProfileName) === "oop-desktop"

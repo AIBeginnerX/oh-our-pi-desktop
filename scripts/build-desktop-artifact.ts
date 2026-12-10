@@ -30,6 +30,7 @@ import {
   findTrustPolicyMarkers,
   parseTrustPolicy,
   type DeveloperIdTrustPolicy,
+  type SignedFeedTrustPolicy,
 } from "../apps/desktop/src/updates/LocalPkgTrustPolicy.ts";
 
 import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
@@ -907,7 +908,7 @@ export class MissingDesktopBuildInputError extends Schema.TaggedError<MissingDes
 export class EmbeddedTrustPolicyMismatchError extends Schema.TaggedError<EmbeddedTrustPolicyMismatchError>()(
   "EmbeddedTrustPolicyMismatchError",
   {
-    expectedMode: Schema.Literals(["legacy-unsigned", "developer-id"]),
+    expectedMode: Schema.Literals(["legacy-unsigned", "developer-id", "signed-feed"]),
     found: Schema.Literals(["none", "mismatch"]),
   },
 ) {
@@ -1514,6 +1515,73 @@ export class InvalidMacLocalIdentityError extends Schema.TaggedError<InvalidMacL
   }
 }
 
+export const FEED_SIGNING_PUBLIC_KEYS_ENV = "OOP_FEED_SIGNING_PUBLIC_KEYS";
+
+export const InvalidFeedSigningKeysReason = Schema.Literals([
+  "invalid-keys",
+  "requires-mac",
+  "conflicts-with-signed",
+  "conflicts-with-developer-id",
+  "requires-local-update-folder",
+  "conflicts-with-github",
+]);
+export type InvalidFeedSigningKeysReason = typeof InvalidFeedSigningKeysReason.Type;
+
+/** Rejects OOP_FEED_SIGNING_PUBLIC_KEYS. The message never echoes the keys. */
+export class InvalidFeedSigningKeysError extends Schema.TaggedError<InvalidFeedSigningKeysError>()(
+  "InvalidFeedSigningKeysError",
+  {
+    reason: InvalidFeedSigningKeysReason,
+  },
+) {
+  override get message(): string {
+    return `Cannot use ${FEED_SIGNING_PUBLIC_KEYS_ENV} (${this.reason}). It embeds 1 to 3 Ed25519 feed keys (64 lowercase hex characters, comma separated) into a macOS build that updates from a local folder with ad hoc or local-identity signing.`;
+  }
+}
+
+/**
+ * The `signed-feed` policy a build embeds, or `undefined` (legacy) when no keys are given. Keys that
+ * cannot be honored fail the build instead of being ignored, so a build that was meant to refuse
+ * unsigned feeds never silently accepts them.
+ */
+export const resolveSignedFeedPolicy = (input: {
+  readonly rawKeys: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly signingMode: BuildSigningMode;
+}): Effect.Effect<SignedFeedTrustPolicy | undefined, InvalidFeedSigningKeysError> =>
+  Effect.gen(function* () {
+    const rawKeys = input.rawKeys.trim();
+    if (rawKeys === "") return undefined;
+    if (input.platform !== "mac") {
+      return yield* new InvalidFeedSigningKeysError({ reason: "requires-mac" });
+    }
+    if (input.signingMode === "developer-id") {
+      return yield* new InvalidFeedSigningKeysError({ reason: "conflicts-with-developer-id" });
+    }
+    if (input.signingMode === "developer-id-passkey") {
+      return yield* new InvalidFeedSigningKeysError({ reason: "conflicts-with-signed" });
+    }
+    const policy = parseTrustPolicy({ mode: "signed-feed", feedKeys: rawKeys.split(",") });
+    if (policy?.mode !== "signed-feed") {
+      return yield* new InvalidFeedSigningKeysError({ reason: "invalid-keys" });
+    }
+    return policy;
+  });
+
+/** A `signed-feed` build needs a local update folder: a GitHub release feed carries no signature. */
+export const assertSignedFeedUpdateSource = (input: {
+  readonly localPkgTrustMarker: string;
+  readonly github: boolean;
+  readonly folder: boolean;
+}): Effect.Effect<void, InvalidFeedSigningKeysError> =>
+  decodeTrustPolicyMarker(input.localPkgTrustMarker)?.mode !== "signed-feed"
+    ? Effect.void
+    : input.github
+      ? Effect.fail(new InvalidFeedSigningKeysError({ reason: "conflicts-with-github" }))
+      : input.folder
+        ? Effect.void
+        : Effect.fail(new InvalidFeedSigningKeysError({ reason: "requires-local-update-folder" }));
+
 export interface MacDeveloperIdSigning {
   /** The exact `Developer ID Application: Name (TEAMID)` identity that was requested. */
   readonly identity: string;
@@ -1950,10 +2018,6 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
           ...(yield* MacDeveloperIdEnvConfig),
         })
       : undefined;
-  // Every other mode embeds the legacy policy, whatever pins or payload are in the environment.
-  const localPkgTrustMarker = encodeTrustPolicyMarker(
-    macDeveloperId?.localPkgTrustPolicy ?? LEGACY_UNSIGNED_POLICY,
-  );
   const signingMode: BuildSigningMode = macDeveloperId
     ? "developer-id"
     : resolveBooleanFlag(input.signed, env.signed)
@@ -1961,6 +2025,16 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
       : macLocalIdentity !== undefined
         ? "local-identity"
         : "adhoc";
+  // Every other mode embeds the legacy policy, whatever pins or payload are in the environment;
+  // only feed keys given for a local build turn it into signed-feed.
+  const signedFeedPolicy = yield* resolveSignedFeedPolicy({
+    rawKeys: yield* Config.String(FEED_SIGNING_PUBLIC_KEYS_ENV).pipe(Config.withDefault("")),
+    platform,
+    signingMode,
+  });
+  const localPkgTrustMarker = encodeTrustPolicyMarker(
+    macDeveloperId?.localPkgTrustPolicy ?? signedFeedPolicy ?? LEGACY_UNSIGNED_POLICY,
+  );
   const signed = signingMode === "developer-id" || signingMode === "developer-id-passkey";
   const verbose = resolveBooleanFlag(input.verbose, env.verbose);
 
@@ -3823,6 +3897,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
           localUpdateDirectory !== undefined || localUpdateCandidates !== undefined,
         )
       : undefined;
+  yield* assertSignedFeedUpdateSource({
+    localPkgTrustMarker: options.localPkgTrustMarker,
+    github: localUpdateGitHub !== undefined,
+    folder: localUpdateDirectory !== undefined || localUpdateCandidates !== undefined,
+  });
   const localUpdateConnectUrl =
     localUpdateDirectory === undefined
       ? undefined

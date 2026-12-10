@@ -16,6 +16,7 @@ export interface Exchange {
   readonly id: string;
   readonly account_key: string;
   readonly generation: number;
+  readonly room_delivery_id: string | null;
   readonly thread_id: string;
   readonly base_n: number | null;
   readonly sent_n: number | null;
@@ -65,11 +66,12 @@ export const makeRepository = Effect.gen(function* () {
     accountKey: string;
     generation: number;
     threadId: string;
+    roomDeliveryId?: string;
   }) {
     const now = yield* Clock.currentTimeMillis;
     const rows = yield* sql<Exchange>`
-      INSERT INTO assistant_exchange (id, account_key, generation, thread_id, status, created_at, updated_at)
-      VALUES (${input.id}, ${input.accountKey}, ${input.generation}, ${input.threadId}, 'sending', ${now}, ${now})
+      INSERT INTO assistant_exchange (id, account_key, generation, thread_id, room_delivery_id, status, created_at, updated_at)
+      VALUES (${input.id}, ${input.accountKey}, ${input.generation}, ${input.threadId}, ${input.roomDeliveryId ?? null}, 'sending', ${now}, ${now})
       ON CONFLICT DO NOTHING
       RETURNING *
     `;
@@ -136,6 +138,17 @@ export const makeRepository = Effect.gen(function* () {
       UPDATE assistant_exchange SET woken_n = max(woken_n, wake_reply_n)
       WHERE id = ${id} AND wake_message_id = ${messageId}
     `.pipe(Effect.asVoid);
+  /**
+   * A wake-up for replies up to this one is settled: a person declined it, or approved it and the
+   * turn started. Nothing else reads `woken_n` as anything but that, so the reactor and the card
+   * both leave the replies alone; they stay in the inbox, and a later reply is a new question.
+   * Keyed by reply number, not by wake message id, so it holds even if the attempt was cleared.
+   */
+  const settleWake = (id: string, replyN: number) =>
+    sql`
+      UPDATE assistant_exchange SET woken_n = max(woken_n, ${replyN})
+      WHERE id = ${id}
+    `.pipe(Effect.asVoid);
   const clearBusyWakeAttempt = (id: string, messageId: string) =>
     sql`
       UPDATE assistant_exchange SET wake_message_id = NULL
@@ -187,6 +200,7 @@ export const makeRepository = Effect.gen(function* () {
     ownSends,
     recordWakeAttempt,
     markWoken,
+    settleWake,
     clearBusyWakeAttempt,
     wakeWasAccepted,
     wakeLifecycle,

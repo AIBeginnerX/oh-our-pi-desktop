@@ -95,7 +95,7 @@ start)
 pair)
   T3="$HOME_DIR/runtime/versions/$2/t3"
   [ -x "$T3" ] || { printf 'The runtime %s that the running server uses is not installed under %s.\n' "$2" "$HOME_DIR/runtime/versions" >&2; exit 1; }
-  "$T3" pair --base-dir "$HOME_DIR" --label "$3" --ttl 1m
+  "$T3" pair --base-dir "$HOME_DIR" --label "$3" --ttl 1m --full-access || "$T3" pair --base-dir "$HOME_DIR" --label "$3" --ttl 1m
   ;;
 *)
   printf 'unknown step\n' >&2

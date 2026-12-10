@@ -25,6 +25,12 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import {
+  type ReadOnlySessionFilePolicyContext,
+  isDeniedWorkspaceRelativePath,
+  isDeniedWorkspaceRoot,
+  isInsideServerStateDirectory,
+} from "./readOnlySessionFilePolicy.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -110,10 +116,18 @@ export class WorkspaceFileSystem extends Context.Service<
     /**
      * Read a UTF-8 text file relative to the workspace root, or any host file by
      * absolute path when workspaceOnly is false or omitted.
+     *
+     * `readOnlySession` (only with `workspaceOnly`) is for a session without
+     * `orchestration:operate`: git metadata, credential files, git-ignored files, and files of
+     * a workspace that is not safe to show fail like a path outside the workspace, before the
+     * file is opened.
      */
     readonly readFile: (
       input: ProjectReadFileInput,
-      options?: { readonly workspaceOnly: boolean },
+      options?: {
+        readonly workspaceOnly: boolean;
+        readonly readOnlySession?: ReadOnlySessionFilePolicyContext;
+      },
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -126,6 +140,15 @@ export class WorkspaceFileSystem extends Context.Service<
      */
     readonly writeFile: (
       input: ProjectWriteFileInput,
+      options?: {
+        /**
+         * Also refuse a target inside git metadata: any `.git` path component (any letter
+         * case), whether named directly or reached through a symlink, and a `HEAD` directly in
+         * the workspace root (it would make the root a bare repository). A repository's hooks and
+         * config run commands, so a caller limited by a runtime mode ceiling must not write them.
+         */
+        readonly denyGitMetadata: boolean;
+      },
     ) => Effect.Effect<
       ProjectWriteFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -219,13 +242,53 @@ export const make = Effect.gen(function* () {
         realTargetPath,
       );
     }
-    return { relativePath: target.relativePath, realTargetPath };
+    return { relativePath: target.relativePath, realTargetPath, realWorkspaceRoot };
+  });
+
+  /** Fails like an escape from the workspace, so a caller cannot tell "denied" from "absent". */
+  const failIfUnreadableByReadOnlySession = Effect.fn(
+    "WorkspaceFileSystem.failIfUnreadableByReadOnlySession",
+  )(function* (
+    input: ProjectReadFileInput,
+    target: {
+      readonly relativePath: string;
+      readonly realTargetPath: string;
+      readonly realWorkspaceRoot: string | undefined;
+    },
+    policy: ReadOnlySessionFilePolicyContext,
+  ) {
+    const realRoot = target.realWorkspaceRoot;
+    const realRelativePath =
+      realRoot === undefined ? undefined : path.relative(realRoot, target.realTargetPath);
+    const readable =
+      realRoot !== undefined &&
+      realRelativePath !== undefined &&
+      !isDeniedWorkspaceRoot(realRoot, policy) &&
+      !isDeniedWorkspaceRelativePath(target.relativePath) &&
+      !isDeniedWorkspaceRelativePath(target.realTargetPath) &&
+      !isInsideServerStateDirectory(target.realTargetPath, policy) &&
+      (yield* workspaceEntries.readablePathsForReadOnlySession({
+        cwd: realRoot,
+        paths: [realRelativePath],
+        policy,
+      })).has(realRelativePath);
+    if (!readable) {
+      return yield* new WorkspaceFilePathEscapeError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedWorkspaceRoot: realRoot ?? input.cwd,
+        resolvedPath: target.realTargetPath,
+      });
+    }
   });
 
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
   )(function* (input, options) {
     const target = yield* resolveReadTarget(input, options?.workspaceOnly ?? false);
+    if (options?.workspaceOnly === true && options.readOnlySession !== undefined) {
+      yield* failIfUnreadableByReadOnlySession(input, target, options.readOnlySession);
+    }
     const realTargetPath = target.realTargetPath;
 
     return yield* Effect.acquireUseRelease(
@@ -317,7 +380,7 @@ export const make = Effect.gen(function* () {
 
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
-  )(function* (input) {
+  )(function* (input, options) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
       relativePath: input.relativePath,
@@ -368,6 +431,33 @@ export const make = Effect.gen(function* () {
       realWorkspaceRoot,
       realAncestorPath,
     );
+
+    if (options?.denyGitMetadata === true) {
+      // Judge both the requested path and where it really lands: a link inside the workspace can
+      // point at `.git/hooks`, which stays inside the root and passes the containment check.
+      const realTargetPath = path.join(
+        realAncestorPath,
+        path.relative(existingAncestor, target.absolutePath),
+      );
+      const touchesGitMetadata = [
+        path.relative(input.cwd, target.absolutePath),
+        path.relative(realWorkspaceRoot, realTargetPath),
+      ].some((relative) => {
+        const components = relative.split(/[\\/]/u);
+        return (
+          components.some((component) => component.toLowerCase() === ".git") ||
+          // Git treats a folder as a bare repository once `HEAD` sits directly in it, and then
+          // runs the commands its `config` names. A `HEAD` in a subfolder makes no repository.
+          (components.length === 1 && components[0]?.toLowerCase() === "head")
+        );
+      });
+      if (touchesGitMetadata) {
+        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+        });
+      }
+    }
 
     yield* fileSystem.makeDirectory(path.dirname(target.absolutePath), { recursive: true }).pipe(
       Effect.mapError(

@@ -54,6 +54,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribePreviewEvents
   | typeof WS_METHODS.subscribeDiscoveredLocalServers
   | typeof WS_METHODS.assistantInboxSubscribe
+  | typeof WS_METHODS.subscribeThreadProposals
   | typeof WS_METHODS.subscribeDeviceState
   | typeof WS_METHODS.subscribeResourceTelemetry
   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
@@ -186,6 +187,12 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
     cause: Cause.Cause<EnvironmentRpcStreamFailure<TTag>>,
   ) => Effect.Effect<void, never, never>;
   readonly retryExpectedFailureAfter?: Duration.Input;
+  /**
+   * Resubscribe on the same session after a defect, such as a chunk the client
+   * cannot decode. Without it a defect ends the subscription for good while the
+   * connection stays up, and the last received state stays on screen.
+   */
+  readonly retryDefectAfter?: Duration.Input;
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
 }
 
@@ -294,6 +301,16 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                               Stream.drain,
                             ),
                           ),
+                          Stream.concat(subscribeToSession()),
+                        );
+                      }
+                      if (
+                        options?.retryDefectAfter !== undefined &&
+                        !hasOnlyExpectedFailures &&
+                        !Cause.hasInterrupts(cause)
+                      ) {
+                        return Stream.fromEffect(Effect.sleep(options.retryDefectAfter)).pipe(
+                          Stream.drain,
                           Stream.concat(subscribeToSession()),
                         );
                       }

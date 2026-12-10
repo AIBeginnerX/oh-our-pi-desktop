@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthTerminalOperateScope,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -14,9 +15,15 @@ import {
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
   failEnvironmentNotFound,
+  failEnvironmentScopeRequired,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import {
+  enforceCommandCeiling,
+  workspacePathsOfCommand,
+} from "../auth/RuntimeModeCeilingPolicy.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import { usesProposalNamespace } from "../proposals/proposalIdentity.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 
@@ -97,22 +104,51 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "dispatch",
         Effect.fn("environment.orchestration.dispatch")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
-          yield* ProjectCloneTracker.rejectCommandsDuringClone(
-            projectCloneTracker,
+          const session = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          // `proposal:` ids belong to the server's approval of a suggestion.
+          if (usesProposalNamespace(args.payload)) {
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          }
+          // A device paired without full access drives agents only up to its ceiling.
+          const command = yield* enforceCommandCeiling(
             args.payload,
+            {
+              runtimeModeCeiling: session.runtimeModeCeiling,
+              hasTerminalScope: session.scopes.has(AuthTerminalOperateScope),
+            },
+            {
+              getThreadShell: projectionSnapshotQuery.getThreadShellById,
+              getProjectShell: projectionSnapshotQuery.getProjectShellById,
+            },
           ).pipe(
+            Effect.catchTags({
+              RuntimeModeCeilingError: () => failEnvironmentInvalidRequest("runtime_mode_ceiling"),
+              EnvironmentAuthorizationError: (error) =>
+                failEnvironmentScopeRequired(error.requiredScope),
+            }),
+          );
+          // This API cannot tell a registered folder from any other one, so a session with a
+          // ceiling may not name a folder in a command here (the WebSocket API checks them).
+          if (session.runtimeModeCeiling !== undefined) {
+            const named = workspacePathsOfCommand(command);
+            if (
+              named.projectRoots.length > 0 ||
+              named.worktreePaths.length > 0 ||
+              named.bootstrapProjectCwds.length > 0
+            ) {
+              return yield* failEnvironmentInvalidRequest("runtime_mode_ceiling");
+            }
+          }
+          yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command).pipe(
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_dispatch_failed", cause),
             ),
           );
-          const normalizedCommand = yield* normalizeDispatchCommand(args.payload).pipe(
+          const normalizedCommand = yield* normalizeDispatchCommand(command).pipe(
             Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")),
           );
           const result = yield* orchestrationEngine.dispatch(normalizedCommand).pipe(
-            Effect.tapError(() =>
-              cleanupFailedUploadedAttachments(args.payload, normalizedCommand),
-            ),
+            Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_dispatch_failed", cause),
             ),

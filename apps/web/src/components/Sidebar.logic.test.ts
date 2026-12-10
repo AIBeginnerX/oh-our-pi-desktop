@@ -814,6 +814,31 @@ describe("resolveSidebarThreadStatus", () => {
     ).toBe("approval");
   });
 
+  it("shows a waiting suggestion below approval, input and working, above stopped", () => {
+    const withProposal = { ...idle, hasPendingProposals: true, session: null };
+    expect(resolveSidebarThreadStatus(withProposal)).toBe("suggestion");
+    expect(resolveSidebarThreadStatus({ ...withProposal, session })).toBe("working");
+    expect(resolveSidebarThreadStatus({ ...withProposal, hasPendingUserInput: true })).toBe(
+      "input",
+    );
+    expect(resolveSidebarThreadStatus({ ...withProposal, hasPendingApprovals: true })).toBe(
+      "approval",
+    );
+    expect(
+      resolveSidebarThreadStatus({
+        ...withProposal,
+        session: {
+          ...session,
+          status: "error" as const,
+          lastError: INTERRUPTED_WORK_ERROR,
+        },
+      }),
+    ).toBe("suggestion");
+    expect(resolveSidebarThreadStatus({ ...idle, hasPendingProposals: false, session: null })).toBe(
+      "ready",
+    );
+  });
+
   it("reports working for running and starting sessions", () => {
     expect(resolveSidebarThreadStatus({ ...idle, session })).toBe("working");
     expect(

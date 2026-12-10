@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FileFinder } from "@ff-labs/fff-node";
@@ -8,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -20,6 +22,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return { ...actual, readdir: vi.fn(actual.readdir) };
 });
+
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 const TestLayer = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
@@ -829,6 +833,215 @@ it.layer(TestLayer, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           partialPath: yield* appendSeparator(cwd),
         });
         expect(result).toEqual({ parentPath: cwd, entries: [] });
+      }),
+    );
+  });
+
+  describe("for a session without orchestration:operate", () => {
+    const makePolicy = Effect.fn("makePolicy")(function* () {
+      return { homeDir: yield* makeTempDir(), stateDirs: [yield* makeTempDir()] };
+    });
+    const makeRepository = Effect.fn("makeRepository")(function* () {
+      const cwd = yield* makeTempDir({ prefix: "t3code-workspace-read-only-", git: true });
+      yield* writeTextFile(cwd, ".gitignore", "ignored.txt\n");
+      yield* writeTextFile(cwd, "src/keep.ts", "export const NEEDLE = 1;\n");
+      yield* writeTextFile(cwd, "ignored.txt", "NEEDLE ignored\n");
+      yield* writeTextFile(cwd, ".env", "NEEDLE=SECRET-SENTINEL\n");
+      yield* writeTextFile(cwd, "certs/server.pem", "NEEDLE SECRET-SENTINEL\n");
+      return cwd;
+    });
+
+    it.effect("leaves ignored files, secrets and .git out of listings and searches", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const cwd = yield* makeRepository();
+        const policy = yield* makePolicy();
+        const readOnlySession = { readOnlySession: policy };
+        const isHidden = (entryPath: string) =>
+          entryPath === "ignored.txt" ||
+          entryPath === ".env" ||
+          entryPath.endsWith(".pem") ||
+          entryPath.split("/").includes(".git");
+
+        const listed = yield* workspaceEntries.list({ cwd, directoryPath: "" }, readOnlySession);
+        expect(listed.entries.map((entry) => entry.path)).toContain("src");
+        expect(listed.entries.some((entry) => isHidden(entry.path))).toBe(false);
+
+        const everything = yield* workspaceEntries.list({ cwd }, readOnlySession);
+        expect(everything.entries.map((entry) => entry.path)).toContain("src/keep.ts");
+        expect(everything.entries.some((entry) => isHidden(entry.path))).toBe(false);
+
+        const found = yield* workspaceEntries.search(
+          { cwd, query: "", limit: 100 },
+          readOnlySession,
+        );
+        expect(found.entries.map((entry) => entry.path)).toContain("src/keep.ts");
+        expect(found.entries.some((entry) => isHidden(entry.path))).toBe(false);
+
+        const matches = yield* workspaceEntries.searchContents(
+          {
+            cwd,
+            query: "NEEDLE",
+            limit: 100,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          },
+          readOnlySession,
+        );
+        expect(matches.matches.map((match) => match.path)).toEqual(["src/keep.ts"]);
+        expect(encodeJson(matches)).not.toContain("SECRET-SENTINEL");
+      }),
+    );
+
+    it.effect("answers the same whether or not a refused file matches a search", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const policy = yield* makePolicy();
+        const readOnlySession = { readOnlySession: policy };
+        const build = Effect.fn("buildSearchRepository")(function* (input: {
+          readonly deniedMatches: boolean;
+          readonly allowedMatches: boolean;
+        }) {
+          const cwd = yield* makeTempDir({ prefix: "t3code-workspace-oracle-", git: true });
+          yield* writeTextFile(cwd, ".gitignore", "ignored.txt\n");
+          yield* writeTextFile(cwd, "a-first.txt", "ordinary\n");
+          yield* writeTextFile(cwd, ".npmrc", input.deniedMatches ? "ZETA-SECRET\n" : "plain\n");
+          yield* writeTextFile(cwd, "certs/server.pem", input.deniedMatches ? "ZETA\n" : "none\n");
+          yield* writeTextFile(cwd, "ignored.txt", input.deniedMatches ? "ZETA\n" : "none\n");
+          yield* writeTextFile(cwd, "z-last.txt", input.allowedMatches ? "ZETA allowed\n" : "x\n");
+          return cwd;
+        });
+        for (const allowedMatches of [false, true]) {
+          for (const limit of [1, 2, 10]) {
+            const outcomes = [];
+            for (const deniedMatches of [false, true]) {
+              const cwd = yield* build({ deniedMatches, allowedMatches });
+              outcomes.push(
+                yield* workspaceEntries.searchContents(
+                  {
+                    cwd,
+                    query: "ZETA",
+                    limit,
+                    caseSensitive: true,
+                    wholeWord: false,
+                    useRegex: true,
+                  },
+                  readOnlySession,
+                ),
+              );
+            }
+            expect(outcomes[1]).toEqual(outcomes[0]);
+            expect(encodeJson(outcomes)).not.toContain("SECRET");
+          }
+        }
+        // Path-name search: a refused `.npmrc` neither takes the one slot nor flips `truncated`.
+        const entryOutcomes = [];
+        for (const withDenied of [false, true]) {
+          const cwd = yield* makeTempDir({ prefix: "t3code-workspace-oracle-paths-", git: true });
+          yield* writeTextFile(cwd, "ok-npmrc.txt", "x\n");
+          if (withDenied) yield* writeTextFile(cwd, ".npmrc", "x\n");
+          entryOutcomes.push(
+            yield* workspaceEntries.search({ cwd, query: "npmrc", limit: 1 }, readOnlySession),
+          );
+        }
+        expect(entryOutcomes[1]).toEqual(entryOutcomes[0]);
+        expect(entryOutcomes[0]?.entries.map((entry) => entry.path)).toEqual(["ok-npmrc.txt"]);
+      }),
+    );
+
+    it.effect(
+      "refuses files of a nested repository or submodule and server state directories",
+      () =>
+        Effect.gen(function* () {
+          const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const cwd = yield* makeRepository();
+          yield* writeTextFile(cwd, "nested/inner.ts", "export {};\n");
+          yield* writeTextFile(cwd, "nested/deeper/file.ts", "export {};\n");
+          NodeChildProcess.execFileSync("git", ["init", "-q", `${cwd}/nested`]);
+          yield* writeTextFile(cwd, "gitlink/inner.ts", "export {};\n");
+          yield* writeTextFile(cwd, "gitlink/.git", "gitdir: ../elsewhere\n");
+          yield* writeTextFile(cwd, "state/settings.json", "{}\n");
+          const realCwd = yield* fileSystem.realPath(cwd);
+          const policy = {
+            homeDir: yield* makeTempDir(),
+            stateDirs: [`${realCwd}/state`],
+          };
+          const readable = yield* workspaceEntries.readablePathsForReadOnlySession({
+            cwd,
+            paths: [
+              "src/keep.ts",
+              "nested/inner.ts",
+              "nested/deeper/file.ts",
+              "gitlink/inner.ts",
+              "state/settings.json",
+            ],
+            policy,
+          });
+          expect([...readable]).toEqual(["src/keep.ts"]);
+        }),
+    );
+
+    it.effect("keeps listing a repository that holds a symbolic link out of the workspace", () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcessPlatform) === "win32") return;
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeRepository();
+        const outside = yield* makeTempDir({ prefix: "t3code-workspace-read-only-outside-" });
+        yield* writeTextFile(outside, "private.ts", "export const NEEDLE = 2;\n");
+        yield* fileSystem.symlink(outside, path.join(cwd, "linked-dir"));
+        yield* fileSystem.symlink(path.join(outside, "private.ts"), path.join(cwd, "linked.ts"));
+        const policy = yield* makePolicy();
+
+        const readable = yield* workspaceEntries.readablePathsForReadOnlySession({
+          cwd,
+          paths: ["src/keep.ts", "linked-dir/private.ts", "linked.ts", "linked-dir"],
+          policy,
+        });
+        expect([...readable]).toEqual(["src/keep.ts"]);
+      }),
+    );
+
+    it.effect("returns the same entries as before when no restriction is passed", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const cwd = yield* makeRepository();
+
+        const listed = yield* workspaceEntries.list({ cwd, directoryPath: "" });
+        expect(listed.entries.map((entry) => entry.path)).toContain(".env");
+      }),
+    );
+
+    it.effect("returns nothing for a folder that is not a git repository", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const cwd = yield* makeTempDir({ prefix: "t3code-workspace-read-only-plain-" });
+        yield* writeTextFile(cwd, "plain.txt", "NEEDLE");
+        const policy = yield* makePolicy();
+
+        const listed = yield* workspaceEntries.list(
+          { cwd, directoryPath: "" },
+          { readOnlySession: policy },
+        );
+        expect(listed.entries).toEqual([]);
+      }),
+    );
+
+    it.effect("returns nothing when the workspace is the home directory", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* makeRepository();
+        const stateDir = yield* makeTempDir();
+
+        const listed = yield* workspaceEntries.list(
+          { cwd, directoryPath: "" },
+          { readOnlySession: { homeDir: yield* fileSystem.realPath(cwd), stateDirs: [stateDir] } },
+        );
+        expect(listed.entries).toEqual([]);
       }),
     );
   });

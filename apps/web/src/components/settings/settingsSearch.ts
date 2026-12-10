@@ -67,6 +67,8 @@ export interface SettingsSearchItem {
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
   readonly requiresProjectMemoryTidy?: boolean;
+  /** Shown only where a session can operate; the server shows these settings to no one else. */
+  readonly operateOnly?: boolean;
   readonly requiresProjectMemoryDreaming?: boolean;
 }
 
@@ -81,6 +83,8 @@ export interface SettingsSearchAvailability {
   readonly hasThreadAutoSettlement: boolean;
   readonly hasProjectMemoryTidy: boolean;
   readonly hasProjectMemoryDreaming: boolean;
+  /** False when every connected environment is known not to let this device operate. */
+  readonly canOperate?: boolean;
 }
 
 /**
@@ -712,6 +716,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Device hosts",
     to: "/settings/integrations",
     searchTerms: ["ssh remote simulator emulator ios android mac mini identity key connection"],
+    operateOnly: true,
   },
   {
     id: "agent-device-access",
@@ -719,6 +724,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/integrations",
     targetId: "devices",
     searchTerms: ["allow simulator emulator ios android drive tools sessions"],
+    operateOnly: true,
   },
   {
     id: "device-hub",
@@ -726,6 +732,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/integrations",
     targetId: "devices",
     searchTerms: ["simulator emulator ios android install start"],
+    operateOnly: true,
   },
   {
     id: "device-platform-support",
@@ -733,6 +740,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/integrations",
     targetId: "devices",
     searchTerms: ["xcode android studio sdk avd runtime"],
+    operateOnly: true,
   },
   {
     id: "browser-profiles",
@@ -1117,7 +1125,8 @@ export function filterAvailableSettingsSearchItems(
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.requiresProjectMemoryDreaming || availability.hasProjectMemoryDreaming) &&
-      (!item.requiresProjectMemoryTidy || availability.hasProjectMemoryTidy),
+      (!item.requiresProjectMemoryTidy || availability.hasProjectMemoryTidy) &&
+      (!item.operateOnly || availability.canOperate !== false),
   );
 }
 

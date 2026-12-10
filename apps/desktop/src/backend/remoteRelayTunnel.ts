@@ -42,6 +42,7 @@ export function relayConnectUrl(relayUrl: string): string {
 function toNodeHeaders(
   headers: OopRelayRequestHead["headers"],
   relayHost: string,
+  relayProto: string,
 ): NodeHttp.OutgoingHttpHeaders {
   const result: Record<string, string> = {};
   for (const [name, value] of headers) {
@@ -49,12 +50,15 @@ function toNodeHeaders(
     const key = name.toLowerCase();
     // Drop client-supplied forwarding host headers and stamp the relay host so the
     // loopback backend always recognizes relayed HTTP traffic as remote.
-    if (key === "x-forwarded-host" || key === "forwarded") continue;
+    if (key === "x-forwarded-host" || key === "x-forwarded-proto" || key === "forwarded") continue;
     const existing = result[key];
     result[key] =
       existing === undefined ? value : `${existing}${key === "cookie" ? "; " : ", "}${value}`;
   }
   result["x-forwarded-host"] = relayHost;
+  // The phone reached the relay over its own scheme, so a client-supplied value must not decide
+  // whether the backend marks the session cookie Secure.
+  result["x-forwarded-proto"] = relayProto;
   return result;
 }
 
@@ -91,6 +95,7 @@ export function startRemoteRelayTunnel(input: {
   const createSocket: RelaySocketFactory =
     input.createSocket ?? ((url, protocols) => new WebSocket(url, [...protocols]));
   const relayHost = new URL(input.relayUrl).host;
+  const relayProto = new URL(input.relayUrl).protocol === "https:" ? "https" : "http";
   const requests = new Map<number, NodeHttp.ClientRequest>();
   const backendSockets = new Map<number, BackendSocket>();
   let relay: WebSocket | undefined;
@@ -116,7 +121,7 @@ export function startRemoteRelayTunnel(input: {
       port: input.backendPort(),
       method: head.method,
       path: head.path,
-      headers: toNodeHeaders(head.headers, relayHost),
+      headers: toNodeHeaders(head.headers, relayHost, relayProto),
     });
     requests.set(id, request);
     request.on("response", (response) => {
@@ -152,9 +157,12 @@ export function startRemoteRelayTunnel(input: {
     const headers: Record<string, string> = {};
     for (const [name, value] of open.headers) {
       const lower = name.toLowerCase();
-      if (lower !== "x-forwarded-host" && lower !== "forwarded") headers[name] = value;
+      if (lower !== "x-forwarded-host" && lower !== "x-forwarded-proto" && lower !== "forwarded") {
+        headers[name] = value;
+      }
     }
     headers["x-forwarded-host"] = relayHost;
+    headers["x-forwarded-proto"] = relayProto;
     const socket = new BackendWebSocket(`ws://127.0.0.1:${input.backendPort()}${open.path}`, {
       protocols: [...open.protocols],
       headers,

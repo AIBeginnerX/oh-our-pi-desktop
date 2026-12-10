@@ -23,6 +23,12 @@ import {
   type LocalPkgSource,
 } from "./LocalPkgSource.ts";
 import { githubReleaseDirectory, isGitHubRepository } from "./GitHubReleaseSource.ts";
+import {
+  FEED_SIGNATURE_FILE_NAME,
+  MAX_FEED_SIGNATURE_BYTES,
+  verifyFeedSignature,
+} from "./LocalPkgFeedSignature.ts";
+import type { TrustPolicy } from "./LocalPkgTrustPolicy.ts";
 
 export { LocalPkgUpdateError };
 
@@ -39,6 +45,9 @@ export { LocalPkgUpdateError };
  *
  * Trust model: the manifest hash only proves the staged bytes equal what the
  * folder published; anyone who can write the folder can replace both files.
+ * Under a `signed-feed` policy the manifest must also carry a publisher
+ * signature (`oop-update.json.sig`, see LocalPkgFeedSignature.ts), so that
+ * writing the folder is no longer enough.
  * Error messages are shown in the renderer and mirrored to remote clients, so
  * they never contain a path; only `code` (an errno or exit status) is kept.
  */
@@ -143,7 +152,7 @@ const readLocalSmallFile = (
   );
 
 /** Reads a small file from the update folder: at most `maxBytes`, a regular file only, never through a symlink. */
-const readSourceSmallFile = (
+const readSourceSmallBytes = (
   source: LocalPkgSource,
   path: string,
   maxBytes: number,
@@ -169,12 +178,15 @@ const readSourceSmallFile = (
         filled += chunk.length;
       }
       if (filled > maxBytes) return yield* new LocalPkgUpdateError({ reason: reasons.invalid });
-      return yield* Effect.try({
-        try: () => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
-        catch: () => new LocalPkgUpdateError({ reason: reasons.invalid }),
-      });
+      return Buffer.concat(chunks);
     }),
   );
+
+const decodeUtf8 = (bytes: Uint8Array, invalid: Reason) =>
+  Effect.try({
+    try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    catch: () => new LocalPkgUpdateError({ reason: invalid }),
+  });
 
 // ---------------------------------------------------------------------------
 // Configuration bundled with the app (oop-local-update.json)
@@ -441,31 +453,58 @@ export const checkLocalPackage = Effect.fn("desktop.updates.localPkg.check")(fun
   /** What a macOS feed names: an Installer package (folders) or the release disk image (GitHub). */
   readonly macPackage?: "pkg" | "dmg";
   readonly source?: LocalPkgSource;
+  /** Under `signed-feed` the manifest is only used once its signature file verifies; otherwise nothing more is read. */
+  readonly trustPolicy: TrustPolicy;
 }) {
   const source = input.source ?? defaultLocalPkgSource;
   const manifestPath = NodePath.join(input.sourceDirectory, MANIFEST_FILE_NAME);
   // The whole manifest read is bounded, not only each request: a folder that dribbles one
   // byte every few seconds must not stretch a check. Interruption closes the helper within
   // its own bound. (Staging a package has no total bound, only the per-request one.)
-  const read = yield* readSourceSmallFile(source, manifestPath, MAX_MANIFEST_BYTES, {
+  const readBounded = (
+    path: string,
+    maxBytes: number,
+    reasons: { readonly invalid: Reason; readonly unreadable: Reason },
+  ) =>
+    readSourceSmallBytes(source, path, maxBytes, reasons).pipe(
+      Effect.timeoutOption(SOURCE_IO_TIMEOUT),
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.fail(new LocalPkgUpdateError({ reason: "source-timeout" })),
+          onSome: Effect.succeed,
+        }),
+      ),
+    );
+  const read = yield* readBounded(manifestPath, MAX_MANIFEST_BYTES, {
     invalid: "manifest-invalid",
     unreadable: "folder-unavailable",
-  }).pipe(
-    Effect.timeoutOption(SOURCE_IO_TIMEOUT),
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.fail(new LocalPkgUpdateError({ reason: "source-timeout" })),
-        onSome: Effect.succeed,
-      }),
-    ),
-    Effect.result,
-  );
+  }).pipe(Effect.result);
   // A GitHub release without this platform's feed has nothing to offer yet; it is not an error.
   if (Result.isFailure(read) && read.failure.reason === "release-feed-missing") {
     return Option.none();
   }
   if (Result.isFailure(read)) return yield* read.failure;
-  const text = read.success;
+  const manifestBytes = read.success;
+  if (input.trustPolicy.mode === "signed-feed") {
+    // The signature covers these exact bytes and is checked before they are decoded, so
+    // nothing derived from an unsigned manifest is ever used. A source that cannot supply
+    // the signature file (the GitHub release source) fails here, closed.
+    const signatureFileBytes = yield* readBounded(
+      NodePath.join(input.sourceDirectory, FEED_SIGNATURE_FILE_NAME),
+      MAX_FEED_SIGNATURE_BYTES,
+      { invalid: "feed-signature-invalid", unreadable: "feed-signature-missing" },
+    );
+    if (
+      !verifyFeedSignature({
+        manifestBytes,
+        signatureFileBytes,
+        feedKeys: input.trustPolicy.feedKeys,
+      })
+    ) {
+      return yield* new LocalPkgUpdateError({ reason: "feed-signature-invalid" });
+    }
+  }
+  const text = yield* decodeUtf8(manifestBytes, "manifest-invalid");
   const manifest = yield* decodeManifestJson(text).pipe(
     Effect.mapError(() => new LocalPkgUpdateError({ reason: "manifest-invalid" })),
   );
@@ -514,6 +553,7 @@ export const checkLocalPackageIn = Effect.fn("desktop.updates.localPkg.checkIn")
   readonly platform?: "darwin" | "win32";
   readonly macPackage?: "pkg" | "dmg";
   readonly source?: LocalPkgSource;
+  readonly trustPolicy: TrustPolicy;
 }) {
   let last: LocalPkgUpdateError | undefined;
   for (const sourceDirectory of input.sourceDirectories) {
@@ -525,6 +565,7 @@ export const checkLocalPackageIn = Effect.fn("desktop.updates.localPkg.checkIn")
         ...(input.platform === undefined ? {} : { platform: input.platform }),
         ...(input.macPackage === undefined ? {} : { macPackage: input.macPackage }),
         ...(input.source === undefined ? {} : { source: input.source }),
+        trustPolicy: input.trustPolicy,
       }),
     );
     if (Result.isSuccess(result)) return { sourceDirectory, offered: result.success };

@@ -26,8 +26,9 @@ class GatewayListStatusError extends Schema.TaggedError<GatewayListStatusError>(
 
 /**
  * The environments the host forwards for this client. An older host without the gateway
- * answers 404, which means "none"; any other failure fails so the caller can keep the list it
- * already has.
+ * answers 404, which means "none"; so does a session without `orchestration:operate` (403, a
+ * view-only device cannot use the gateway); any other failure fails so the caller can keep the
+ * list it already has.
  */
 export const fetchGatewayEnvironments = Effect.fn("web.connectionGateway.fetchEnvironments")(
   function* (hostOrigin: string) {
@@ -35,7 +36,7 @@ export const fetchGatewayEnvironments = Effect.fn("web.connectionGateway.fetchEn
     const response = yield* client
       .execute(HttpClientRequest.get(new URL(GATEWAY_ENVIRONMENTS_PATH, hostOrigin).toString()))
       .pipe(Effect.timeout(GATEWAY_LIST_TIMEOUT));
-    if (response.status === 404) {
+    if (response.status === 404 || response.status === 403) {
       return [] satisfies ReadonlyArray<GatewayEnvironment>;
     }
     if (response.status < 200 || response.status >= 300) {

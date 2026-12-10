@@ -1,5 +1,6 @@
 import * as SchemaGetter from "effect/SchemaGetter";
 import * as AssistantInbox from "./assistantInbox.ts";
+import * as AssistantRoom from "./assistantRoom.ts";
 import { SideQuestionInput, SideQuestionResult } from "./sideQuestion.ts";
 import {
   ProviderContextBreakdownInput,
@@ -145,6 +146,7 @@ import {
   ClientOrchestrationCommand,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
+  RuntimeModeCeilingError,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetThreadHandoffSeedError,
@@ -397,6 +399,15 @@ import {
   SourceControlRepositoryInfo,
   SourceControlRepositoryLookupInput,
 } from "./sourceControl.ts";
+import {
+  ThreadProposal,
+  ThreadProposalError,
+  ThreadProposalEvent,
+  ThreadProposalResolveInput,
+  ThreadProposalSubmitInput,
+  ThreadProposalSubscribeInput,
+  ThreadProposalWithdrawInput,
+} from "./threadProposal.ts";
 import { VcsError } from "./vcs.ts";
 
 export const WS_METHODS = {
@@ -481,9 +492,18 @@ export const WS_METHODS = {
   previewAutomationRespond: "previewAutomation.respond",
   previewAutomationFocusHost: "previewAutomation.focusHost",
 
+  // "View and suggest" devices propose message text; an operating session decides on it.
+  threadProposalSubmit: "threadProposal.submit",
+  threadProposalWithdraw: "threadProposal.withdraw",
+  threadProposalResolve: "threadProposal.resolve",
+  subscribeThreadProposals: "subscribeThreadProposals",
   assistantInboxStatus: "assistantInbox.status",
   assistantInboxSubscribe: "assistantInbox.subscribe",
   assistantInboxSend: "assistantInbox.send",
+  assistantRoomStart: "assistantRoom.start",
+  assistantRoomStop: "assistantRoom.stop",
+  assistantRoomForward: "assistantRoom.forward",
+  assistantRoomTimeline: "assistantRoom.timeline",
   assistantInboxAnswer: "assistantInbox.answer",
   assistantInboxCancel: "assistantInbox.cancel",
   assistantInboxAccountsList: "assistantInbox.accounts.list",
@@ -820,7 +840,11 @@ const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
 const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   payload: Schema.Struct({ patch: ServerSettingsPatch }),
   success: ServerSettings,
-  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+  error: Schema.Union([
+    ServerSettingsError,
+    RuntimeModeCeilingError,
+    EnvironmentAuthorizationError,
+  ]),
 });
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
@@ -947,7 +971,7 @@ export const WsUsageGetThreadResultsRpc = Rpc.make(WS_METHODS.usageGetThreadResu
 const WsCrewRetryTaskRpc = Rpc.make(WS_METHODS.crewRetryTask, {
   payload: CrewRetryTaskInput,
   success: CrewRetryTaskResult,
-  error: Schema.Union([CrewRetryTaskError, EnvironmentAuthorizationError]),
+  error: Schema.Union([CrewRetryTaskError, RuntimeModeCeilingError, EnvironmentAuthorizationError]),
 });
 
 const WsCrewStopTasksRpc = Rpc.make(WS_METHODS.crewStopTasks, {
@@ -1896,6 +1920,31 @@ const AssistantInboxDefect = Schema.Unknown.pipe(
   }),
 );
 
+const WsThreadProposalSubmitRpc = Rpc.make(WS_METHODS.threadProposalSubmit, {
+  payload: ThreadProposalSubmitInput,
+  success: ThreadProposal,
+  error: Schema.Union([ThreadProposalError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadProposalWithdrawRpc = Rpc.make(WS_METHODS.threadProposalWithdraw, {
+  payload: ThreadProposalWithdrawInput,
+  success: Schema.Void,
+  error: Schema.Union([ThreadProposalError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadProposalResolveRpc = Rpc.make(WS_METHODS.threadProposalResolve, {
+  payload: ThreadProposalResolveInput,
+  success: ThreadProposal,
+  error: Schema.Union([ThreadProposalError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeThreadProposalsRpc = Rpc.make(WS_METHODS.subscribeThreadProposals, {
+  payload: ThreadProposalSubscribeInput,
+  success: ThreadProposalEvent,
+  error: Schema.Union([ThreadProposalError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
 const WsAssistantInboxStatusRpc = Rpc.make(WS_METHODS.assistantInboxStatus, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ enabled: Schema.Boolean }),
@@ -1914,6 +1963,33 @@ const WsAssistantInboxSubscribeRpc = Rpc.make(WS_METHODS.assistantInboxSubscribe
 const WsAssistantInboxSendRpc = Rpc.make(WS_METHODS.assistantInboxSend, {
   payload: AssistantInbox.AssistantInboxSendInput,
   success: AssistantInbox.AssistantInboxSendResult,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantRoomStartRpc = Rpc.make(WS_METHODS.assistantRoomStart, {
+  payload: AssistantRoom.AssistantRoomStartInput,
+  success: AssistantRoom.AssistantRoomStartResult,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+const WsAssistantRoomStopRpc = Rpc.make(WS_METHODS.assistantRoomStop, {
+  payload: AssistantRoom.AssistantRoomStopInput,
+  success: Schema.Void,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantRoomForwardRpc = Rpc.make(WS_METHODS.assistantRoomForward, {
+  payload: AssistantRoom.AssistantRoomForwardInput,
+  success: AssistantRoom.AssistantRoomForwardResult,
+  error: AssistantInboxError,
+  defect: AssistantInboxDefect,
+});
+
+const WsAssistantRoomTimelineRpc = Rpc.make(WS_METHODS.assistantRoomTimeline, {
+  payload: AssistantRoom.AssistantRoomTimelineInput,
+  success: AssistantRoom.AssistantRoomTimelineResult,
   error: AssistantInboxError,
   defect: AssistantInboxDefect,
 });
@@ -2046,7 +2122,11 @@ const WsSubscribeDeviceStateRpc = Rpc.make(WS_METHODS.subscribeDeviceState, {
 const WsOrchestrationDispatchCommandRpc = Rpc.make(ORCHESTRATION_WS_METHODS.dispatchCommand, {
   payload: ClientOrchestrationCommand,
   success: OrchestrationRpcSchemas.dispatchCommand.output,
-  error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]),
+  error: Schema.Union([
+    OrchestrationDispatchCommandError,
+    RuntimeModeCeilingError,
+    EnvironmentAuthorizationError,
+  ]),
 });
 
 const WsOrchestrationGetWorkflowScriptRpc = Rpc.make(ORCHESTRATION_WS_METHODS.getWorkflowScript, {
@@ -2350,9 +2430,17 @@ export const WsRpcGroup = RpcGroup.make(
   WsPreviewAutomationFocusHostRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeDiscoveredLocalServersRpc,
+  WsThreadProposalSubmitRpc,
+  WsThreadProposalWithdrawRpc,
+  WsThreadProposalResolveRpc,
+  WsSubscribeThreadProposalsRpc,
   WsAssistantInboxStatusRpc,
   WsAssistantInboxSubscribeRpc,
   WsAssistantInboxSendRpc,
+  WsAssistantRoomStartRpc,
+  WsAssistantRoomStopRpc,
+  WsAssistantRoomForwardRpc,
+  WsAssistantRoomTimelineRpc,
   WsAssistantInboxAnswerRpc,
   WsAssistantInboxCancelRpc,
   WsAssistantInboxAccountsListRpc,

@@ -611,6 +611,7 @@ export const make = Effect.gen(function* () {
           ? { macPackage: "dmg" as const }
           : {}),
         ...(mode.source === undefined ? {} : { source: mode.source }),
+        trustPolicy: mode.trustPolicy,
       });
       yield* Ref.set(localSourceDirectoryRef, Option.some(checked.sourceDirectory));
       return checked.offered;
@@ -953,13 +954,14 @@ export const make = Effect.gen(function* () {
 
   // Publisher trust and release binding for the staged copy, between two checks
   // of its bytes so that what the OS tools assessed is what the Installer opens.
-  // A legacy policy checks nothing here: no tool runs and the bytes are not
-  // re-read.
+  // A legacy or signed-feed policy checks nothing here: no tool runs and the
+  // bytes are not re-read. A signed feed was verified on the manifest at check
+  // time, and the staged size and hash come from that exact manifest.
   const verifyPublisherTrust = (
     mode: LocalReadyMode,
     staged: LocalPkgUpdates.StagedPkg,
   ): Effect.Effect<void, LocalPkgUpdates.LocalPkgUpdateError> =>
-    mode.trustPolicy.mode === "legacy-unsigned"
+    mode.trustPolicy.mode !== "developer-id"
       ? Effect.void
       : trust.verifyPublisher(mode.trustPolicy, staged).pipe(
           Effect.andThen(() => trust.verifyBinding(staged, environment.appVersion)),

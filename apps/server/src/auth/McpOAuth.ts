@@ -13,6 +13,8 @@ import {
   type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  exceedsRuntimeModeCeiling,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Clock from "effect/Clock";
@@ -223,7 +225,12 @@ export class McpOAuth extends Context.Service<
       request: HttpServerRequest.HttpServerRequest,
       authorization: AuthorizationRequest,
     ) => Effect.Effect<
-      | { readonly csrfToken: string; readonly scopes: ReadonlyArray<AuthEnvironmentScope> }
+      | {
+          readonly csrfToken: string;
+          readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+          /** Set when the session was paired without full access. */
+          readonly runtimeModeCeiling?: RuntimeMode;
+        }
       | undefined
     >;
     /** Approves and returns the URL to send the browser to. */
@@ -399,7 +406,13 @@ const make = Effect.gen(function* () {
         // Approving manages access, and a session may only hand out scopes it holds.
         session.scopes.includes(AuthAccessWriteScope) &&
         session.scopes.includes(AuthOrchestrationReadScope)
-          ? { csrfToken: csrfToken(session.sessionId, authorization), scopes: session.scopes }
+          ? {
+              csrfToken: csrfToken(session.sessionId, authorization),
+              scopes: session.scopes,
+              ...(session.runtimeModeCeiling
+                ? { runtimeModeCeiling: session.runtimeModeCeiling }
+                : {}),
+            }
           : undefined,
       ),
       Effect.orElseSucceed(() => undefined),
@@ -453,7 +466,11 @@ const make = Effect.gen(function* () {
           !timingSafeEqualBase64Url(decision.csrfToken, session.csrfToken) ||
           !EnvironmentAuth.mcpClientScopes(decision.access).every((scope) =>
             session.scopes.includes(scope),
-          )
+          ) ||
+          // A session limited to a runtime mode ceiling cannot approve an agent above it.
+          (session.runtimeModeCeiling !== undefined &&
+            decision.access !== "read-only" &&
+            exceedsRuntimeModeCeiling(decision.access, session.runtimeModeCeiling))
         ) {
           return yield* new McpOAuthPageError({
             description: "Your session cannot approve this request. Enter a pairing code instead.",

@@ -34,6 +34,11 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag } from "effect/unstable/cli";
 import {
+  resolveViewAndSuggestLink,
+  viewAndSuggestFlag,
+  type ViewAndSuggestLink,
+} from "./viewAndSuggest.ts";
+import {
   FetchHttpClient,
   HttpClient,
   HttpClientRequest,
@@ -461,13 +466,17 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly config: ServerConfig.ServerConfig["Service"];
   readonly ttl: Option.Option<Duration.Duration>;
   readonly label: Option.Option<string>;
+  readonly fullAccess: boolean;
+  readonly suggest: ViewAndSuggestLink | undefined;
 }) {
+  const suggest = input.suggest;
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     return yield* environmentAuth.createPairingLink({
-      scopes: AuthStandardClientScopes,
+      scopes: suggest?.scopes ?? AuthStandardClientScopes,
       subject: "one-time-token",
-      label: Option.getOrElse(input.label, () => "oop server pair"),
+      label: suggest?.label ?? Option.getOrElse(input.label, () => "oop server pair"),
+      fullAccess: input.fullAccess,
       ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
     });
   }).pipe(
@@ -493,6 +502,13 @@ const labelFlag = Flag.String("label").pipe(
   Flag.optional,
 );
 
+const fullAccessFlag = Flag.Boolean("full-access").pipe(
+  Flag.withDescription(
+    "For the owner's own client on this computer: no runtime mode ceiling and terminal access. Without it the link is limited to the auto mode and no terminals.",
+  ),
+  Flag.withDefault(false),
+);
+
 const tailscaleFlag = Flag.Boolean("tailscale").pipe(
   Flag.withDescription(
     "Publish the server over Tailscale Serve HTTPS and pair through the tailnet URL.",
@@ -510,6 +526,8 @@ export const pairCommand = Command.make("pair", {
   baseDir: baseDirFlag,
   ttl: ttlFlag,
   label: labelFlag,
+  fullAccess: fullAccessFlag,
+  viewAndSuggest: viewAndSuggestFlag,
   tailscale: tailscaleFlag,
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
@@ -518,6 +536,8 @@ export const pairCommand = Command.make("pair", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      // Refuse bad flag combinations before looking for a server or touching Tailscale.
+      const suggest = flags.viewAndSuggest ? yield* resolveViewAndSuggestLink(flags) : undefined;
       const cliLogLevel = yield* GlobalFlag.LogLevel;
       // Default to Warn so storage/migration chatter cannot bury the QR code;
       // an explicit --log-level still wins.
@@ -549,7 +569,13 @@ export const pairCommand = Command.make("pair", {
       }
 
       const config = yield* makePairServerConfig({ target, logLevel });
-      const issued = yield* mintPairingLink({ config, ttl: flags.ttl, label: flags.label });
+      const issued = yield* mintPairingLink({
+        config,
+        ttl: flags.ttl,
+        label: flags.label,
+        fullAccess: flags.fullAccess,
+        suggest,
+      });
       const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
 
       yield* Console.log(

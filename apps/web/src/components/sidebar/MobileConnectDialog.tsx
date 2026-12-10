@@ -33,8 +33,10 @@ import { QRCodeSvg } from "../ui/qr-code";
 import { Spinner } from "../ui/spinner";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import {
+  exposureModeToRequestForMobile,
   mobileConnectEndpoints,
   mobileConnectQrValue,
+  mobileConnectView,
   mobileEndpointHint,
 } from "./mobileConnect.logic";
 
@@ -158,11 +160,12 @@ function MobileConnectPanel() {
   const mode = useClientSettings(selectMobileConnectMode);
   const updateClientSettings = useUpdateClientSettings();
   const networkAccess = useEnvironmentQuery(desktopNetworkAccessStateAtom);
-  const isNetworkAccessible = networkAccess.data?.serverExposureState.mode === "network-accessible";
+  const exposureMode = networkAccess.data?.serverExposureState.mode ?? "local-only";
   const endpoints = useMemo(
     () => mobileConnectEndpoints(networkAccess.data?.advertisedEndpoints ?? []),
     [networkAccess.data],
   );
+  const view = mobileConnectView(exposureMode, endpoints.length);
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(null);
   const endpoint =
     endpoints.find((candidate) => candidate.id === selectedEndpointId) ?? endpoints[0] ?? null;
@@ -200,10 +203,11 @@ function MobileConnectPanel() {
   // One credential per dialog open; the ref keeps StrictMode's double effect from minting two.
   const requestedInitialPairing = useRef(false);
   useEffect(() => {
-    if (!isNetworkAccessible || requestedInitialPairing.current) return;
+    if (view !== "qr" && view !== "no-address") return;
+    if (requestedInitialPairing.current) return;
     requestedInitialPairing.current = true;
     void createPairing();
-  }, [createPairing, isNetworkAccessible]);
+  }, [createPairing, view]);
 
   const enableNetworkAccess = useCallback(async () => {
     const bridge = window.desktopBridge;
@@ -212,14 +216,16 @@ function MobileConnectPanel() {
     setError(null);
     try {
       // The desktop relaunches when the mode changes; the setting persists across restarts.
-      await bridge.setServerExposureMode("network-accessible");
+      // Only tunnels open here; plaintext LAN access is a separate choice in Settings.
+      const requested = exposureModeToRequestForMobile(exposureMode);
+      if (requested !== null) await bridge.setServerExposureMode(requested);
       refreshDesktopNetworkAccessState();
     } catch (cause) {
       setError(errorMessage(cause, "Could not allow mobile connections."));
     } finally {
       setIsEnablingNetwork(false);
     }
-  }, []);
+  }, [exposureMode]);
 
   const pairingUrl =
     pairing && endpoint ? resolveDesktopPairingUrl(endpoint.httpBaseUrl, pairing.credential) : null;
@@ -241,12 +247,12 @@ function MobileConnectPanel() {
     );
   }
 
-  if (!isNetworkAccessible) {
+  if (view === "off") {
     return (
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
           {t(
-            "Mobile connections are off. Allowing them lets paired phones reach this computer over your network. OOP will restart once.",
+            "Mobile connections are off. Allowing them lets paired phones reach this computer through a relay or Tailscale Serve. OOP will restart once.",
           )}
         </p>
         {error ? <p className="text-sm text-destructive">{error}</p> : null}
@@ -262,8 +268,11 @@ function MobileConnectPanel() {
     return (
       <div className="space-y-3">
         <p className="text-sm text-muted-foreground">
-          No network address your phone can reach. Connect this computer to Wi-Fi or Tailscale, then
-          check again.
+          {view === "no-tunnel"
+            ? t(
+                "Remote access is on, but no relay or Tailscale Serve address is set up yet. Set up a relay below, or turn on Tailscale Serve or direct access on your network in Settings → Connections.",
+              )
+            : "No network address your phone can reach. Connect this computer to Wi-Fi or Tailscale, then check again."}
         </p>
         <Button variant="outline" onClick={refreshDesktopNetworkAccessState}>
           Check again
@@ -381,6 +390,9 @@ function MobileConnectPanel() {
           : t("Scan with your phone camera to open OOP in the browser.")}{" "}
         {t(
           "Once paired, the phone reconnects on its own whenever this computer is online. Manage paired phones in Settings → Connections.",
+        )}{" "}
+        {t(
+          "A phone paired this way cannot use Full access or open terminals. To allow that, create a pairing link in Settings → Connections.",
         )}
       </p>
       {/* App store links go here once the listings are public. */}

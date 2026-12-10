@@ -169,8 +169,20 @@ const cloneUrls = (raw: typeof RepositorySchema.Type) => ({
   url: raw.clone_url,
   sshUrl: raw.ssh_url,
 });
-const repositoryPath = (repository: string) =>
-  `repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
+const repositoryPath = (cwd: string, repository: string) => {
+  const segments = repository.split("/");
+  // A `.`/`..` element would walk out of `repos/` once the server normalizes the path.
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return Effect.fail(
+      new ForgejoCli.ForgejoCliError({
+        command: "tea",
+        cwd,
+        detail: "Repository must be written as owner/name.",
+      }),
+    );
+  }
+  return Effect.succeed(`repos/${segments.map(encodeURIComponent).join("/")}`);
+};
 
 export const make = Effect.gen(function* () {
   const cli = yield* ForgejoCli.ForgejoCli;
@@ -222,7 +234,7 @@ export const make = Effect.gen(function* () {
         detail: "Specify a pull request number or Forgejo pull request URL.",
       });
     return yield* request(
-      { ...input, path: `${repositoryPath(repo.repository)}/pulls/${number}` },
+      { ...input, path: `${yield* repositoryPath(input.cwd, repo.repository)}/pulls/${number}` },
       ForgejoPullRequestSchema,
     );
   });
@@ -239,7 +251,7 @@ export const make = Effect.gen(function* () {
           const items = yield* request(
             {
               ...input,
-              path: `${repositoryPath(repo.repository)}/pulls?state=${input.state === "merged" ? "closed" : input.state}&sort=recentupdate&limit=50&page=${page}`,
+              path: `${yield* repositoryPath(input.cwd, repo.repository)}/pulls?state=${input.state === "merged" ? "closed" : input.state}&sort=recentupdate&limit=50&page=${page}`,
             },
             Schema.Array(ForgejoPullRequestSchema),
           );
@@ -270,7 +282,7 @@ export const make = Effect.gen(function* () {
         const head = SourceControlProvider.sourceBranch(input);
         yield* cli.api({
           ...input,
-          path: `${repositoryPath(input.target?.repository ?? repo.repository)}/pulls`,
+          path: `${yield* repositoryPath(input.cwd, input.target?.repository ?? repo.repository)}/pulls`,
           method: "POST",
           body: {
             base: input.target?.refName ?? input.baseRefName,
@@ -284,7 +296,10 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const repo = yield* cli.resolveRepository(input);
         return cloneUrls(
-          yield* request({ ...input, path: repositoryPath(repo.repository) }, RepositorySchema),
+          yield* request(
+            { ...input, path: yield* repositoryPath(input.cwd, repo.repository) },
+            RepositorySchema,
+          ),
         );
       }).pipe(mapError("getRepositoryCloneUrls", input.cwd)),
     createRepository: (input) =>
@@ -314,8 +329,10 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const repo = yield* cli.resolveRepository(input);
         return (
-          (yield* request({ ...input, path: repositoryPath(repo.repository) }, RepositorySchema))
-            .default_branch ?? null
+          (yield* request(
+            { ...input, path: yield* repositoryPath(input.cwd, repo.repository) },
+            RepositorySchema,
+          )).default_branch ?? null
         );
       }).pipe(mapError("getDefaultBranch", input.cwd)),
     checkoutChangeRequest: (input) =>
@@ -325,7 +342,7 @@ export const make = Effect.gen(function* () {
         if (repo.command === "fj") {
           // fj checkout cannot target a repository outside the local remotes.
           const urls = yield* request(
-            { ...input, path: repositoryPath(repo.repository) },
+            { ...input, path: yield* repositoryPath(input.cwd, repo.repository) },
             RepositorySchema,
           );
           const remote = input.context?.remoteUrl;

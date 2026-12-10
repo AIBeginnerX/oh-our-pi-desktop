@@ -6,9 +6,11 @@ import { useState } from "react";
 
 import { useThread } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentAccessTier } from "../../state/session";
 import { ProjectMemoryEditorDialog } from "../settings/ProjectMemorySection";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { tierCanOperate } from "./runtimeModeCeiling.logic";
 
 /**
  * The explicit "save to project memory" action on a user message. Hidden on
@@ -32,8 +34,11 @@ export function SaveToProjectMemoryAction({
   const manage = config?.environment.capabilities.projectMemory?.manage === true;
   const thread = useThread(manage && threadId !== null ? { environmentId, threadId } : null);
   const projectId = thread?.projectId ?? null;
+  // Saving a memory writes to the project; a device that cannot operate has no use for the button.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
 
-  if (!manage || threadId === null || projectId === null || text.trim() === "") return null;
+  if (!manage || !canOperate || threadId === null || projectId === null || text.trim() === "")
+    return null;
   // Context chips render as their labels in plain text; a memory of this
   // message stores that prose, not chip payloads.
   const body = replaceComposerContextReferences(text, (reference) => reference.label);

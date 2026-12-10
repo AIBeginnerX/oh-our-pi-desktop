@@ -35,6 +35,7 @@ import { parseGitCheckoutProgressLine } from "./gitTrace2.ts";
 import { splitNullSeparatedGitStdoutPaths } from "./gitOutputParsers.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 
 const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
@@ -1741,6 +1742,92 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           oldContents: "# test\n",
           newContents: "",
         });
+      }),
+    );
+
+    it.effect("refuses a ref that git would read as an option, and writes nothing", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const target = pathService.join(yield* makeTmpDir(), "pwned");
+        const option = `--output=${target}`;
+
+        const failures = [
+          yield* driver.getReviewDiffPreview({ cwd, baseRef: option }).pipe(Effect.flip),
+          yield* driver
+            .getReviewDiffFileContents(makeReviewDiffFileContentsInput(cwd, { baseRef: option }))
+            .pipe(Effect.flip),
+          yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                sourceKind: "branch-range",
+                baseRef: initialBranch,
+                headRef: option,
+              }),
+            )
+            .pipe(Effect.flip),
+        ];
+        for (const failure of failures) assert.equal(failure._tag, "GitCommandError");
+        assert.isFalse(yield* fileSystem.exists(target));
+
+        const ordinary = yield* driver.getReviewDiffFileContents(
+          makeReviewDiffFileContentsInput(cwd),
+        );
+        assert.strictEqual(ordinary.oldContents, "# test\n");
+      }),
+    );
+
+    it.effect("keeps files a restricted session may not read out of previews and expansions", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "keys/server.pem", "committed\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "key"]);
+        yield* writeTextFile(cwd, "keys/server.pem", "SECRET-SENTINEL tracked\n");
+        yield* writeTextFile(cwd, ".env", "TOKEN=SECRET-SENTINEL untracked\n");
+        yield* writeTextFile(cwd, "README.md", "# visible change\n");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const asked: Array<string> = [];
+        const options = {
+          readablePaths: (_root: string, paths: ReadonlyArray<string>) =>
+            Effect.sync(() => {
+              asked.push(...paths);
+              return new Set(paths.filter((candidate) => !/\.env$|\.pem$/u.test(candidate)));
+            }),
+        };
+
+        const unrestricted = yield* driver.getReviewDiffPreview({ cwd });
+        assert.include(encodeJson(unrestricted), "SECRET-SENTINEL");
+
+        const restricted = yield* driver.getReviewDiffPreview({ cwd }, options);
+        const working = restricted.sources.find((source) => source.kind === "working-tree")!;
+        assert.notInclude(encodeJson(restricted), "SECRET-SENTINEL");
+        assert.deepStrictEqual(
+          working.files?.map((file) => file.path),
+          ["README.md"],
+        );
+        assert.include(working.diff, "visible change");
+
+        for (const refused of [".env", "keys/server.pem"]) {
+          const error = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, { oldPath: refused, newPath: refused }),
+              options,
+            )
+            .pipe(Effect.flip);
+          assert.equal(error._tag, "GitCommandError");
+          assert.notInclude(encodeJson(error), "SECRET-SENTINEL");
+        }
+        const allowed = yield* driver.getReviewDiffFileContents(
+          makeReviewDiffFileContentsInput(cwd),
+          options,
+        );
+        assert.strictEqual(allowed.newContents, "# visible change\n");
+        assert.include(asked, ".env");
       }),
     );
 

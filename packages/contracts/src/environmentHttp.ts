@@ -50,6 +50,7 @@ import {
   OrchestrationReadModel,
   OrchestrationShellSnapshot,
   OrchestrationThreadDetailSnapshot,
+  RuntimeMode,
 } from "./orchestration.ts";
 import {
   PullRequestDiffInput,
@@ -80,6 +81,10 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "invalid_scope",
   "scope_not_granted",
   "invalid_command",
+  // A view-and-suggest pairing link without a device name, or with full access.
+  "invalid_pairing_link",
+  // The session is limited to a runtime mode ceiling and the command would move an agent above it.
+  "runtime_mode_ceiling",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -356,6 +361,8 @@ export interface EnvironmentSessionPrincipalShape {
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
   readonly scopes: ReadonlySet<AuthEnvironmentScope>;
+  /** Absent means no ceiling on the runtime modes this session may drive. */
+  readonly runtimeModeCeiling?: RuntimeMode;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
 }

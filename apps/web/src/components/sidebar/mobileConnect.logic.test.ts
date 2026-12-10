@@ -1,7 +1,12 @@
 import type { AdvertisedEndpoint } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { mobileConnectEndpoints, mobileConnectQrValue } from "./mobileConnect.logic";
+import {
+  exposureModeToRequestForMobile,
+  mobileConnectEndpoints,
+  mobileConnectQrValue,
+  mobileConnectView,
+} from "./mobileConnect.logic";
 
 function endpoint(
   id: string,
@@ -58,5 +63,27 @@ describe("mobileConnectQrValue", () => {
     const relayUrl = "https://relay.example.com/pair#token=ABC123";
     const link = new URL(mobileConnectQrValue(relayUrl, "oop-app"));
     expect(link.searchParams.get("url")).toBe(relayUrl);
+  });
+});
+
+describe("exposureModeToRequestForMobile", () => {
+  it("opens tunnels from local-only and leaves remote modes alone", () => {
+    expect(exposureModeToRequestForMobile("local-only")).toBe("tunnel-only");
+    expect(exposureModeToRequestForMobile("tunnel-only")).toBeNull();
+    expect(exposureModeToRequestForMobile("network-accessible")).toBeNull();
+  });
+});
+
+describe("mobileConnectView", () => {
+  it("offers a QR only with remote pairing and a reachable endpoint", () => {
+    expect(mobileConnectView("local-only", 0)).toBe("off");
+    expect(mobileConnectView("local-only", 2)).toBe("off");
+    expect(mobileConnectView("tunnel-only", 1)).toBe("qr");
+    expect(mobileConnectView("network-accessible", 1)).toBe("qr");
+  });
+
+  it("points tunnel-only without an endpoint to the settings instead of a QR", () => {
+    expect(mobileConnectView("tunnel-only", 0)).toBe("no-tunnel");
+    expect(mobileConnectView("network-accessible", 0)).toBe("no-address");
   });
 });

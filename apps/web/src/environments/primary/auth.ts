@@ -6,6 +6,7 @@ import type {
   ServerAuthSessionMethod,
   AuthSessionId,
   AuthSessionState,
+  RuntimeMode,
 } from "@t3tools/contracts";
 import { EnvironmentHttpCommonError, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
 import type { EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType } from "@t3tools/contracts";
@@ -113,6 +114,8 @@ export interface ServerPairingLinkRecord {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly subject: string;
   readonly label?: string;
+  /** False or absent: the device that redeems the link is limited to `auto` and has no terminal. */
+  readonly fullAccess?: boolean;
   readonly createdAt: string;
   readonly expiresAt: string;
 }
@@ -122,6 +125,8 @@ export interface ServerClientSessionRecord {
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly method: ServerAuthSessionMethod;
+  /** Absent means no ceiling: the device may run threads in any runtime mode. */
+  readonly runtimeModeCeiling?: RuntimeMode;
   readonly client: AuthClientMetadata;
   readonly issuedAt: string;
   readonly expiresAt: string;
@@ -358,6 +363,8 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
 export async function createServerPairingCredential(input?: {
   readonly label?: string;
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+  /** Pair the device with this computer's own authority. Left out, it is limited to `auto`. */
+  readonly fullAccess?: true;
 }): Promise<AuthPairingCredentialResult> {
   const trimmedLabel = input?.label?.trim();
   try {
@@ -369,6 +376,7 @@ export async function createServerPairingCredential(input?: {
             payload: {
               ...(trimmedLabel ? { label: trimmedLabel } : {}),
               ...(input?.scopes ? { scopes: input.scopes } : {}),
+              ...(input?.fullAccess ? { fullAccess: true } : {}),
             },
           }),
         ),

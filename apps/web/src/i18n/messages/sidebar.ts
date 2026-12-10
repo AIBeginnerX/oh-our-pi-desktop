@@ -436,4 +436,12 @@ export const SIDEBAR_MESSAGES: MessageCatalog = {
         "配对完成后，只要这台电脑在线，手机就会自动重新连接。可在“设置 → 连接”中管理已配对的手机。",
       es: "Una vez emparejado, el teléfono se reconecta solo siempre que este equipo esté en línea. Gestiona los teléfonos emparejados en Configuración → Conexiones.",
     },
+  "A phone paired this way cannot use Full access or open terminals. To allow that, create a pairing link in Settings → Connections.":
+    {
+      ko: "이 방법으로 페어링한 휴대폰은 Full access를 쓰거나 터미널을 열 수 없습니다. 허용하려면 설정 → 연결에서 페어링 링크를 만드세요.",
+      ja: "この方法でペアリングしたスマートフォンは、フルアクセスの使用やターミナルの起動ができません。許可するには、設定 → 接続でペアリングリンクを作成してください。",
+      "zh-CN":
+        "以此方式配对的手机无法使用完全访问或打开终端。如需允许，请在“设置 → 连接”中创建配对链接。",
+      es: "Un teléfono emparejado así no puede usar Full access ni abrir terminales. Para permitirlo, crea un enlace de emparejamiento en Configuración → Conexiones.",
+    },
 };

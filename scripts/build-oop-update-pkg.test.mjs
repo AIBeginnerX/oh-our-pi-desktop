@@ -29,6 +29,10 @@ import {
   hasReleaseBinding,
   releaseProductElement,
 } from "../apps/desktop/src/updates/LocalPkgReleaseBinding.ts";
+import { FEED_SIGNATURE_FILE_NAME } from "../apps/desktop/src/updates/LocalPkgFeedSignature.ts";
+import { verifyFeedSignature } from "../apps/desktop/src/updates/LocalPkgFeedSignature.ts";
+import { generateFeedSigningKey } from "./feed-signing-key.mjs";
+import * as NodeModule from "node:module";
 
 const validMetadata = {
   identifier: "com.t3tools.t3code",
@@ -750,6 +754,8 @@ function startBuild(
     hook,
     tarList = "Distribution\n",
     tarDistribution,
+    inputOptions = {},
+    dependencyOptions = {},
   } = {},
 ) {
   const calls = [];
@@ -779,8 +785,15 @@ function startBuild(
     return "";
   };
   const result = buildOopUpdatePkg(
-    { dmg, sha256: fixtureSha256, version, output },
-    { run: fakeRun, inspectApp: async () => ({ ...validMetadata, version }) },
+    { dmg, sha256: fixtureSha256, version, output, ...inputOptions },
+    {
+      run: fakeRun,
+      inspectApp: async () => ({ ...validMetadata, version }),
+      // Hermetic: the host's OOP_FEED_SIGNING_KEY_FILE must not decide a test, and no test warns on stderr.
+      env: {},
+      warn: () => {},
+      ...dependencyOptions,
+    },
   );
   return { calls, result };
 }
@@ -1416,4 +1429,221 @@ NodeTest.describe("preinstall backup retention", () => {
       NodeAssert.equal(entries.length, 3);
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Feed signature
+// ---------------------------------------------------------------------------
+
+async function withFeedKey(body) {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "oop-feed-key-test-"));
+  try {
+    const keyPath = NodePath.join(root, "keys", "feed.pem");
+    const { publicKey } = await generateFeedSigningKey(keyPath);
+    await body({ keyPath, publicKey, root });
+  } finally {
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+}
+
+const signaturePathOf = (dir) => NodePath.join(dir.outDir, FEED_SIGNATURE_FILE_NAME);
+
+NodeTest.test("parses the feed signing options and keeps the old shape without them", () => {
+  const base = ["--dmg", "in.dmg", "--sha256", "a".repeat(64), "--version", "0.0.45"];
+  const withOutput = [...base, "--output", "update.pkg"];
+  NodeAssert.equal(parseArgs(withOutput).feedSigningKey, undefined);
+  NodeAssert.equal(parseArgs(withOutput).requireFeedSignature, undefined);
+  const parsed = parseArgs([
+    ...withOutput,
+    "--feed-signing-key",
+    "key.pem",
+    "--require-feed-signature",
+  ]);
+  NodeAssert.equal(parsed.feedSigningKey, NodePath.resolve("key.pem"));
+  NodeAssert.equal(parsed.requireFeedSignature, true);
+  NodeAssert.equal(
+    parseArgs(["--require-feed-signature", ...withOutput]).requireFeedSignature,
+    true,
+  );
+  NodeAssert.throws(() => parseArgs([...withOutput, "--feed-signing-key"]), /Usage/u);
+  NodeAssert.throws(
+    () => parseArgs([...withOutput, "--require-feed-signature", "--require-feed-signature"]),
+    /Usage/u,
+  );
+});
+
+NodeTest.test(
+  "a publish with a key writes a signature that verifies the feed's bytes",
+  async () => {
+    await withFeedKey(async ({ keyPath, publicKey }) => {
+      await withPublishDir(async (dir) => {
+        await startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: keyPath } }).result;
+        const feedBytes = await NodeFSP.readFile(dir.feedPath);
+        const signatureFileBytes = await NodeFSP.readFile(signaturePathOf(dir));
+        NodeAssert.ok(
+          verifyFeedSignature({
+            manifestBytes: feedBytes,
+            signatureFileBytes,
+            feedKeys: [publicKey],
+          }),
+        );
+        NodeAssert.equal(
+          verifyFeedSignature({
+            manifestBytes: Buffer.concat([feedBytes, Buffer.from(" ")]),
+            signatureFileBytes,
+            feedKeys: [publicKey],
+          }),
+          false,
+        );
+        NodeAssert.deepEqual(leftovers(await snapshot(dir.outDir)), []);
+      });
+    });
+  },
+);
+
+NodeTest.test("the key can come from OOP_FEED_SIGNING_KEY_FILE, and the option wins", async () => {
+  await withFeedKey(async ({ keyPath, publicKey, root }) => {
+    await withPublishDir(async (dir) => {
+      await startBuild(dir, "0.0.50", {
+        dependencyOptions: { env: { OOP_FEED_SIGNING_KEY_FILE: keyPath } },
+      }).result;
+      NodeAssert.ok(
+        verifyFeedSignature({
+          manifestBytes: await NodeFSP.readFile(dir.feedPath),
+          signatureFileBytes: await NodeFSP.readFile(signaturePathOf(dir)),
+          feedKeys: [publicKey],
+        }),
+      );
+    });
+    await withPublishDir(async (dir) => {
+      // The environment names a missing file; the option names a good one, so the option decides.
+      await startBuild(dir, "0.0.50", {
+        inputOptions: { feedSigningKey: keyPath },
+        dependencyOptions: {
+          env: { OOP_FEED_SIGNING_KEY_FILE: NodePath.join(root, "missing.pem") },
+        },
+      }).result;
+      NodeAssert.ok((await snapshot(dir.outDir))[FEED_SIGNATURE_FILE_NAME] !== undefined);
+    });
+  });
+});
+
+NodeTest.test("the signature is placed before the feed, which is replaced last", async () => {
+  await withFeedKey(async ({ keyPath }) => {
+    await withPublishDir(async (dir) => {
+      const renamed = [];
+      const original = NodeFSP.default.rename;
+      NodeFSP.default.rename = async (from, to) => {
+        renamed.push(NodePath.basename(to));
+        return original(from, to);
+      };
+      NodeModule.syncBuiltinESMExports();
+      try {
+        await startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: keyPath } }).result;
+      } finally {
+        NodeFSP.default.rename = original;
+        NodeModule.syncBuiltinESMExports();
+      }
+      const feedIndex = renamed.indexOf("oop-update.json");
+      NodeAssert.ok(feedIndex >= 0 && feedIndex === renamed.length - 1);
+      NodeAssert.ok(renamed.indexOf(FEED_SIGNATURE_FILE_NAME) >= 0);
+      NodeAssert.ok(renamed.indexOf(FEED_SIGNATURE_FILE_NAME) < feedIndex);
+      NodeAssert.ok(renamed.indexOf(macUpdatePkgName("0.0.50")) < feedIndex);
+    });
+  });
+});
+
+NodeTest.test("without a key the feed is published as before, with one warning", async () => {
+  await withPublishDir(async (dir) => {
+    const warnings = [];
+    await startBuild(dir, "0.0.50", { dependencyOptions: { warn: (line) => warnings.push(line) } })
+      .result;
+    NodeAssert.equal(warnings.length, 1);
+    NodeAssert.match(warnings[0], /without oop-update\.json\.sig/u);
+    NodeAssert.equal((await snapshot(dir.outDir))[FEED_SIGNATURE_FILE_NAME], undefined);
+    NodeAssert.ok(await readFeed(dir.feedPath));
+  });
+});
+
+NodeTest.test("republishing without a key removes the previous signature file", async () => {
+  await withFeedKey(async ({ keyPath }) => {
+    await withPublishDir(async (dir) => {
+      await startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: keyPath } }).result;
+      NodeAssert.ok((await snapshot(dir.outDir))[FEED_SIGNATURE_FILE_NAME] !== undefined);
+      const warnings = [];
+      await startBuild(dir, "0.0.51", {
+        dependencyOptions: { warn: (line) => warnings.push(line) },
+      }).result;
+      NodeAssert.equal(warnings.length, 1);
+      NodeAssert.equal((await snapshot(dir.outDir))[FEED_SIGNATURE_FILE_NAME], undefined);
+      NodeAssert.equal((await readFeed(dir.feedPath)).version, "0.0.51");
+    });
+  });
+});
+
+NodeTest.test("--require-feed-signature fails without a key before anything is built", async () => {
+  await withPublishDir(async (dir) => {
+    const build = startBuild(dir, "0.0.50", { inputOptions: { requireFeedSignature: true } });
+    await NodeAssert.rejects(build.result, /--require-feed-signature needs a feed signing key/u);
+    NodeAssert.deepEqual(build.calls, []);
+    await NodeAssert.rejects(NodeFSP.stat(dir.feedPath), { code: "ENOENT" });
+    await NodeAssert.rejects(NodeFSP.stat(dir.lockPath), { code: "ENOENT" });
+  });
+});
+
+NodeTest.test("a key file open to the group or others stops the publish", async () => {
+  await withFeedKey(async ({ keyPath }) => {
+    await withPublishDir(async (dir) => {
+      for (const mode of [0o640, 0o604, 0o644]) {
+        await NodeFSP.chmod(keyPath, mode);
+        const build = startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: keyPath } });
+        await NodeAssert.rejects(build.result, /accessible to other users/u);
+        NodeAssert.deepEqual(build.calls, []);
+        await NodeAssert.rejects(NodeFSP.stat(dir.feedPath), { code: "ENOENT" });
+      }
+    });
+  });
+});
+
+NodeTest.test("a key file that is not an Ed25519 private key stops the publish", async () => {
+  await withFeedKey(async ({ root }) => {
+    await withPublishDir(async (dir) => {
+      const rsa = NodePath.join(root, "rsa.pem");
+      await NodeFSP.writeFile(
+        rsa,
+        NodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+          format: "pem",
+          type: "pkcs8",
+        }),
+        { mode: 0o600 },
+      );
+      const garbage = NodePath.join(root, "garbage.pem");
+      await NodeFSP.writeFile(garbage, "not a key", { mode: 0o600 });
+      await NodeAssert.rejects(
+        startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: rsa } }).result,
+        /not an Ed25519 private key/u,
+      );
+      await NodeAssert.rejects(
+        startBuild(dir, "0.0.50", { inputOptions: { feedSigningKey: garbage } }).result,
+        /does not hold a readable private key/u,
+      );
+    });
+  });
+});
+
+NodeTest.test("a failed build leaves neither a new signature nor a temp signature", async () => {
+  await withFeedKey(async ({ keyPath }) => {
+    await withPublishDir(async (dir) => {
+      await seedPublished(dir, "0.0.49");
+      const before = await snapshot(dir.outDir);
+      const build = startBuild(dir, "0.0.50", {
+        inputOptions: { feedSigningKey: keyPath },
+        hook: (command) => {
+          if (command.endsWith("productbuild")) throw new Error("productbuild failed");
+        },
+      });
+      await NodeAssert.rejects(build.result, /productbuild failed/u);
+      NodeAssert.deepEqual(await snapshot(dir.outDir), before);
+    });
+  });
 });

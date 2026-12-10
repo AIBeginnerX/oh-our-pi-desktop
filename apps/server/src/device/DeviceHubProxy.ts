@@ -4,18 +4,15 @@
  * The hub binds loopback and is never reachable directly: serve-sim exposes a
  * shell-exec route and serve-emu's action routes are unauthenticated, so the
  * only way to a device stream is through this route, which requires an
- * environment session with read scope (operate scope for input and tuning). Reusing the T3
+ * environment session with operate scope: even a plain GET shows the device's screen and
+ * accessibility tree, and the hub is a local service. Reusing the T3
  * origin is also what makes remote connections work unchanged — Tailscale and
  * T3 Connect already carry `/api/*` and WebSocket upgrades for the app itself.
  *
  * Only the routes the Device panel needs are forwarded. Anything under the
  * hub's dashboard, exec, or WebRTC surface is rejected here.
  */
-import {
-  AuthOrchestrationReadScope,
-  AuthOrchestrationOperateScope,
-  type AuthEnvironmentScope,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
@@ -48,7 +45,7 @@ const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
   /^\/vendor\/serve-emu\/health$/,
 ];
 
-/** Read paths are GET-only; only these accept other methods (screenshot captures, stream tuning). */
+/** Hub paths are GET-only; only these accept other methods (screenshot captures, stream tuning). */
 const MUTABLE_PATHS: ReadonlyArray<RegExp> = [
   /^\/vendor\/serve-sim\/api\/screenshot$/,
   /^\/vendor\/serve-emu\/api\/(screenshot|stream-mode|stream-settings)$/,
@@ -87,27 +84,26 @@ const isWebSocketUpgrade = (request: HttpServerRequest.HttpServerRequest) =>
  * bearer and DPoP clients. The upgrade authenticator already implements that
  * fallback order, so it is used for plain requests as well.
  */
-const authenticate = (requiredScope: AuthEnvironmentScope) =>
-  Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    const session = yield* serverAuth.authenticateWebSocketUpgrade(request).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          if (EnvironmentAuth.isServerAuthCredentialError(error)) {
-            return yield* failEnvironmentAuthInvalid(
-              EnvironmentAuth.serverAuthCredentialReason(error),
-              EnvironmentAuth.serverAuthDpopFailureReason(error),
-            );
-          }
-          return yield* failEnvironmentInternal("internal_error", error);
-        }),
-      ),
-    );
-    if (!session.scopes.includes(requiredScope)) {
-      return yield* failEnvironmentScopeRequired(requiredScope);
-    }
-  });
+const authenticate = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+  const session = yield* serverAuth.authenticateWebSocketUpgrade(request).pipe(
+    Effect.catch((error) =>
+      Effect.gen(function* () {
+        if (EnvironmentAuth.isServerAuthCredentialError(error)) {
+          return yield* failEnvironmentAuthInvalid(
+            EnvironmentAuth.serverAuthCredentialReason(error),
+            EnvironmentAuth.serverAuthDpopFailureReason(error),
+          );
+        }
+        return yield* failEnvironmentInternal("internal_error", error);
+      }),
+    ),
+  );
+  if (!session.scopes.includes(AuthOrchestrationOperateScope)) {
+    return yield* failEnvironmentScopeRequired(AuthOrchestrationOperateScope);
+  }
+});
 
 const forwardHeaders = (request: HttpServerRequest.HttpServerRequest, origin: string) => {
   const headers: Record<string, string> = {};
@@ -211,10 +207,9 @@ const handler = Effect.gen(function* () {
   if (!upgrade && !readOnly && !MUTABLE_PATHS.some((pattern) => pattern.test(hubPath))) {
     return HttpServerResponse.text("Method Not Allowed", { status: 405 });
   }
-  const controlsDevice =
-    (upgrade && hubPath !== "/api/devices/ws") ||
-    (!readOnly && /\/api\/(stream-(mode|settings)|fold)$/.test(hubPath));
-  yield* authenticate(controlsDevice ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope);
+  // Every route needs operate scope: GETs return the device's screen, accessibility tree and
+  // event log, and the sockets are piped both ways without looking at the frames.
+  yield* authenticate;
   const devices = yield* DeviceService.DeviceService;
   const ready = yield* devices.currentReadiness(url.value.searchParams.get("hostId") ?? undefined);
   if (!ready) {

@@ -25,6 +25,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { readPostPreparationMemoryDispatchHold } from "./chat/sendQueuedMessage";
+import { requestFailureMessage } from "./chat/runtimeModeCeiling.logic";
 import { cloneComposerImageForRetry, revokeBlobPreviewUrl } from "./ChatView.logic";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 
@@ -374,7 +375,7 @@ export async function sendMultipleModels({
     }
   } catch (error) {
     failedSelections.push(...multipleModelSelections);
-    errorMessage = error instanceof Error ? error.message : "Failed to send messages.";
+    errorMessage = requestFailureMessage(error, "Failed to send messages.");
   } finally {
     const restoreFailedDraft = () => {
       setMultipleModelSelections(failedSelections);

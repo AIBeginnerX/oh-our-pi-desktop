@@ -9,6 +9,7 @@ import { DIFF_MESSAGES } from "./messages/diff";
 import { ONBOARDING_MESSAGES } from "./messages/onboarding";
 import { PANELS_MESSAGES } from "./messages/panels";
 import { PROJECT_CONTEXT_MESSAGES } from "./messages/projectContext";
+import { PROPOSALS_MESSAGES } from "./messages/proposals";
 import { SETTINGS_MESSAGES } from "./messages/settings";
 import { SETTINGS_DEFAULTS_MESSAGES } from "./messages/settingsDefaults";
 import { SIDEBAR_MESSAGES } from "./messages/sidebar";
@@ -34,6 +35,7 @@ export const MESSAGES: MessageCatalog = {
   ...PROJECT_CONTEXT_MESSAGES,
   ...USAGE_MESSAGES,
   ...ASSISTANT_INBOX_MESSAGES,
+  ...PROPOSALS_MESSAGES,
 };
 
 export type TranslationValues = Readonly<Record<string, string | number>>;

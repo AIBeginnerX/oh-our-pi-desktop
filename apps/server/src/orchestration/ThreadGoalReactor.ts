@@ -35,7 +35,9 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { turnStartedByExternalText } from "../assistantInbox/externalTurn.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { isCrewThreadTitle } from "../crew/crewLogic.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
@@ -204,6 +206,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const providerService = yield* ProviderService;
+  const turns = yield* ProjectionTurnRepository;
   const crypto = yield* Crypto.Crypto;
   const uuid = crypto.randomUUIDv4.pipe(Effect.orDie);
   const serverStartedAt = DateTime.formatIso(yield* DateTime.now);
@@ -296,6 +299,8 @@ const make = Effect.gen(function* () {
           `Goal still open after ${goal.maxContinues} automatic continuations`,
         );
       case "continue":
+        // A turn that began from external assistant text is not continued on its own.
+        if (yield* turnStartedByExternalText(turns, threadId, turnId)) return;
         yield* record(
           THREAD_GOAL_ACTIVITY.continued,
           `Continuing toward the goal (${decision.attempt}/${goal.maxContinues})`,

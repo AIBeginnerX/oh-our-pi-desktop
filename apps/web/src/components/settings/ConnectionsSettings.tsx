@@ -37,10 +37,17 @@ import { cn } from "../../lib/utils";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import {
   applyWslEnableSelection,
+  exposureChangeKind,
+  exposureModeForLanSwitch,
+  exposureModeForRemoteSwitch,
   findSshHostSuggestion,
+  isLanDirectMode,
+  isRemotePairingMode,
   isSavedSshHostSuggestion,
+  isTunnelOnlyWithoutEndpoint,
   isWslSettingsRowVisible,
   sshHostSuggestionKey,
+  type ExposureChangeKind,
 } from "./ConnectionsSettings.logic";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
@@ -378,9 +385,10 @@ export function ConnectionsSettings() {
   const [tailscaleServePortInput, setTailscaleServePortInput] = useState(
     String(DEFAULT_TAILSCALE_SERVE_PORT),
   );
-  const [pendingDesktopServerExposureMode, setPendingDesktopServerExposureMode] = useState<
-    DesktopServerExposureState["mode"] | null
-  >(null);
+  const [pendingDesktopServerExposureChange, setPendingDesktopServerExposureChange] = useState<{
+    readonly mode: DesktopServerExposureState["mode"];
+    readonly kind: ExposureChangeKind;
+  } | null>(null);
   const primaryServerConfig = primaryEnvironment?.serverConfig ?? null;
   const primaryVersionMismatch = resolveServerConfigVersionMismatch(primaryServerConfig);
   const primaryServerUpdateState = useAtomValue(
@@ -469,8 +477,13 @@ export function ConnectionsSettings() {
       ),
     );
   }, [authAccessChanges.data]);
-  const isLocalBackendNetworkAccessible = desktopBridge
-    ? desktopServerExposureState?.mode === "network-accessible"
+  // Remote devices may pair: through a relay or Tailscale Serve (`tunnel-only`) or directly.
+  const isLocalBackendRemotePairing = desktopBridge
+    ? isRemotePairingMode(desktopServerExposureState?.mode)
+    : currentAuthPolicy === "remote-reachable";
+  // The backend also listens on every network interface over plain HTTP.
+  const isLocalBackendLanDirect = desktopBridge
+    ? isLanDirectMode(desktopServerExposureState?.mode)
     : currentAuthPolicy === "remote-reachable";
   const trimmedTailscaleServePortInput = tailscaleServePortInput.trim();
   const parsedTailscaleServePort = Number(trimmedTailscaleServePortInput);
@@ -496,12 +509,12 @@ export function ConnectionsSettings() {
   }, [isTailscaleServePortValid, parsedTailscaleServePort, pendingTailscaleServeEndpoint]);
 
   const handleDesktopServerExposureChange = useCallback(
-    async (checked: boolean) => {
+    async (mode: DesktopServerExposureState["mode"]) => {
       if (!desktopBridge) return;
       setIsUpdatingDesktopServerExposure(true);
       setDesktopServerExposureMutationError(null);
       try {
-        await desktopBridge.setServerExposureMode(checked ? "network-accessible" : "local-only");
+        await desktopBridge.setServerExposureMode(mode);
         refreshDesktopNetworkAccessState();
         setIsDesktopServerExposureDialogOpen(false);
         setIsUpdatingDesktopServerExposure(false);
@@ -524,10 +537,9 @@ export function ConnectionsSettings() {
   );
 
   const handleConfirmDesktopServerExposureChange = useCallback(() => {
-    if (pendingDesktopServerExposureMode === null) return;
-    const checked = pendingDesktopServerExposureMode === "network-accessible";
-    void handleDesktopServerExposureChange(checked);
-  }, [handleDesktopServerExposureChange, pendingDesktopServerExposureMode]);
+    if (pendingDesktopServerExposureChange === null) return;
+    void handleDesktopServerExposureChange(pendingDesktopServerExposureChange.mode);
+  }, [handleDesktopServerExposureChange, pendingDesktopServerExposureChange]);
 
   const handleConfirmTailscaleServeSetup = useCallback(async () => {
     if (!desktopBridge) return;
@@ -938,10 +950,10 @@ export function ConnectionsSettings() {
   );
   const visibleDesktopNetworkAdvertisedEndpoints = useMemo(
     () =>
-      isLocalBackendNetworkAccessible
+      isLocalBackendRemotePairing
         ? desktopAdvertisedEndpoints.filter((endpoint) => !isTailscaleHttpsEndpoint(endpoint))
         : [],
-    [desktopAdvertisedEndpoints, isLocalBackendNetworkAccessible],
+    [desktopAdvertisedEndpoints, isLocalBackendRemotePairing],
   );
   const visibleDesktopAdvertisedEndpoints = useMemo(
     () =>
@@ -951,7 +963,7 @@ export function ConnectionsSettings() {
     [tailscaleHttpsEndpoint, visibleDesktopNetworkAdvertisedEndpoints],
   );
   const isLocalBackendRemotelyReachable =
-    isLocalBackendNetworkAccessible || tailscaleHttpsEndpoint?.status === "available";
+    isLocalBackendRemotePairing || tailscaleHttpsEndpoint?.status === "available";
   const defaultDesktopNetworkAdvertisedEndpoint = useMemo(
     () =>
       selectPairingEndpoint(visibleDesktopNetworkAdvertisedEndpoints, defaultAdvertisedEndpointKey),
@@ -1197,15 +1209,21 @@ export function ConnectionsSettings() {
       </div>
     </div>
   );
+  const requestDesktopServerExposureChange = (mode: DesktopServerExposureState["mode"]) => {
+    setPendingDesktopServerExposureChange({
+      mode,
+      kind: exposureChangeKind(desktopServerExposureState?.mode, mode),
+    });
+    setIsDesktopServerExposureDialogOpen(true);
+  };
   const renderNetworkAccessToggle = () => (
     <Switch
-      checked={desktopServerExposureState?.mode === "network-accessible"}
+      checked={isLocalBackendRemotePairing}
       disabled={!desktopServerExposureState || isUpdatingDesktopServerExposure}
-      onCheckedChange={(checked) => {
-        setPendingDesktopServerExposureMode(checked ? "network-accessible" : "local-only");
-        setIsDesktopServerExposureDialogOpen(true);
-      }}
-      aria-label="Enable network access"
+      onCheckedChange={(checked) =>
+        requestDesktopServerExposureChange(exposureModeForRemoteSwitch(checked))
+      }
+      aria-label="Allow remote access"
     />
   );
   const renderEndpointRows = (presentation: AccessSectionPresentation) =>
@@ -1595,22 +1613,29 @@ export function ConnectionsSettings() {
     <SettingsRow
       title={searchableSetting("network-access").title}
       description={
-        isLocalBackendNetworkAccessible ? (
+        isTunnelOnlyWithoutEndpoint(
+          desktopServerExposureState?.mode,
+          desktopAdvertisedEndpoints,
+        ) ? (
+          "Remote access is on, but no relay or Tailscale Serve address is available yet. Turn on Tailscale Serve, set up a relay, or allow direct access on your network."
+        ) : isLocalBackendRemotePairing ? (
           <NetworkAccessDescription
             endpoint={defaultDesktopNetworkAdvertisedEndpoint}
             hiddenEndpointCount={Math.max(visibleDesktopNetworkAdvertisedEndpoints.length - 1, 0)}
             expanded={isAdvertisedEndpointListExpanded}
             onToggleExpanded={() => setIsAdvertisedEndpointListExpanded((expanded) => !expanded)}
             fallback={
-              desktopServerExposureState?.endpointUrl
-                ? `Reachable at ${desktopServerExposureState.endpointUrl}`
-                : desktopServerExposureState?.advertisedHost
-                  ? `Exposed on all interfaces. Pairing links use ${desktopServerExposureState.advertisedHost}.`
-                  : "Exposed on all interfaces."
+              desktopServerExposureState?.mode === "tunnel-only"
+                ? "Remote devices connect through Tailscale Serve HTTPS."
+                : desktopServerExposureState?.endpointUrl
+                  ? `Reachable at ${desktopServerExposureState.endpointUrl}`
+                  : desktopServerExposureState?.advertisedHost
+                    ? `Exposed on all interfaces. Pairing links use ${desktopServerExposureState.advertisedHost}.`
+                    : "Exposed on all interfaces."
             }
           />
         ) : desktopServerExposureState ? (
-          "Limited to this machine."
+          "Limited to this machine. Remote devices can connect only through a relay or Tailscale Serve."
         ) : (
           "Loading…"
         )
@@ -1621,6 +1646,22 @@ export function ConnectionsSettings() {
         ) : null
       }
       control={renderNetworkAccessToggle()}
+    />
+  );
+  const renderLanDirectAccessRow = () => (
+    <SettingsRow
+      title="Allow direct access on the same network (LAN)"
+      description="Also listens on every network interface of this computer over unencrypted HTTP. Prefer the relay or Tailscale Serve."
+      control={
+        <Switch
+          checked={isLocalBackendLanDirect}
+          disabled={!desktopServerExposureState || isUpdatingDesktopServerExposure}
+          onCheckedChange={(checked) =>
+            requestDesktopServerExposureChange(exposureModeForLanSwitch(checked))
+          }
+          aria-label="Allow direct access on the same network"
+        />
+      }
     />
   );
   const renderDisabledNetworkAccessRow = () => (
@@ -1637,7 +1678,7 @@ export function ConnectionsSettings() {
             render={
               <span className="inline-flex">
                 <Switch
-                  checked={isLocalBackendNetworkAccessible}
+                  checked={isLocalBackendRemotePairing}
                   disabled
                   aria-label="Enable network access"
                 />
@@ -1750,6 +1791,7 @@ export function ConnectionsSettings() {
             {canManageLocalBackend && desktopBridge ? (
               <>
                 {renderNetworkAccessRow()}
+                {isLocalBackendRemotePairing ? renderLanDirectAccessRow() : null}
                 {renderEndpointRows("endpoint-rail")}
                 {renderTailscaleRow()}
                 {renderWslRow()}
@@ -1797,20 +1839,28 @@ export function ConnectionsSettings() {
               setIsDesktopServerExposureDialogOpen(open);
             }}
             onOpenChangeComplete={(open) => {
-              if (!open) setPendingDesktopServerExposureMode(null);
+              if (!open) setPendingDesktopServerExposureChange(null);
             }}
           >
             <AlertDialogPopup>
               <AlertDialogHeader>
                 <AlertDialogTitle>
-                  {pendingDesktopServerExposureMode === "network-accessible"
-                    ? "Enable network access?"
-                    : "Disable network access?"}
+                  {pendingDesktopServerExposureChange?.kind === "enable-lan"
+                    ? "Allow direct access without encryption?"
+                    : pendingDesktopServerExposureChange?.kind === "disable-lan"
+                      ? "Stop direct access on your network?"
+                      : pendingDesktopServerExposureChange?.kind === "enable-remote"
+                        ? "Allow remote access?"
+                        : "Disable remote access?"}
                 </AlertDialogTitle>
                 <AlertDialogDescription>
-                  {pendingDesktopServerExposureMode === "network-accessible"
-                    ? "Let your other devices connect to OOP over the network. Pair devices to give them access. OOP will restart."
-                    : "Devices connected over your local network will disconnect. Existing tunnels, such as OOP Connect or Tailscale HTTPS, keep working. OOP will restart."}
+                  {pendingDesktopServerExposureChange?.kind === "enable-lan"
+                    ? "OOP will listen on all network interfaces of this computer over unencrypted HTTP, not HTTPS. Anyone on the same network can reach it, and traffic such as pairing links and session cookies can be read in transit. Prefer the relay or Tailscale Serve. OOP will restart."
+                    : pendingDesktopServerExposureChange?.kind === "disable-lan"
+                      ? "Devices connected directly over your local network will disconnect. Relay and Tailscale Serve connections keep working. OOP will restart."
+                      : pendingDesktopServerExposureChange?.kind === "enable-remote"
+                        ? "Paired devices can connect to OOP through a relay or Tailscale Serve HTTPS. OOP keeps listening only on this computer. Pair devices to give them access. OOP will restart."
+                        : "Remote devices, including those connected through a relay or Tailscale Serve, will disconnect. OOP will restart."}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -1824,16 +1874,17 @@ export function ConnectionsSettings() {
                   variant="default"
                   onClick={handleConfirmDesktopServerExposureChange}
                   disabled={
-                    pendingDesktopServerExposureMode === null || isUpdatingDesktopServerExposure
+                    pendingDesktopServerExposureChange === null || isUpdatingDesktopServerExposure
                   }
                 >
                   {isUpdatingDesktopServerExposure && <Spinner size="sm" />}
                   <span className="[text-box:trim-both_cap_alphabetic]">
                     {isUpdatingDesktopServerExposure
                       ? "Restarting…"
-                      : pendingDesktopServerExposureMode === "network-accessible"
-                        ? "Restart and enable"
-                        : "Restart and disable"}
+                      : pendingDesktopServerExposureChange?.mode === "local-only" ||
+                          pendingDesktopServerExposureChange?.kind === "disable-lan"
+                        ? "Restart and disable"
+                        : "Restart and enable"}
                   </span>
                 </Button>
               </AlertDialogFooter>

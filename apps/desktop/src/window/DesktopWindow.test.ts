@@ -172,6 +172,7 @@ const desktopServerExposureLayer = Layer.succeed(DesktopServerExposure.DesktopSe
   backendConfig: Effect.succeed({
     port: 3773,
     bindHost: "127.0.0.1",
+    remotePairing: false,
     httpBaseUrl: new URL("http://127.0.0.1:3773"),
     tailscaleServeEnabled: false,
     tailscaleServePort: 443,

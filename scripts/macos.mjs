@@ -627,11 +627,42 @@ async function install(paths, runner) {
   );
 }
 
-export async function build(paths, runner) {
+// Mirrors encodeTrustPolicyMarker for a `signed-feed` policy (apps/desktop/src/updates/LocalPkgTrustPolicy.ts,
+// not importable before install); macos.test.mjs checks that both spell the same marker. Feed keys come
+// from OOP_FEED_SIGNING_PUBLIC_KEYS, which build-desktop-artifact.ts also reads and checks against the
+// signing mode and the update source; the artifact step then refuses a main bundle with another marker.
+export const FEED_SIGNING_PUBLIC_KEYS_ENV = "OOP_FEED_SIGNING_PUBLIC_KEYS";
+const SIGNED_FEED_MARKER_PREFIX = "OOP_LOCAL_PKG_TRUST_V1:signed-feed:";
+
+/** The build marker for the feed keys in `rawKeys`, or undefined when there are none (a legacy build). */
+export function signedFeedTrustMarker(rawKeys) {
+  const keys = (rawKeys ?? "").trim();
+  if (keys === "") return undefined;
+  const list = keys.split(",");
+  if (
+    list.length > 3 ||
+    new Set(list).size !== list.length ||
+    !list.every((key) => /^[a-f0-9]{64}$/u.test(key))
+  ) {
+    throw new Error(
+      `${FEED_SIGNING_PUBLIC_KEYS_ENV} must hold 1 to 3 distinct Ed25519 public keys, each 64 lowercase hex characters, comma separated.`,
+    );
+  }
+  return `${SIGNED_FEED_MARKER_PREFIX}${list.join(",")}`;
+}
+
+export async function build(paths, runner, baseEnv = process.env) {
+  const env = checkoutEnvironment(paths, baseEnv);
+  // The host's own marker was removed above; only these feed keys select a policy other than legacy.
+  const marker = signedFeedTrustMarker(baseEnv[FEED_SIGNING_PUBLIC_KEYS_ENV]);
+  if (marker !== undefined) env.OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST = marker;
   await runner(
     NodePath.join(paths.checkout, "node_modules", ".bin", "vp"),
     ["run", "build:desktop"],
-    { cwd: paths.checkout, env: checkoutEnvironment(paths, process.env) },
+    {
+      cwd: paths.checkout,
+      env,
+    },
   );
 }
 
@@ -970,6 +1001,8 @@ export async function main(
   // The app bundles the release notes, so a version without user-facing highlights must stop
   // before the rsync, install, and desktop build. `package` builds too unless signing.
   if (command === "build" || command === "package") {
+    // Malformed feed keys stop here, before any sync, install, or build.
+    signedFeedTrustMarker(process.env[FEED_SIGNING_PUBLIC_KEYS_ENV]);
     await assertReleaseNotes({
       repoRoot: paths.source,
       version: await releaseVersion(paths.source),

@@ -72,6 +72,8 @@ import type { useChatViewThreadStatus } from "./ChatView.threadStatus";
 import type { useChatViewTimelineData } from "./ChatView.timelineData";
 import type { useChatViewTimelineScroll } from "./ChatView.timelineScroll";
 import { stackedThreadToast, toastManager } from "./ui/toast";
+import { t } from "../i18n";
+import { turnStartDisabledReasonForTier } from "./chat/runtimeModeCeiling.logic";
 
 export type SendSources = {
   threadState: ReturnType<typeof useChatViewThreadState>;
@@ -97,6 +99,7 @@ export function useChatViewSend({
   pendingRequests,
 }: SendSources) {
   const {
+    accessTier,
     composerHasNonPromptContent,
     promptRef,
     setComposerDraftPrompt,
@@ -273,6 +276,14 @@ export function useChatViewSend({
       feedbackUploadsInFlightRef.current.has(routeThreadKey)
     ) {
       notifyDirectAnnotationAttached();
+      return;
+    }
+    // A device that only views or suggests cannot start a turn. Its composer is disabled or is the
+    // suggestion composer, so this only catches paths that reach onSend without it (shortcuts,
+    // direct annotations).
+    const accessBlockReason = turnStartDisabledReasonForTier(accessTier);
+    if (accessBlockReason !== null) {
+      toastManager.add({ type: "warning", title: t(accessBlockReason) });
       return;
     }
     if (needsLoadBalancing) {

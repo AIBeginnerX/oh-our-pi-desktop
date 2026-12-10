@@ -7,6 +7,7 @@ import {
 import * as Redacted from "effect/Redacted";
 import { useLayoutEffect, useRef, useState } from "react";
 
+import { runtimeModeCeilingCauseMessage } from "./chat/runtimeModeCeiling.logic";
 import { useT } from "~/i18n";
 import {
   assistantInbox,
@@ -82,6 +83,7 @@ function InboxCard({
   const [status, setStatus] = useState<"idle" | "pending" | "accepted" | "rejected" | "unknown">(
     "idle",
   );
+  const [limitMessage, setLimitMessage] = useState<string | null>(null);
   const busy = status === "pending" || status === "accepted" || status === "unknown";
   const secret = /otp|verification|code|password|pin/i.test(card.kind);
   const choices = card.kind === "choice" && card.options.length > 0;
@@ -95,6 +97,9 @@ function InboxCard({
       input: { accountKey, cardN: card.n, ...response },
     });
     setStatus(result._tag === "Success" ? result.value.result : "rejected");
+    setLimitMessage(
+      result._tag === "Success" ? null : runtimeModeCeilingCauseMessage(result.cause),
+    );
   }
 
   return (
@@ -148,7 +153,9 @@ function InboxCard({
       {!choices && !acceptsText && (
         <p className="text-muted-foreground">{t("This card requires another way to answer.")}</p>
       )}
-      {status === "rejected" && <p role="alert">{t("The answer could not be sent.")}</p>}
+      {status === "rejected" && (
+        <p role="alert">{limitMessage ? t(limitMessage) : t("The answer could not be sent.")}</p>
+      )}
       {status === "unknown" && <p role="status">{t("Delivery unclear")}</p>}
       {status === "accepted" && <p role="status">{t("Answer sent")}</p>}
     </article>
@@ -177,6 +184,7 @@ function InboxTimeline({
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [sendStatus, setSendStatus] = useState<"rejected" | "unknown" | null>(null);
+  const [sendLimitMessage, setSendLimitMessage] = useState<string | null>(null);
   const [cancelFailed, setCancelFailed] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -207,6 +215,9 @@ function InboxTimeline({
     setSendStatus(null);
     const result = await send({ environmentId, input: { accountKey, text } });
     const status = classifyInboxSendResult(result);
+    setSendLimitMessage(
+      result._tag === "Success" ? null : runtimeModeCeilingCauseMessage(result.cause),
+    );
     // Read the map, not state: the user may have switched accounts while this send ran.
     setDraft(restoreFailedInboxSend(messageDrafts.get(draftKey) ?? "", text, status));
     if (status !== "accepted") setSendStatus(status);
@@ -336,7 +347,11 @@ function InboxTimeline({
       >
         {sendStatus && (
           <p role="status" className="text-sm">
-            {t(sendStatus === "unknown" ? "Delivery unclear" : "The message could not be sent.")}
+            {t(
+              sendStatus === "unknown"
+                ? "Delivery unclear"
+                : (sendLimitMessage ?? "The message could not be sent."),
+            )}
           </p>
         )}
         <Textarea

@@ -28,6 +28,7 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
+const UNSAFE_REPOSITORY_CHARACTERS = /[\s\u0000-\u001f\u007f]/;
 
 export class SourceControlRepositoryService extends Context.Service<
   SourceControlRepositoryService,
@@ -185,10 +186,20 @@ export const make = Effect.gen(function* () {
       operation: "lookupRepository",
       provider: input.provider,
     });
+    const repository = input.repository.trim();
+    // The value reaches provider CLIs as a positional argument: a leading dash would be parsed as a
+    // flag (`--web` opens a browser), and whitespace/control characters never occur in a locator.
+    if (repository.startsWith("-") || UNSAFE_REPOSITORY_CHARACTERS.test(repository)) {
+      return yield* new SourceControlRepositoryError({
+        operation: "lookupRepository",
+        provider: providerKind,
+        detail: "Enter a repository as owner/name or a repository URL.",
+      });
+    }
     const provider = yield* providers.get(providerKind);
     const urls = yield* provider.getRepositoryCloneUrls({
       cwd: input.cwd ?? config.cwd,
-      repository: input.repository.trim(),
+      repository,
     });
     return toRepositoryInfo(providerKind, urls);
   });

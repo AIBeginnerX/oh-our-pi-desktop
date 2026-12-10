@@ -103,6 +103,12 @@ export class ServerConfig extends Context.Service<
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
+    /**
+     * Desktop only: remote devices may pair although `host` is loopback,
+     * because a proxy on this machine (relay tunnel, Tailscale Serve) carries
+     * their traffic.
+     */
+    readonly remotePairing?: boolean | undefined;
     /** `serve --daemon`: a headless server a terminal started when no app was running. */
     readonly daemon?: boolean | undefined;
     /**

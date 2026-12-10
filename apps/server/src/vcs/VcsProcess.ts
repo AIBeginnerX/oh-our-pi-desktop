@@ -59,6 +59,12 @@ export class VcsProcess extends Context.Service<
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
+// Git's stderr is classified by its English text, so the host's language must not translate it.
+// Only the message language is pinned: hooks keep the user's character set and formats.
+export const GIT_MESSAGE_ENV = Object.freeze({
+  LANGUAGE: "en",
+  LC_MESSAGES: "C",
+} satisfies NodeJS.ProcessEnv);
 const VCS_PROCESS_CONCURRENCY = 8;
 const GITHUB_PROCESS_CONCURRENCY = 4;
 
@@ -133,6 +139,7 @@ export const make = Effect.gen(function* () {
       argumentCount: input.args.length,
     };
 
+    const env = input.command === "git" ? { ...GIT_MESSAGE_ENV, ...input.env } : input.env;
     const result = yield* processRunner
       .run({
         command: input.command,
@@ -141,7 +148,7 @@ export const make = Effect.gen(function* () {
         ...(input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
-        ...(input.env !== undefined ? { env: input.env } : {}),
+        ...(env !== undefined ? { env } : {}),
         timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
         outputMode: input.outputMode ?? "truncate",

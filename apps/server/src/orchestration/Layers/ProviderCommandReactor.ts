@@ -1,3 +1,5 @@
+import { makeRoomRepository } from "../../assistantRoom/RoomRepository.ts";
+import { ASSISTANT_ROOM_MESSAGE_PREFIX } from "../../assistantRoom/identity.ts";
 import { withWorkspaceLease } from "../../workspace/workspaceLease.ts";
 import {
   CommandId,
@@ -113,6 +115,7 @@ const make = Effect.gen(function* () {
   const serverSettingsService = yield* ServerSettingsService;
   const terminalManager = yield* TerminalManager.TerminalManager;
   const sql = yield* SqlClient.SqlClient;
+  const roomRepository = yield* makeRoomRepository;
   const {
     providerDiagnosticText,
     providerDiagnosticTextPair,
@@ -1144,8 +1147,28 @@ const make = Effect.gen(function* () {
           );
           return;
         }
+        const roomMessage = message.id.startsWith(ASSISTANT_ROOM_MESSAGE_PREFIX);
+        const roomDelivery = roomMessage
+          ? yield* roomRepository.providerDelivery(message.id, thread.id)
+          : undefined;
         progress.providerCalled = true;
-        yield* providerService.sendTurn(sendTurnRequest).pipe(Effect.asVoid);
+        if (!roomMessage) {
+          yield* providerService.sendTurn(sendTurnRequest);
+        } else {
+          // A message forwarded by the user carries an assistant's quote, so it skips the same
+          // skill and citation expansion an automatic delivery does.
+          yield* providerService.sendTurn(sendTurnRequest, {
+            assistantRoom:
+              roomDelivery === undefined
+                ? { review: false, maySubmit: Effect.succeed(true) }
+                : {
+                    review: roomDelivery.phase === "review",
+                    maySubmit: roomRepository
+                      .maySubmit(roomDelivery.id)
+                      .pipe(Effect.orElseSucceed(() => false)),
+                  },
+          });
+        }
         commitCrewBrief();
         return;
       }

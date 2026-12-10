@@ -89,6 +89,9 @@ const AssetClaimsSchema = Schema.Union([
     kind: Schema.Literal("workspace-file"),
     workspaceRoot: Schema.String,
     baseRelativePath: Schema.String,
+    // Issued to a session without `orchestration:operate`: the file served must pass that
+    // session's read policy at request time too, since siblings of the issued file are reachable.
+    readOnlySession: Schema.optionalKey(Schema.Boolean),
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -96,6 +99,7 @@ const AssetClaimsSchema = Schema.Union([
     kind: Schema.Literal("workspace-file-exact"),
     workspaceRoot: Schema.String,
     relativePath: Schema.String,
+    readOnlySession: Schema.optionalKey(Schema.Boolean),
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -161,6 +165,9 @@ export type ResolvedAsset =
       readonly fileName?: string;
       readonly mimeType?: string;
       readonly file?: OpenMediaFile;
+      /** Set when the token was issued to a session without operate: the real workspace root the
+          file must still be readable under for that session. */
+      readonly readOnlySessionRoot?: string;
     }
   | {
       readonly kind: "github-media";
@@ -353,87 +360,93 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
   },
 );
 
-const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileAsset")(
-  function* (input: {
-    readonly workspaceRoot: string;
-    readonly requestedPath: string;
-    readonly resource: AssetResource;
-    readonly expiresAt: number;
-  }) {
-    const path = yield* Path.Path;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
-    const relativePath = path.isAbsolute(input.requestedPath)
-      ? path.relative(input.workspaceRoot, input.requestedPath)
-      : input.requestedPath;
-    const resolved = yield* workspacePaths
-      .resolveRelativePathWithinRoot({ workspaceRoot: input.workspaceRoot, relativePath })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new AssetWorkspacePathValidationError({
-              resource: input.resource,
-              cause,
-            }),
-        ),
-      );
-    if (!isWorkspacePreviewEntryPath(resolved.relativePath)) {
-      return yield* new AssetPreviewTypeValidationError({
-        resource: input.resource,
-      });
-    }
-    const canonicalFile = yield* resolveCanonicalWorkspaceFile({
-      workspaceRoot: input.workspaceRoot,
-      relativePath: resolved.relativePath,
-    }).pipe(
+const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileAsset")(function* <
+  E extends EnvironmentAuthorizationError = never,
+>(input: {
+  readonly workspaceRoot: string;
+  readonly requestedPath: string;
+  readonly resource: AssetResource;
+  readonly expiresAt: number;
+  readonly authorizeCanonicalFile?: AuthorizeCanonicalAsset<E>;
+}) {
+  const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+  const relativePath = path.isAbsolute(input.requestedPath)
+    ? path.relative(input.workspaceRoot, input.requestedPath)
+    : input.requestedPath;
+  const resolved = yield* workspacePaths
+    .resolveRelativePathWithinRoot({ workspaceRoot: input.workspaceRoot, relativePath })
+    .pipe(
       Effect.mapError(
         (cause) =>
-          new AssetWorkspaceAssetInspectionError({
+          new AssetWorkspacePathValidationError({
             resource: input.resource,
             cause,
           }),
       ),
     );
-    if (!canonicalFile) {
-      return yield* new AssetWorkspaceAssetNotFoundError({
-        resource: input.resource,
-      });
-    }
-    const canonicalWorkspaceRoot = yield* fileSystem.realPath(input.workspaceRoot).pipe(
-      Effect.mapError(
-        (cause) =>
-          new AssetWorkspaceResolutionError({
-            resource: input.resource,
-            cause,
-          }),
-      ),
-    );
-    const imageDimensions = HEADER_IMAGE_EXTENSIONS.has(
-      path.extname(resolved.relativePath).toLowerCase(),
-    )
-      ? yield* readImageDimensionsFromHeader(canonicalFile)
-      : null;
-    return {
-      claims: isWorkspaceImagePreviewPath(resolved.relativePath)
-        ? {
-            version: 1 as const,
-            kind: "workspace-file-exact" as const,
-            workspaceRoot: canonicalWorkspaceRoot,
-            relativePath: resolved.relativePath,
-            expiresAt: input.expiresAt,
-          }
-        : {
-            version: 1 as const,
-            kind: "workspace-file" as const,
-            workspaceRoot: canonicalWorkspaceRoot,
-            baseRelativePath: path.dirname(resolved.relativePath),
-            expiresAt: input.expiresAt,
-          },
-      fileName: path.basename(resolved.relativePath),
-      imageDimensions,
-    };
-  },
-);
+  if (!isWorkspacePreviewEntryPath(resolved.relativePath)) {
+    return yield* new AssetPreviewTypeValidationError({
+      resource: input.resource,
+    });
+  }
+  const canonicalFile = yield* resolveCanonicalWorkspaceFile({
+    workspaceRoot: input.workspaceRoot,
+    relativePath: resolved.relativePath,
+  }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new AssetWorkspaceAssetInspectionError({
+          resource: input.resource,
+          cause,
+        }),
+    ),
+  );
+  if (!canonicalFile) {
+    return yield* new AssetWorkspaceAssetNotFoundError({
+      resource: input.resource,
+    });
+  }
+  if (input.authorizeCanonicalFile) {
+    yield* input.authorizeCanonicalFile(canonicalFile, input.workspaceRoot);
+  }
+  const canonicalWorkspaceRoot = yield* fileSystem.realPath(input.workspaceRoot).pipe(
+    Effect.mapError(
+      (cause) =>
+        new AssetWorkspaceResolutionError({
+          resource: input.resource,
+          cause,
+        }),
+    ),
+  );
+  const imageDimensions = HEADER_IMAGE_EXTENSIONS.has(
+    path.extname(resolved.relativePath).toLowerCase(),
+  )
+    ? yield* readImageDimensionsFromHeader(canonicalFile)
+    : null;
+  return {
+    claims: isWorkspaceImagePreviewPath(resolved.relativePath)
+      ? {
+          version: 1 as const,
+          kind: "workspace-file-exact" as const,
+          workspaceRoot: canonicalWorkspaceRoot,
+          relativePath: resolved.relativePath,
+          expiresAt: input.expiresAt,
+          ...(input.authorizeCanonicalFile ? { readOnlySession: true } : {}),
+        }
+      : {
+          version: 1 as const,
+          kind: "workspace-file" as const,
+          workspaceRoot: canonicalWorkspaceRoot,
+          baseRelativePath: path.dirname(resolved.relativePath),
+          expiresAt: input.expiresAt,
+          ...(input.authorizeCanonicalFile ? { readOnlySession: true } : {}),
+        },
+    fileName: path.basename(resolved.relativePath),
+    imageDimensions,
+  };
+});
 
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* <
   E extends EnvironmentAuthorizationError = never,
@@ -503,6 +516,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* <
         requestedPath: input.resource.path,
         resource: input.resource,
         expiresAt,
+        ...(input.authorizeCanonicalFile
+          ? { authorizeCanonicalFile: input.authorizeCanonicalFile }
+          : {}),
       });
       claims = finalized.claims;
       fileName = finalized.fileName;
@@ -543,6 +559,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* <
         requestedPath: input.resource.path,
         resource: input.resource,
         expiresAt,
+        ...(input.authorizeCanonicalFile
+          ? { authorizeCanonicalFile: input.authorizeCanonicalFile }
+          : {}),
       });
       claims = finalized.claims;
       fileName = finalized.fileName;
@@ -891,7 +910,11 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       relativePath: claims.relativePath,
     });
     return exactWorkspaceFile
-      ? ({ kind: "file", path: exactWorkspaceFile } satisfies ResolvedAsset)
+      ? ({
+          kind: "file",
+          path: exactWorkspaceFile,
+          ...(claims.readOnlySession ? { readOnlySessionRoot: claims.workspaceRoot } : {}),
+        } satisfies ResolvedAsset)
       : null;
   }
   const segments = decodedPath.split(/[\\/]/);
@@ -909,5 +932,11 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     workspaceRoot: claims.workspaceRoot,
     relativePath: joinedRelativePath,
   });
-  return workspaceFile ? ({ kind: "file", path: workspaceFile } satisfies ResolvedAsset) : null;
+  return workspaceFile
+    ? ({
+        kind: "file",
+        path: workspaceFile,
+        ...(claims.readOnlySession ? { readOnlySessionRoot: claims.workspaceRoot } : {}),
+      } satisfies ResolvedAsset)
+    : null;
 });

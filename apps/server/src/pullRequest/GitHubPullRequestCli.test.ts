@@ -2724,6 +2724,48 @@ layer("GitHubPullRequestCli.layer", (it) => {
     }),
   );
 
+  it.effect("refuses diff file paths with dot elements before any request", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
+      for (const newPath of ["../../../orgs/x/secrets", "src/./a.ts", "src//a.ts", ".."]) {
+        const error = yield* Effect.flip(
+          cli.getPullRequestDiffFileContents({
+            cwd: "/w",
+            repository: "acme/web",
+            host: "github.com",
+            number: 7,
+            changeType: "change",
+            oldPath: "src/a.ts",
+            newPath,
+          }),
+        );
+        assert.strictEqual(error._tag, "GitHubDiffFileContentsUnavailableError");
+      }
+      assert.strictEqual(mockedExecute.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("ends an unaddressable repository in a typed error, not a defect", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
+      for (const repository of ["acme/../admin", "acme/we b", "acme/web?x=1", "web", ""]) {
+        // `flip` fails the test if the effect dies instead of failing with a value.
+        const failures = [
+          yield* Effect.flip(
+            cli.getPullRequestPreview({ cwd: "/w", repository, host: "github.com", number: 7 }),
+          ),
+          yield* Effect.flip(
+            cli.getPullRequestStack({ cwd: "/w", repository, host: "github.com", number: 7 }),
+          ),
+        ];
+        for (const failure of failures) {
+          assert.strictEqual(failure._tag, "GitHubRepositorySelectorError");
+        }
+      }
+      assert.strictEqual(mockedExecute.mock.calls.length, 0);
+    }),
+  );
+
   it.effect("reports unusable diff revisions as a structured error", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output("not-a-sha\tstill-not-a-sha\n")));
@@ -4428,6 +4470,27 @@ layer("GitHubPullRequestCli.layer", (it) => {
       }
 
       assert.strictEqual(lookupsOf.get(HOT), 1);
+    }),
+  );
+
+  it.effect("refuses repository selectors that would change a request path", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockClear();
+      const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
+      for (const repository of [
+        "acme/..",
+        "../web",
+        "acme/web?x=1",
+        "acme/we#b",
+        "acme/w eb",
+        "web",
+      ]) {
+        const attempt = Effect.try(() =>
+          cli.getPullRequestPreview({ cwd: "/w", repository, host: "github.com", number: 1 }),
+        ).pipe(Effect.flatten, Effect.exit);
+        assert.isTrue((yield* attempt)._tag === "Failure", repository);
+      }
+      expect(mockedExecute).not.toHaveBeenCalled();
     }),
   );
 });

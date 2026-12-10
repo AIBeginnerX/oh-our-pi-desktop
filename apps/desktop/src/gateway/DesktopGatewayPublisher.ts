@@ -2,6 +2,7 @@ import { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
 import {
   AuthAdministrativeScopes,
   AuthStandardClientScopes,
+  AuthTerminalOperateScope,
   EnvironmentId,
   type DesktopPhoneSharedEnvironment,
   type DesktopSshEnvironmentTarget,
@@ -39,6 +40,12 @@ const RECONCILE_INTERVAL = "30 seconds";
 const RETRY_BASE_MS = 5_000;
 const RETRY_MAX_MS = 5 * 60_000;
 const STANDARD_SCOPES: ReadonlyArray<string> = AuthStandardClientScopes;
+/**
+ * What a phone gets on a bearer remote. The pairing credential minted for it is limited (no
+ * `fullAccess`, so the `auto` ceiling and no terminals) and the server refuses a token exchange
+ * that asks for a scope the credential lacks, so the exchange must not ask for terminals either.
+ */
+const PHONE_SCOPES = AuthStandardClientScopes.filter((scope) => scope !== AuthTerminalOperateScope);
 const ADMIN_SCOPES: ReadonlySet<string> = new Set(
   AuthAdministrativeScopes.filter((scope) => !STANDARD_SCOPES.includes(scope)),
 );
@@ -164,7 +171,10 @@ export const makeWith = (options: { readonly background: boolean }) =>
     );
 
     const ensureTunnel = (target: DesktopSshEnvironmentTarget, issuePairingToken: boolean) =>
-      ssh.ensureEnvironment(target, issuePairingToken ? { issuePairingToken: true } : undefined);
+      ssh.ensureEnvironment(
+        target,
+        issuePairingToken ? { issuePairingToken: true, fullAccess: false } : undefined,
+      );
 
     const requireStandard = (scopes: ReadonlyArray<string>) =>
       hasAdminScope(scopes)
@@ -188,7 +198,7 @@ export const makeWith = (options: { readonly background: boolean }) =>
         const session = yield* upstream.exchange({
           httpBaseUrl,
           credential: bootstrap.pairingToken,
-          scopes: AuthStandardClientScopes,
+          scopes: PHONE_SCOPES,
           label: sessionLabel,
         });
         yield* requireStandard(session.scopes);
@@ -235,13 +245,13 @@ export const makeWith = (options: { readonly background: boolean }) =>
         const credential = yield* upstream.mintPairingCredential({
           httpBaseUrl,
           bearerToken: storedBearer,
-          scopes: AuthStandardClientScopes,
+          scopes: PHONE_SCOPES,
           label: sessionLabel,
         });
         const session = yield* upstream.exchange({
           httpBaseUrl,
           credential,
-          scopes: AuthStandardClientScopes,
+          scopes: PHONE_SCOPES,
           label: sessionLabel,
         });
         yield* requireStandard(session.scopes);

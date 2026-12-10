@@ -528,6 +528,34 @@ describe("threads toolkit handlers", () => {
     }),
   );
 
+  it.effect("refuses relay and task suggestions from an assistant wake-up turn", () =>
+    Effect.gen(function* () {
+      const { call, commands, turnInputs } = yield* makeHarness();
+      turnInputs.set(source, MessageId.make("server:assistant:wake:exchange:1"));
+      expect((yield* call("send_thread_message", sendInput).pipe(Effect.flip)).message).toContain(
+        "assistant room",
+      );
+      expect(
+        (yield* call("suggest_task", { title: "Task", prompt: "Relay" }).pipe(Effect.flip)).message,
+      ).toContain("assistant room");
+      expect(commands).toEqual([]);
+    }),
+  );
+
+  it.effect("refuses relay and task suggestions from a room-origin turn", () =>
+    Effect.gen(function* () {
+      const { call, commands, turnInputs } = yield* makeHarness();
+      turnInputs.set(source, MessageId.make("room:anchor:00000000-0000-8000-8000-000000000000"));
+      expect((yield* call("send_thread_message", sendInput).pipe(Effect.flip)).message).toContain(
+        "assistant room",
+      );
+      expect(
+        (yield* call("suggest_task", { title: "Task", prompt: "Relay" }).pipe(Effect.flip)).message,
+      ).toContain("assistant room");
+      expect(commands).toEqual([]);
+    }),
+  );
+
   it.effect("wraps the send, appends both activities, and refuses a reply from that turn", () =>
     Effect.gen(function* () {
       const { call, commands, threads, turnInputs } = yield* makeHarness();

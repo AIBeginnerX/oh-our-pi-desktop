@@ -111,6 +111,7 @@ import {
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
+  SettingsViewOnlyInert,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
@@ -608,11 +609,13 @@ function BrowserLinkTargetSetting({ disabled }: { readonly disabled: boolean }) 
 }
 
 function DeviceIntegrationSettings() {
-  const { search, environment: selected } = useSettingsScope();
+  const { search, environment: selected, viewOnly } = useSettingsScope();
   const settings = useScopedSettings();
   const connected = selected?.connection.phase === "connected" && selected.serverConfig !== null;
   const environmentId = connected ? selected.environmentId : null;
 
+  // The server shows device state and hosts only to a session that can operate.
+  if (viewOnly) return null;
   return (
     <SettingsSection id="devices" title="Devices">
       <DeviceIntegrationControls
@@ -845,10 +848,12 @@ function DeviceIntegrationControls({
         }
       />
       {environmentId ? (
-        <DeviceHostUpdates
-          state={{ ...state, hosts: state.hosts.filter((host) => host.kind === "local") }}
-          environmentId={environmentId}
-        />
+        <SettingsViewOnlyInert>
+          <DeviceHostUpdates
+            state={{ ...state, hosts: state.hosts.filter((host) => host.kind === "local") }}
+            environmentId={environmentId}
+          />
+        </SettingsViewOnlyInert>
       ) : null}
       <DeviceHostsSettings environmentId={environmentId} />
     </>

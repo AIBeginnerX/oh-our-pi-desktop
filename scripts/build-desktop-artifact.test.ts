@@ -34,7 +34,9 @@ import {
   MAC_FILE_EXCLUSIONS,
   TERMINAL_APP_EXTRA_RESOURCES,
   bundlesTerminalApp,
+  assertSignedFeedUpdateSource,
   InvalidBuildSigningError,
+  InvalidFeedSigningKeysError,
   InvalidMacLocalIdentityError,
   InvalidOopLocalUpdateDirectoryError,
   InvalidOopLocalUpdateCandidatesError,
@@ -2722,6 +2724,113 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  const feedKeyA = "ab".repeat(32);
+  const feedKeyB = "cd".repeat(32);
+  const signedFeedTrustMarker = `OOP_LOCAL_PKG_TRUST_V1:signed-feed:${feedKeyA}`;
+
+  it.effect("embeds the signed-feed policy for a local macOS build given feed keys", () =>
+    Effect.gen(function* () {
+      for (const env of [
+        { OOP_FEED_SIGNING_PUBLIC_KEYS: feedKeyA },
+        { OOP_FEED_SIGNING_PUBLIC_KEYS: ` ${feedKeyA} `, OOP_MAC_LOCAL_SIGN_IDENTITY: "OOP Local" },
+      ]) {
+        const resolved = yield* resolveWithEnv(baseBuildInput, env);
+        assert.equal(resolved.localPkgTrustMarker, signedFeedTrustMarker);
+        assert.isFalse(resolved.signed);
+      }
+      const two = yield* resolveWithEnv(baseBuildInput, {
+        OOP_FEED_SIGNING_PUBLIC_KEYS: `${feedKeyA},${feedKeyB}`,
+      });
+      assert.equal(two.localPkgTrustMarker, `${signedFeedTrustMarker},${feedKeyB}`);
+      // No keys, or an empty value, is the unchanged legacy build, whatever else is in the environment.
+      for (const env of [{}, { OOP_FEED_SIGNING_PUBLIC_KEYS: "" }]) {
+        const legacy = yield* resolveWithEnv(baseBuildInput, {
+          ...env,
+          OOP_DESKTOP_BUILD_LOCAL_PKG_TRUST: signedFeedTrustMarker,
+        });
+        assert.equal(legacy.localPkgTrustMarker, legacyTrustMarker);
+      }
+    }),
+  );
+
+  it.effect("rejects feed keys that cannot be honored instead of ignoring them", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<{
+        readonly reason: string;
+        readonly keys: string;
+        readonly input?: Partial<Parameters<typeof resolveBuildOptions>[0]>;
+        readonly env?: Record<string, string>;
+      }> = [
+        { reason: "invalid-keys", keys: "not-a-key" },
+        { reason: "invalid-keys", keys: feedKeyA.toUpperCase() },
+        { reason: "invalid-keys", keys: feedKeyA.slice(1) },
+        { reason: "invalid-keys", keys: `${feedKeyA},${feedKeyA}` },
+        { reason: "invalid-keys", keys: `${feedKeyA},` },
+        {
+          reason: "invalid-keys",
+          keys: [feedKeyA, feedKeyB, "ef".repeat(32), "12".repeat(32)].join(","),
+        },
+        {
+          reason: "requires-mac",
+          keys: feedKeyA,
+          input: { platform: Option.some("linux" as const) },
+        },
+        {
+          reason: "requires-mac",
+          keys: feedKeyA,
+          input: { platform: Option.some("win" as const) },
+        },
+        { reason: "conflicts-with-signed", keys: feedKeyA, input: { signed: Option.some(true) } },
+        {
+          reason: "conflicts-with-developer-id",
+          keys: feedKeyA,
+          input: explicitDeveloperId,
+          env: developerIdEnv,
+        },
+      ];
+      for (const { reason, keys, input, env } of cases) {
+        const error = yield* Effect.flip(
+          resolveWithEnv(
+            { ...baseBuildInput, ...input },
+            { ...env, OOP_FEED_SIGNING_PUBLIC_KEYS: keys },
+          ),
+        );
+        assert.instanceOf(error, InvalidFeedSigningKeysError);
+        assert.equal((error as InvalidFeedSigningKeysError).reason, reason);
+        assert.notInclude(error.message, feedKeyA);
+      }
+    }),
+  );
+
+  it.effect("needs a local update folder and refuses a GitHub update source", () =>
+    Effect.gen(function* () {
+      const reason = (input: { github: boolean; folder: boolean }, marker: string) =>
+        assertSignedFeedUpdateSource({ localPkgTrustMarker: marker, ...input }).pipe(
+          Effect.flip,
+          Effect.map((error) => error.reason),
+        );
+      yield* assertSignedFeedUpdateSource({
+        localPkgTrustMarker: signedFeedTrustMarker,
+        github: false,
+        folder: true,
+      });
+      assert.equal(
+        yield* reason({ github: true, folder: false }, signedFeedTrustMarker),
+        "conflicts-with-github",
+      );
+      assert.equal(
+        yield* reason({ github: false, folder: false }, signedFeedTrustMarker),
+        "requires-local-update-folder",
+      );
+      // Other policies are not this check's business: a legacy GitHub build is unchanged.
+      yield* assertSignedFeedUpdateSource({
+        localPkgTrustMarker: legacyTrustMarker,
+        github: true,
+        folder: false,
+      });
+    }),
+  );
+
   it.effect("selects the Developer ID candidate only from its explicit flag", () =>
     Effect.gen(function* () {
       const resolved = yield* resolveWithEnv(
@@ -2932,6 +3041,15 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             assert.notInclude(error.message, root);
             assert.include(error.message, "--skip-build");
           });
+        yield* fs.writeFileString(stagedMain, `const signed = "${signedFeedTrustMarker}";`);
+        yield* verifyStagedTrustMarker(stagedMain, signedFeedTrustMarker);
+        yield* rejected(`const stale = "${legacyTrustMarker}";`, signedFeedTrustMarker, "mismatch");
+        yield* rejected(
+          `const other = "${signedFeedTrustMarker},${feedKeyB}";`,
+          signedFeedTrustMarker,
+          "mismatch",
+        );
+        yield* rejected(`const stale = "${signedFeedTrustMarker}";`, legacyTrustMarker, "mismatch");
         yield* rejected("const preE23 = true;", legacyTrustMarker, "none");
         yield* rejected(
           `const stale = "${developerIdTrustMarker}";`,

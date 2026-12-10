@@ -39,6 +39,17 @@ import { splitNullSeparatedGitStdoutPaths } from "./gitOutputParsers.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
+/**
+ * Limits on what a review read may show a session without `orchestration:operate`:
+ * `readablePaths` returns which of the repository-relative `paths` (under `root`) it may see.
+ */
+export interface ReviewReadOptions {
+  readonly readablePaths?: (
+    root: string,
+    paths: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
+}
+
 export interface ExecuteGitInput {
   readonly operation: string;
   readonly cwd: string;
@@ -315,9 +326,11 @@ export class GitVcsDriver extends Context.Service<
     ) => Effect.Effect<GitRangeContext, GitCommandError>;
     readonly getReviewDiffPreview: (
       input: ReviewDiffPreviewInput,
+      options?: ReviewReadOptions,
     ) => Effect.Effect<ReviewDiffPreviewResult, GitCommandError>;
     readonly getReviewDiffFileContents: (
       input: ReviewDiffFileContentsInput,
+      options?: ReviewReadOptions,
     ) => Effect.Effect<ReviewDiffFileContentsResult, GitCommandError>;
     readonly readConfigValue: (
       cwd: string,
@@ -1402,18 +1415,32 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         cwd: input.cwd,
         args: [
           "diff",
-          ...(input.format === "numstat" ? ["--numstat", "-z"] : ["--patch"]),
+          ...(input.format === "numstat"
+            ? ["--numstat", "-z"]
+            : input.format === "paths"
+              ? ["--name-only", "-z", "--no-renames"]
+              : ["--patch"]),
           "--no-color",
           "--no-ext-diff",
           "--no-textconv",
+          // The listed and the excluded paths are written from the top of the repository. A
+          // user's `diff.relative` would list them from the working directory instead, and an
+          // exclusion would then miss its file.
+          ...(input.format === "paths" ||
+          (input.excludePaths !== undefined && input.excludePaths.length > 0)
+            ? ["--no-relative"]
+            : []),
           ...PATCH_RENDER_PREFIX_ARGS,
           ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
           `${fromRevision}^{commit}`,
           `${input.toCheckpointRef}^{commit}`,
+          ...(input.excludePaths === undefined || input.excludePaths.length === 0
+            ? []
+            : ["--", ...input.excludePaths.map((path) => `:(top,exclude,literal)${path}`)]),
         ],
         allowNonZeroExit: true,
         maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
-        outputMode: input.format === "numstat" ? "error" : "truncate",
+        outputMode: input.format === undefined || input.format === "patch" ? "truncate" : "error",
       });
 
       if (result.exitCode !== 0) {

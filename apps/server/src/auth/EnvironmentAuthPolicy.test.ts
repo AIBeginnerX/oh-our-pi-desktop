@@ -83,6 +83,64 @@ it.layer(NodeServices.layer)("EnvironmentAuthPolicy.layer", (it) => {
     ),
   );
 
+  it.effect("allows one-time-token pairing on a loopback desktop bind with remotePairing", () =>
+    Effect.gen(function* () {
+      const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
+      const descriptor = yield* policy.getDescriptor();
+
+      expect(descriptor.policy).toBe("remote-reachable");
+      expect(descriptor.bootstrapMethods).toEqual(["desktop-bootstrap", "one-time-token"]);
+      expect(descriptor.sessionCookieName).toBe("t3_session_3773");
+    }).pipe(
+      Effect.provide(
+        makeEnvironmentAuthPolicyLayer({
+          mode: "desktop",
+          host: "127.0.0.1",
+          port: 3773,
+          remotePairing: true,
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "keeps desktop-managed-local on a loopback desktop bind when remotePairing is false",
+    () =>
+      Effect.gen(function* () {
+        const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
+        const descriptor = yield* policy.getDescriptor();
+
+        expect(descriptor.policy).toBe("desktop-managed-local");
+        expect(descriptor.bootstrapMethods).toEqual(["desktop-bootstrap"]);
+      }).pipe(
+        Effect.provide(
+          makeEnvironmentAuthPolicyLayer({
+            mode: "desktop",
+            host: "127.0.0.1",
+            remotePairing: false,
+          }),
+        ),
+      ),
+  );
+
+  it.effect("ignores remotePairing outside desktop mode", () =>
+    Effect.gen(function* () {
+      const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
+      const descriptor = yield* policy.getDescriptor();
+
+      expect(descriptor.policy).toBe("loopback-browser");
+      expect(descriptor.bootstrapMethods).toEqual(["one-time-token"]);
+    }).pipe(
+      Effect.provide(
+        makeEnvironmentAuthPolicyLayer({
+          mode: "web",
+          host: "127.0.0.1",
+          remotePairing: true,
+        }),
+      ),
+    ),
+  );
+
   it.effect("uses loopback-browser policy for loopback web hosts", () =>
     Effect.gen(function* () {
       const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;

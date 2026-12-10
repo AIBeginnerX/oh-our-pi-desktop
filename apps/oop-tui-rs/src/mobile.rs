@@ -3,9 +3,9 @@
 //!
 //! The terminal's own login lacks `access:write`, which minting a pairing credential over HTTP
 //! needs, so the credential comes from the running server's own `pair` command (the way
-//! `server::bearer_for` already pairs this terminal): it carries `AuthStandardClientScopes`, the
-//! dialog's scopes, and the server's default five-minute, single-use expiry. That is possible only
-//! on the computer that runs the server. The relay address lives in the desktop app's
+//! `server::bearer_for` already pairs this terminal): a limited link (no `--full-access`, so the
+//! phone gets the `auto` ceiling and no terminals) with the server's default five-minute,
+//! single-use expiry. That is possible only on the computer that runs the server. The relay address lives in the desktop app's
 //! `remote-relay.json`; the link is `<relay>/pair#token=<credential>` (`resolveDesktopPairingUrl`).
 //! With no relay it falls back to the link `pair` printed, which names the server's own address.
 //! Nothing refreshes: a code is made when asked for and a new one needs the command again.
@@ -134,11 +134,12 @@ pub fn relay_origin(document: &str) -> Option<String> {
     })
 }
 
-/// Whether the app lets phones reach the server (`serverExposureMode` of `desktop-settings.json`);
-/// none when the file says nothing, as for a server the terminal started itself.
-pub fn network_accessible(document: &str) -> Option<bool> {
+/// Whether the app lets phones pair with the server (`serverExposureMode` of
+/// `desktop-settings.json`): `tunnel-only` and `network-accessible` do, `local-only` does not.
+/// None when the file says nothing, as for a server the terminal started itself.
+pub fn remote_pairing(document: &str) -> Option<bool> {
     let value: Value = serde_json::from_str(document).ok()?;
-    Some(value["serverExposureMode"].as_str()? == "network-accessible")
+    Some(value["serverExposureMode"].as_str()? != "local-only")
 }
 
 /// `<base>/pair#token=<credential>`, the fragment form-encoded like `URLSearchParams` does.
@@ -284,8 +285,8 @@ pub async fn create(home: &Path, expect: Option<&str>) -> Result<Vec<Pairing>, S
         ));
     }
     let relay = read_state(home, "remote-relay.json").and_then(|d| relay_origin(&d));
-    let accessible = read_state(home, "desktop-settings.json").and_then(|d| network_accessible(&d));
-    let output = server::pair_output(&found, home, "Mobile", None).await;
+    let accessible = read_state(home, "desktop-settings.json").and_then(|d| remote_pairing(&d));
+    let output = server::pair_output(&found, home, "Mobile", None, false).await;
     let issued = output
         .as_deref()
         .and_then(parse_pair_output)
@@ -635,14 +636,18 @@ mod tests {
     #[test]
     fn the_exposure_mode_is_read_from_the_desktop_settings() {
         assert_eq!(
-            network_accessible(r#"{"serverExposureMode":"network-accessible"}"#),
+            remote_pairing(r#"{"serverExposureMode":"network-accessible"}"#),
             Some(true)
         );
         assert_eq!(
-            network_accessible(r#"{"serverExposureMode":"local-only"}"#),
+            remote_pairing(r#"{"serverExposureMode":"tunnel-only"}"#),
+            Some(true)
+        );
+        assert_eq!(
+            remote_pairing(r#"{"serverExposureMode":"local-only"}"#),
             Some(false)
         );
-        assert_eq!(network_accessible("{}"), None);
+        assert_eq!(remote_pairing("{}"), None);
     }
 
     #[test]

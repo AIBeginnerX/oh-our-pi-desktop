@@ -243,6 +243,14 @@
       "types": "./src/changeRequestUrl.ts",
       "import": "./src/changeRequestUrl.ts"
     },
+    "./skillMention": {
+      "types": "./src/skillMention.ts",
+      "import": "./src/skillMention.ts"
+    },
+    "./proposalText": {
+      "types": "./src/proposalText.ts",
+      "import": "./src/proposalText.ts"
+    },
     "./composerTrigger": {
       "types": "./src/composerTrigger.ts",
       "import": "./src/composerTrigger.ts"

@@ -49,6 +49,7 @@ export const AssistantInboxEntry = Schema.Struct({
     "phase",
     "remote_seen",
   ]),
+  observedAt: Schema.optional(Schema.Number),
   text: Schema.optional(Schema.String),
   state: Schema.optional(Schema.NullOr(Schema.String)),
   cardN: Schema.optional(Schema.NullOr(Numbered)),

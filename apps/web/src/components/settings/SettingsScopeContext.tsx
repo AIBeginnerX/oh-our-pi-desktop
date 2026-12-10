@@ -6,11 +6,13 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentAccessTiers } from "../../state/session";
 import { getProjectFileQueryAtom, optimisticFileAtom } from "../files/projectFilesQueryState";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { resolveScopedSettingsTargets, selectScopedSettingsEnvironments } from "./scopedSettings";
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 import { selectSingleEnvironmentScope } from "./settingsScopeAxis";
+import { settingsScopeIsViewOnly } from "./settingsViewOnly.logic";
 
 /**
  * Each member's decoded t3.json, so file-backed settings show the file as a
@@ -75,12 +77,19 @@ function useResolvedSettingsScope(rawSearch: SettingsScopeSearch, singleEnvironm
     [availableEnvironments, groups, search],
   );
   const projectFiles = useMemberProjectFiles(scope);
+  const selected = useMemo(
+    () => selectScopedSettingsEnvironments(scope, availableEnvironments, primaryEnvironmentId),
+    [availableEnvironments, primaryEnvironmentId, scope],
+  );
+  // Whether this device may change the selected environments' settings at all. The server
+  // refuses the writes either way; this only keeps the screen from offering them.
+  const connectedIds = useMemo(
+    () => selected.connectedEnvironments.map((environment) => environment.environmentId),
+    [selected.connectedEnvironments],
+  );
+  const accessTiers = useEnvironmentAccessTiers(connectedIds);
+  const viewOnly = settingsScopeIsViewOnly(accessTiers, connectedIds);
   return useMemo(() => {
-    const selected = selectScopedSettingsEnvironments(
-      scope,
-      availableEnvironments,
-      primaryEnvironmentId,
-    );
     const targets = resolveScopedSettingsTargets(
       scope,
       selected.connectedEnvironments,
@@ -94,8 +103,8 @@ function useResolvedSettingsScope(rawSearch: SettingsScopeSearch, singleEnvironm
       ) ??
       targets[0] ??
       null;
-    return { scope, groups, search, ...selected, targets, target };
-  }, [availableEnvironments, groups, primaryEnvironmentId, projectFiles, scope, search]);
+    return { scope, groups, search, ...selected, targets, target, viewOnly };
+  }, [groups, projectFiles, scope, search, selected, viewOnly]);
 }
 
 const SettingsScopeContext = createContext<

@@ -61,6 +61,9 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
   useParams: () => state.active,
 }));
+// Suggestions from other devices are not under test here.
+vi.mock("../state/session", () => ({ useEnvironmentAccessTier: () => "full" }));
+vi.mock("../state/threadProposals", () => ({ useEnvironmentThreadProposals: () => null }));
 vi.mock("../hooks/useSettings", () => ({
   useClientSettings: (
     select: (

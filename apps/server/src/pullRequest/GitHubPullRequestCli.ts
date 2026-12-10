@@ -243,10 +243,11 @@ export class GitHubDiffFileContentsUnavailableError extends Schema.TaggedError<G
     command: Schema.Literal("gh"),
     cwd: Schema.String,
     path: Schema.String,
-    reason: Schema.Literals(["oversized", "binary"]),
+    reason: Schema.Literals(["oversized", "binary", "invalid-path"]),
   },
 ) {
   get detail(): string {
+    if (this.reason === "invalid-path") return "The diff file path is not a plain repository path.";
     return this.reason === "oversized"
       ? `The diff file '${this.path}' exceeds the 1 MB expansion limit.`
       : `The diff file '${this.path}' is binary.`;
@@ -833,13 +834,68 @@ export class GitHubPullRequestCli extends Context.Service<
  * The host is not read off the identity: it travels alongside it, because the identity a
  * project records is the path below its host and never names the host itself.
  */
+function repositorySegments(
+  value: string,
+): { readonly owner: string; readonly name: string } | null {
+  const parts = value.trim().split("/").filter(Boolean);
+  const name = parts.at(-1) ?? "";
+  const owner = parts.at(-2) ?? "";
+  // Both land in `repos/${owner}/${name}/...` request paths: anything that could change the
+  // path's meaning (`..`, `?`, `#`, whitespace, control characters) is refused, not encoded.
+  for (const segment of [owner, name]) {
+    if (segment === "." || segment === ".." || !REPOSITORY_SEGMENT.test(segment)) return null;
+  }
+  return { name, owner };
+}
+
+/**
+ * Every service method refuses a bad repository before it runs (see
+ * `refuseUnaddressableRepositories`), so this only throws for a call that bypassed the service.
+ */
 function parseRepositorySelector(value: string): {
   readonly owner: string;
   readonly name: string;
 } {
-  const parts = value.trim().split("/").filter(Boolean);
-  return { name: parts.at(-1) ?? "", owner: parts.at(-2) ?? "" };
+  const segments = repositorySegments(value);
+  if (segments === null) throw new Error("Repository must be written as owner/name.");
+  return segments;
 }
+
+/**
+ * Wraps each service method that takes a `repository` so an unaddressable one ends in a typed
+ * `GitHubRepositorySelectorError` the caller can read, instead of a defect thrown while the
+ * method builds its request.
+ */
+function refuseUnaddressableRepositories(
+  service: GitHubPullRequestCli["Service"],
+): GitHubPullRequestCli["Service"] {
+  const guarded = Object.entries(service).map(([operation, method]) => {
+    if (typeof method !== "function") return [operation, method] as const;
+    const wrapped = (...args: ReadonlyArray<unknown>) => {
+      const input = args[0];
+      if (
+        typeof input === "object" &&
+        input !== null &&
+        "repository" in input &&
+        typeof input.repository === "string" &&
+        repositorySegments(input.repository) === null
+      ) {
+        return Effect.fail(
+          new GitHubRepositorySelectorError({
+            command: "gh",
+            cwd: "cwd" in input && typeof input.cwd === "string" ? input.cwd : "",
+            operation,
+          }),
+        );
+      }
+      return (method as (...methodArgs: ReadonlyArray<unknown>) => unknown)(...args);
+    };
+    return [operation, wrapped] as const;
+  });
+  return Object.fromEntries(guarded) as unknown as GitHubPullRequestCli["Service"];
+}
+
+const REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 /**
  * The page a diff cursor names, or null for anything this walk cannot have issued. The cursor
@@ -1492,6 +1548,18 @@ export const make = Effect.gen(function* () {
         if (input.commit !== undefined && !isCommitSha(input.commit)) {
           return yield* new GitHubDiffCommitError({ command: "gh", cwd: input.cwd });
         }
+        // Each element goes into the request path after `encodeURIComponent`, which leaves `.`
+        // and `..` standing for the server to resolve.
+        for (const filePath of [input.oldPath, input.newPath]) {
+          if (filePath.split("/").some((part) => part === "" || part === "." || part === "..")) {
+            return yield* new GitHubDiffFileContentsUnavailableError({
+              command: "gh",
+              cwd: input.cwd,
+              path: filePath,
+              reason: "invalid-path",
+            });
+          }
+        }
         const { owner, name } = parseRepositorySelector(input.repository);
         const refsResult = yield* github.execute({
           cwd: input.cwd,
@@ -1910,1004 +1978,1021 @@ export const make = Effect.gen(function* () {
   const getPullRequestSummary: GitHubPullRequestCli["Service"]["getPullRequestSummary"] = (input) =>
     Effect.request(new PullRequestSummaryRead(input), summaryResolver);
 
-  return GitHubPullRequestCli.of({
-    withVerifiedCredential,
-    getRoutingIdentity,
-    getViewerLogin: (input) =>
-      getRoutingIdentity(input).pipe(Effect.map((identity) => identity.viewer)),
+  return GitHubPullRequestCli.of(
+    refuseUnaddressableRepositories({
+      withVerifiedCredential,
+      getRoutingIdentity,
+      getViewerLogin: (input) =>
+        getRoutingIdentity(input).pipe(Effect.map((identity) => identity.viewer)),
 
-    listPullRequests: (input) => {
-      const fallbackMaxRows = Math.max(input.limit + 1, PULL_REQUEST_FALLBACK_MAX_ROWS);
-      const read = (
-        continues: boolean,
-        requestedRows = input.limit + 1,
-      ): Effect.Effect<GitHubPullRequestListBatch, GitHubPullRequestCliError> =>
+      listPullRequests: (input) => {
+        const fallbackMaxRows = Math.max(input.limit + 1, PULL_REQUEST_FALLBACK_MAX_ROWS);
+        const read = (
+          continues: boolean,
+          requestedRows = input.limit + 1,
+        ): Effect.Effect<GitHubPullRequestListBatch, GitHubPullRequestCliError> =>
+          github
+            .execute({
+              cwd: input.cwd,
+              args: [
+                "pr",
+                "list",
+                ...repositoryArgs(input),
+                ...involvementArgs({ ...input, sorted: continues }),
+                "--state",
+                input.state,
+                "--limit",
+                // One extra row reveals that the repository has more than the page shows.
+                String(requestedRows),
+                "--json",
+                PULL_REQUEST_LIST_JSON_FIELDS,
+              ],
+            })
+            .pipe(
+              Effect.flatMap((result) => {
+                const raw = result.stdout.trim();
+                if (raw.length === 0) {
+                  return Effect.succeed({ items: [], truncated: false, continues });
+                }
+                const decoded = decodePullRequestListJson(raw);
+                if (Result.isSuccess(decoded)) {
+                  const items = continues
+                    ? decoded.success.items
+                    : decoded.success.items.filter((item) => matchesUnsortedListing(item, input));
+                  if (
+                    !continues &&
+                    items.length < input.limit &&
+                    decoded.success.rawCount >= requestedRows &&
+                    requestedRows < fallbackMaxRows
+                  ) {
+                    const nextRows = Math.min(requestedRows * 2, fallbackMaxRows);
+                    if (nextRows > requestedRows) return read(false, nextRows);
+                  }
+                  return Effect.succeed({
+                    items: items.slice(0, input.limit),
+                    // One row over the page size is the probe for a next page, and it is
+                    // counted before decoding: a skipped malformed row must not end paging.
+                    truncated: continues
+                      ? decoded.success.rawCount > input.limit
+                      : items.length > input.limit || decoded.success.rawCount >= requestedRows,
+                    continues,
+                  });
+                }
+                return Effect.fail(
+                  new GitHubPullRequestReadError({
+                    command: "gh",
+                    cwd: input.cwd,
+                    operation: "listPullRequests",
+                    cause: decoded.failure,
+                  }),
+                );
+              }),
+            );
+        // GitHub does not index every repository for search, and one it will not search answers
+        // with no rows rather than with an error — so an empty listing is read again the way `gh`
+        // lists without one. Those rows come back newest-created first, an order no `updated:`
+        // qualifier can carry on from, so that page says it cannot be continued and the reader
+        // reaches the rest of it by asking for a larger page, as every listing used to.
+        //
+        // Only ever the first slice: a repository that answered the search once will answer it
+        // again, so an empty slice under a cursor is a repository that has run out.
+        // A text search that finds nothing has found nothing: falling back would answer it with the
+        // repository's whole list, which is every row the reader did not search for. The fallback
+        // is for a repository the index does not cover, and a listing with no text to match is the
+        // only place an empty answer can mean that.
+        // Every filter is a qualifier `matchesFilters` can judge over the fallback's own rows just
+        // as well as search judges them over its own, so carrying them into the fallback answers
+        // the same read rather than a wider one. Free text is the one thing the fallback cannot
+        // judge locally — it lists rows, it does not search their text — so a query still rules
+        // the fallback out: an empty answer under one is already the answer.
+        const hasQuery = (input.query?.trim().length ?? 0) > 0;
+        return read(true).pipe(
+          Effect.filterOrElse(
+            (batch) => batch.items.length > 0 || input.cursor !== undefined || hasQuery,
+            () => read(false),
+          ),
+          Effect.flatMap((batch) => {
+            // Match the search query's host support, and enrich only rows that survived paging.
+            if (input.host !== "github.com" || batch.items.length === 0)
+              return Effect.succeed(batch);
+            const chunks: Array<ReadonlyArray<GitHubPullRequestListItem>> = [];
+            for (let start = 0; start < batch.items.length; start += STAT_ALIASES_PER_REQUEST) {
+              chunks.push(batch.items.slice(start, start + STAT_ALIASES_PER_REQUEST));
+            }
+            return Effect.forEach(
+              chunks,
+              (chunk) => {
+                const query = buildPullRequestStackMembershipsGraphQlQuery(
+                  input.repository,
+                  chunk.map((item) => item.number),
+                );
+                if (query === null) return Effect.succeed(chunk);
+                return graphqlRead({
+                  cwd: input.cwd,
+                  host: input.host,
+                  operation: "listPullRequestStackMemberships",
+                  query,
+                  decode: decodePullRequestStackMembershipsJson,
+                }).pipe(
+                  Effect.map((memberships) =>
+                    chunk.map((item, index) => {
+                      const stack = memberships.get(index);
+                      return stack === undefined ? item : { ...item, stack };
+                    }),
+                  ),
+                  // Optional badges must not take down a listing that already read successfully.
+                  Effect.catch(() =>
+                    Effect.logWarning("Pull request stack membership enrichment failed", {
+                      operation: "listPullRequestStackMemberships",
+                      host: input.host,
+                      rows: chunk.length,
+                    }).pipe(Effect.as(chunk)),
+                  ),
+                );
+              },
+              { concurrency: STAT_REQUEST_CONCURRENCY },
+            ).pipe(Effect.map((chunks) => ({ ...batch, items: chunks.flat() })));
+          }),
+        );
+      },
+
+      searchPullRequests: (input) => {
+        const query = searchQuery(input);
+        if (query === null) {
+          return Effect.fail(
+            new GitHubRepositorySelectorError({
+              command: "gh",
+              cwd: input.cwd,
+              operation: "searchPullRequests",
+            }),
+          );
+        }
+        // One extra row reveals that the host has more than the slice shows, the way the
+        // per-repository read does — up to GitHub's own ceiling on a search page, past which
+        // `hasNextPage` is what says there is more.
+        const rows = Math.min(input.limit + 1, PULL_REQUEST_SEARCH_MAX_ROWS);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "searchPullRequests",
+          // The reader's own words are in the query, so it travels over stdin rather than in argv.
+          privateVariables: { q: query },
+          query: pullRequestSearchGraphQlQuery(rows, input.host === "github.com"),
+          decode: decodePullRequestSearchJson,
+        }).pipe(
+          Effect.map((batch) => ({
+            items: batch.items.slice(0, input.limit),
+            truncated: batch.rawCount > input.limit || batch.hasNextPage,
+          })),
+        );
+      },
+
+      listPullRequestStats: (input) => {
+        const chunks: Array<
+          ReadonlyArray<{ readonly repository: string; readonly number: number }>
+        > = [];
+        for (
+          let start = 0;
+          start < input.changeRequests.length;
+          start += STAT_ALIASES_PER_REQUEST
+        ) {
+          chunks.push(input.changeRequests.slice(start, start + STAT_ALIASES_PER_REQUEST));
+        }
+        return Effect.forEach(
+          chunks,
+          (chunk) => {
+            const query = buildPullRequestStatsGraphQlQuery(chunk);
+            if (query === null) {
+              return Effect.fail(
+                new GitHubRepositorySelectorError({
+                  command: "gh",
+                  cwd: input.cwd,
+                  operation: "listPullRequestStats",
+                }),
+              );
+            }
+            return graphqlRead({
+              cwd: input.cwd,
+              host: input.host,
+              operation: "listPullRequestStats",
+              query,
+              decode: decodePullRequestStatsJson,
+            }).pipe(
+              Effect.map((stats) =>
+                chunk.flatMap((changeRequest, index) => {
+                  const stat = stats.get(index);
+                  return stat === undefined ? [] : [{ ...changeRequest, ...stat }];
+                }),
+              ),
+            );
+          },
+          { concurrency: STAT_REQUEST_CONCURRENCY },
+        ).pipe(Effect.map((results) => results.flat()));
+      },
+
+      getPullRequestSummary,
+
+      getPullRequestDetail,
+      getPullRequestChecks: (input) =>
         github
           .execute({
             cwd: input.cwd,
             args: [
               "pr",
-              "list",
+              "view",
+              String(input.number),
               ...repositoryArgs(input),
-              ...involvementArgs({ ...input, sorted: continues }),
-              "--state",
-              input.state,
-              "--limit",
-              // One extra row reveals that the repository has more than the page shows.
-              String(requestedRows),
               "--json",
-              PULL_REQUEST_LIST_JSON_FIELDS,
+              "state,headRefOid,statusCheckRollup",
             ],
           })
           .pipe(
-            Effect.flatMap((result) => {
-              const raw = result.stdout.trim();
-              if (raw.length === 0) {
-                return Effect.succeed({ items: [], truncated: false, continues });
-              }
-              const decoded = decodePullRequestListJson(raw);
-              if (Result.isSuccess(decoded)) {
-                const items = continues
-                  ? decoded.success.items
-                  : decoded.success.items.filter((item) => matchesUnsortedListing(item, input));
-                if (
-                  !continues &&
-                  items.length < input.limit &&
-                  decoded.success.rawCount >= requestedRows &&
-                  requestedRows < fallbackMaxRows
-                ) {
-                  const nextRows = Math.min(requestedRows * 2, fallbackMaxRows);
-                  if (nextRows > requestedRows) return read(false, nextRows);
-                }
-                return Effect.succeed({
-                  items: items.slice(0, input.limit),
-                  // One row over the page size is the probe for a next page, and it is
-                  // counted before decoding: a skipped malformed row must not end paging.
-                  truncated: continues
-                    ? decoded.success.rawCount > input.limit
-                    : items.length > input.limit || decoded.success.rawCount >= requestedRows,
-                  continues,
-                });
-              }
-              return Effect.fail(
-                new GitHubPullRequestReadError({
-                  command: "gh",
-                  cwd: input.cwd,
-                  operation: "listPullRequests",
-                  cause: decoded.failure,
-                }),
-              );
-            }),
-          );
-      // GitHub does not index every repository for search, and one it will not search answers
-      // with no rows rather than with an error — so an empty listing is read again the way `gh`
-      // lists without one. Those rows come back newest-created first, an order no `updated:`
-      // qualifier can carry on from, so that page says it cannot be continued and the reader
-      // reaches the rest of it by asking for a larger page, as every listing used to.
-      //
-      // Only ever the first slice: a repository that answered the search once will answer it
-      // again, so an empty slice under a cursor is a repository that has run out.
-      // A text search that finds nothing has found nothing: falling back would answer it with the
-      // repository's whole list, which is every row the reader did not search for. The fallback
-      // is for a repository the index does not cover, and a listing with no text to match is the
-      // only place an empty answer can mean that.
-      // Every filter is a qualifier `matchesFilters` can judge over the fallback's own rows just
-      // as well as search judges them over its own, so carrying them into the fallback answers
-      // the same read rather than a wider one. Free text is the one thing the fallback cannot
-      // judge locally — it lists rows, it does not search their text — so a query still rules
-      // the fallback out: an empty answer under one is already the answer.
-      const hasQuery = (input.query?.trim().length ?? 0) > 0;
-      return read(true).pipe(
-        Effect.filterOrElse(
-          (batch) => batch.items.length > 0 || input.cursor !== undefined || hasQuery,
-          () => read(false),
-        ),
-        Effect.flatMap((batch) => {
-          // Match the search query's host support, and enrich only rows that survived paging.
-          if (input.host !== "github.com" || batch.items.length === 0) return Effect.succeed(batch);
-          const chunks: Array<ReadonlyArray<GitHubPullRequestListItem>> = [];
-          for (let start = 0; start < batch.items.length; start += STAT_ALIASES_PER_REQUEST) {
-            chunks.push(batch.items.slice(start, start + STAT_ALIASES_PER_REQUEST));
-          }
-          return Effect.forEach(
-            chunks,
-            (chunk) => {
-              const query = buildPullRequestStackMembershipsGraphQlQuery(
-                input.repository,
-                chunk.map((item) => item.number),
-              );
-              if (query === null) return Effect.succeed(chunk);
-              return graphqlRead({
-                cwd: input.cwd,
-                host: input.host,
-                operation: "listPullRequestStackMemberships",
-                query,
-                decode: decodePullRequestStackMembershipsJson,
-              }).pipe(
-                Effect.map((memberships) =>
-                  chunk.map((item, index) => {
-                    const stack = memberships.get(index);
-                    return stack === undefined ? item : { ...item, stack };
-                  }),
-                ),
-                // Optional badges must not take down a listing that already read successfully.
-                Effect.catch(() =>
-                  Effect.logWarning("Pull request stack membership enrichment failed", {
-                    operation: "listPullRequestStackMemberships",
-                    host: input.host,
-                    rows: chunk.length,
-                  }).pipe(Effect.as(chunk)),
-                ),
-              );
-            },
-            { concurrency: STAT_REQUEST_CONCURRENCY },
-          ).pipe(Effect.map((chunks) => ({ ...batch, items: chunks.flat() })));
-        }),
-      );
-    },
-
-    searchPullRequests: (input) => {
-      const query = searchQuery(input);
-      if (query === null) {
-        return Effect.fail(
-          new GitHubRepositorySelectorError({
-            command: "gh",
-            cwd: input.cwd,
-            operation: "searchPullRequests",
-          }),
-        );
-      }
-      // One extra row reveals that the host has more than the slice shows, the way the
-      // per-repository read does — up to GitHub's own ceiling on a search page, past which
-      // `hasNextPage` is what says there is more.
-      const rows = Math.min(input.limit + 1, PULL_REQUEST_SEARCH_MAX_ROWS);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "searchPullRequests",
-        // The reader's own words are in the query, so it travels over stdin rather than in argv.
-        privateVariables: { q: query },
-        query: pullRequestSearchGraphQlQuery(rows, input.host === "github.com"),
-        decode: decodePullRequestSearchJson,
-      }).pipe(
-        Effect.map((batch) => ({
-          items: batch.items.slice(0, input.limit),
-          truncated: batch.rawCount > input.limit || batch.hasNextPage,
-        })),
-      );
-    },
-
-    listPullRequestStats: (input) => {
-      const chunks: Array<ReadonlyArray<{ readonly repository: string; readonly number: number }>> =
-        [];
-      for (let start = 0; start < input.changeRequests.length; start += STAT_ALIASES_PER_REQUEST) {
-        chunks.push(input.changeRequests.slice(start, start + STAT_ALIASES_PER_REQUEST));
-      }
-      return Effect.forEach(
-        chunks,
-        (chunk) => {
-          const query = buildPullRequestStatsGraphQlQuery(chunk);
-          if (query === null) {
-            return Effect.fail(
-              new GitHubRepositorySelectorError({
-                command: "gh",
-                cwd: input.cwd,
-                operation: "listPullRequestStats",
-              }),
-            );
-          }
-          return graphqlRead({
-            cwd: input.cwd,
-            host: input.host,
-            operation: "listPullRequestStats",
-            query,
-            decode: decodePullRequestStatsJson,
-          }).pipe(
-            Effect.map((stats) =>
-              chunk.flatMap((changeRequest, index) => {
-                const stat = stats.get(index);
-                return stat === undefined ? [] : [{ ...changeRequest, ...stat }];
-              }),
-            ),
-          );
-        },
-        { concurrency: STAT_REQUEST_CONCURRENCY },
-      ).pipe(Effect.map((results) => results.flat()));
-    },
-
-    getPullRequestSummary,
-
-    getPullRequestDetail,
-    getPullRequestChecks: (input) =>
-      github
-        .execute({
-          cwd: input.cwd,
-          args: [
-            "pr",
-            "view",
-            String(input.number),
-            ...repositoryArgs(input),
-            "--json",
-            "state,headRefOid,statusCheckRollup",
-          ],
-        })
-        .pipe(
-          Effect.flatMap(({ stdout }) => {
-            const decoded = decodePullRequestChecksJson(stdout.trim());
-            return Result.isSuccess(decoded)
-              ? Effect.succeed(decoded.success)
-              : Effect.fail(
-                  new GitHubPullRequestReadError({
-                    command: "gh",
-                    cwd: input.cwd,
-                    operation: "getPullRequestChecks",
-                    cause: decoded.failure,
-                  }),
-                );
-          }),
-        ),
-    getPullRequestPreview: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "getPullRequestPreview",
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-        ],
-        query: PULL_REQUEST_PREVIEW_GRAPHQL_QUERY,
-        decode: decodePullRequestPreviewJson,
-      });
-    },
-    listWorkflowRunsRequiringApproval,
-
-    getPullRequestStack: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return github
-        .execute({
-          cwd: input.cwd,
-          args: [
-            "api",
-            "--hostname",
-            input.host,
-            `repos/${owner}/${name}/stacks?pull_request=${input.number}`,
-          ],
-        })
-        .pipe(
-          Effect.flatMap((result) => {
-            const decoded = decodePullRequestStacksJson(result.stdout.trim());
-            return Result.isSuccess(decoded)
-              ? Effect.succeed(decoded.success)
-              : Effect.fail(
-                  new GitHubPullRequestReadError({
-                    command: "gh",
-                    cwd: input.cwd,
-                    operation: "getPullRequestStack",
-                    cause: decoded.failure,
-                  }),
-                );
-          }),
-          // @effect-diagnostics-next-line flatMapConditionalToFilterOrFail:off - the fallback needs a non-null stack, which a predicate that also reads includeDetails cannot refine.
-          Effect.flatMap((stack) => {
-            if (!input.includeDetails || stack === null) return Effect.succeed(stack);
-            return github
-              .execute({
-                cwd: input.cwd,
-                args: [
-                  "api",
-                  "--hostname",
-                  input.host,
-                  `repos/${owner}/${name}/stacks/${stack.number}`,
-                ],
-              })
-              .pipe(
-                Effect.flatMap((result) => {
-                  const decoded = decodePullRequestStacksJson(`[${result.stdout.trim()}]`);
-                  return Result.isSuccess(decoded)
-                    ? Effect.succeed(decoded.success)
-                    : Effect.fail(
-                        new GitHubPullRequestReadError({
-                          command: "gh",
-                          cwd: input.cwd,
-                          operation: "getPullRequestStack",
-                          cause: decoded.failure,
-                        }),
-                      );
-                }),
-              );
-          }),
-          // Hosts without the stacks preview return 404. Other failures must preserve the
-          // previously synced stack and let the caller retry.
-          Effect.catchTags({
-            GitHubPullRequestNotFoundError: () => Effect.succeed(null),
-          }),
-        );
-    },
-
-    getPullRequestBaseComparison: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "getPullRequestBaseComparison",
-        ...(input.allowReserve === true ? { allowReserve: true } : {}),
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-          ["-f", `headRef=${input.headRef}`],
-        ],
-        query: BASE_COMPARISON_GRAPHQL_QUERY,
-        decode: decodeBaseComparisonJson,
-      });
-    },
-
-    getPullRequestActivity: (input) =>
-      github
-        .execute({
-          cwd: input.cwd,
-          args: [
-            "pr",
-            "view",
-            String(input.number),
-            ...repositoryArgs(input),
-            "--json",
-            PULL_REQUEST_ACTIVITY_JSON_FIELDS,
-          ],
-        })
-        .pipe(
-          Effect.flatMap((result) => {
-            const decoded = decodePullRequestActivityJson(result.stdout.trim());
-            return Result.isSuccess(decoded)
-              ? Effect.succeed(decoded.success)
-              : Effect.fail(
-                  new GitHubPullRequestReadError({
-                    command: "gh",
-                    cwd: input.cwd,
-                    operation: "getPullRequestActivity",
-                    cause: decoded.failure,
-                  }),
-                );
-          }),
-        ),
-
-    getPullRequestDiff: (input) => {
-      const filesPage = (page: number) =>
-        diffFilesPage({
-          cwd: input.cwd,
-          repository: input.repository,
-          host: input.host,
-          number: input.number,
-          page,
-          ...(input.commit === undefined ? {} : { commit: input.commit }),
-        });
-      if (input.commit !== undefined && !isCommitSha(input.commit)) {
-        return Effect.fail(new GitHubDiffCommitError({ command: "gh", cwd: input.cwd }));
-      }
-      // A cursor only ever comes from the files walk, so a reader carrying one is already past
-      // the point where `gh pr diff` had anything to say.
-      if (input.cursor !== undefined) {
-        const page = diffCursorPage(input.cursor);
-        return page === null
-          ? Effect.fail(new GitHubDiffCursorError({ command: "gh", cwd: input.cwd }))
-          : filesPage(page);
-      }
-      // `gh pr diff` speaks for the whole pull request and has no way to name one commit of it.
-      if (input.commit !== undefined) {
-        return filesPage(1);
-      }
-      return github
-        .execute({
-          cwd: input.cwd,
-          args: ["pr", "diff", String(input.number), ...repositoryArgs(input), "--color", "never"],
-          maxOutputBytes: DIFF_MAX_OUTPUT_BYTES,
-          timeoutMs: DIFF_TIMEOUT_MS,
-        })
-        .pipe(
-          Effect.flatMap((result) =>
-            // A patch cut at a byte boundary ends mid-file, which is neither a whole slice nor
-            // something the reader can carry on from. The files API can serve the same change a
-            // whole number of files at a time, so an oversized patch takes that road as well.
-            result.stdoutTruncated
-              ? filesPage(1)
-              : // One read served the whole patch, so there is no next slice to ask for.
-                Effect.succeed({ patch: result.stdout, truncated: false, nextCursor: null }),
-          ),
-          // GitHub answers 406 rather than a diff past 300 changed files, so the patch is read
-          // from the files API instead, a page per call. Only once the direct read has failed: a
-          // pull request GitHub will serve a diff for must not pay for a second request. A
-          // fallback that fails too reports the original refusal, which is the one that explains
-          // the page. Narrowed to a command that ran and was refused: a missing `gh` or a
-          // signed-out one fails the same way for every request.
-          Effect.catchTags({
-            GitHubCliCommandError: (error) => filesPage(1).pipe(Effect.mapError(() => error)),
-          }),
-        );
-    },
-
-    getPullRequestDiffFileContents,
-
-    getReviewThreadComments: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "getReviewThreadComments",
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-          ["-f", `threadId=${input.threadId}`],
-          cursorVariable(input.cursor),
-        ],
-        query: REVIEW_THREAD_COMMENTS_GRAPHQL_QUERY,
-        decode: decodeReviewThreadCommentsJson,
-      }).pipe(
-        Effect.flatMap(({ belongsToPullRequest, comments, nextCursor }) =>
-          belongsToPullRequest
-            ? Effect.succeed({ comments, nextCursor })
-            : Effect.fail(
-                new GitHubSubjectScopeError({
-                  command: "gh",
-                  cwd: input.cwd,
-                  operation: "getReviewThreadComments",
-                }),
-              ),
-        ),
-      );
-    },
-
-    listReviewThreadComments: (input) =>
-      Effect.gen(function* () {
-        const { owner, name } = parseRepositorySelector(input.repository);
-        const threadPage = (
-          cursor: string | null,
-        ): Effect.Effect<GitHubReviewThreadPage, GitHubPullRequestCliError> =>
-          graphqlRead({
-            cwd: input.cwd,
-            host: input.host,
-            operation: "listReviewThreadComments",
-            variables: [
-              ["-f", `owner=${owner}`],
-              ["-f", `name=${name}`],
-              ["-F", `number=${input.number}`],
-              cursorVariable(cursor),
-            ],
-            query: REVIEW_THREADS_GRAPHQL_QUERY,
-            decode: decodeReviewThreadsJson,
-          });
-        const entries: GitHubReviewThreadEntry[] = [];
-        const avatarsByLogin = new Map<string, string>();
-        const botLogins = new Set<string>();
-        const commitStats = new Map<
-          string,
-          { readonly additions: number; readonly deletions: number }
-        >();
-        let reviewers: ReadonlyArray<PullRequestActor> = [];
-        let reactions: GitHubReviewThreadPage["reactions"] = [];
-        const reactionsById = new Map<string, ReadonlyArray<PullRequestReaction>>();
-        let commits: GitHubReviewThreadPage["commits"] = [];
-        let viewer: GitHubReviewThreadPage["viewer"] = { canUpdate: true, didAuthor: false };
-        const dismissalsByReviewId = new Map<string, string>();
-        let dismissalCursor: string | null = null;
-        let cursor: string | null = null;
-        let page = 0;
-        do {
-          const read: GitHubReviewThreadPage = yield* threadPage(cursor);
-          entries.push(...read.threads);
-          for (const login of read.botLogins) botLogins.add(login);
-          for (const [login, avatarUrl] of read.avatarsByLogin)
-            avatarsByLogin.set(login, avatarUrl);
-          // The roster, the commits and the viewer's standing travel with every page, and the
-          // first one already carries all of them.
-          if (page === 0) {
-            reviewers = read.reviewers;
-            reactions = read.reactions;
-            for (const [id, entry] of read.reactionsById) reactionsById.set(id, entry);
-            commits = read.commits;
-            viewer = read.viewer;
-            for (const [id, message] of read.dismissalsByReviewId)
-              dismissalsByReviewId.set(id, message);
-            dismissalCursor = read.nextDismissalCursor;
-            for (const [oid, stat] of read.commitStats) commitStats.set(oid, stat);
-          }
-          cursor = read.nextCursor;
-          page += 1;
-        } while (cursor !== null && page < REVIEW_THREAD_PAGES);
-
-        // Almost never entered: the embedded page already holds every dismissal a pull request
-        // ordinarily accrues. Followed so a review whose event fell past that page still finds
-        // its reason.
-        let dismissalPage = 0;
-        while (dismissalCursor !== null && dismissalPage < REVIEW_THREAD_PAGES) {
-          const read: {
-            readonly dismissalsByReviewId: ReadonlyMap<string, string>;
-            readonly nextCursor: string | null;
-          } = yield* graphqlRead({
-            cwd: input.cwd,
-            host: input.host,
-            operation: "listReviewThreadComments",
-            variables: [
-              ["-f", `owner=${owner}`],
-              ["-f", `name=${name}`],
-              ["-F", `number=${input.number}`],
-              ["-f", `cursor=${dismissalCursor}`],
-            ],
-            query: REVIEW_DISMISSALS_GRAPHQL_QUERY,
-            decode: decodeReviewDismissalsJson,
-          });
-          for (const [id, message] of read.dismissalsByReviewId)
-            dismissalsByReviewId.set(id, message);
-          dismissalCursor = read.nextCursor;
-          dismissalPage += 1;
-        }
-
-        const reviewThreads = entries.map((entry) => ({
-          ...entry.thread,
-          commentCount: entry.commentCount,
-          ...(entry.nextCommentCursor === null
-            ? {}
-            : { nextCommentsCursor: entry.nextCommentCursor }),
-        }));
-        return {
-          comments: reviewThreadConversation(reviewThreads),
-          dismissalsByReviewId,
-          reviewThreads,
-          // GitHub's own count of each thread, so the number the page shows is the host's even
-          // where a bound kept some of the words on GitHub.
-          commentCount: entries.reduce((total, entry) => total + entry.commentCount, 0),
-          truncated: cursor !== null || entries.some((entry) => entry.nextCommentCursor !== null),
-          reactions,
-          reactionsById,
-          reviewers,
-          avatarsByLogin,
-          botLogins,
-          commitStats,
-          commits,
-          viewer,
-        };
-      }),
-
-    listActorAvatars: (input) => {
-      if (input.ids.length === 0) {
-        return Effect.succeed(new Map<string, string>());
-      }
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "listActorAvatars",
-        variables: input.ids.map((id) => ["-f", `ids[]=${id}`]),
-        query: ACTOR_AVATARS_GRAPHQL_QUERY,
-        decode: decodeActorAvatarsJson,
-      });
-    },
-
-    getViewerAccess: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "getViewerAccess",
-        ...(input.allowReserve === true ? { allowReserve: true } : {}),
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-        ],
-        query: VIEWER_PERMISSIONS_GRAPHQL_QUERY,
-        decode: decodeViewerPermissionsJson,
-      });
-    },
-
-    listReviewerCandidates: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "listReviewerCandidates",
-        allowReserve: true,
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-        ],
-        query: REVIEWER_CANDIDATES_GRAPHQL_QUERY,
-        decode: decodeReviewerCandidatesJson,
-      });
-    },
-
-    setReviewerRequest: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return github
-        .execute({
-          cwd: input.cwd,
-          // Posting to a login GitHub has already been asked about is what a re-request is, so
-          // there is nothing to say here about somebody who has reviewed once already. The body
-          // travels over stdin for the reason every other one does: argv is visible in process
-          // listings and echoed back inside process-runner failure messages.
-          args: [
-            "api",
-            "--method",
-            input.requested ? "POST" : "DELETE",
-            "--hostname",
-            input.host,
-            `repos/${owner}/${name}/pulls/${input.number}/requested_reviewers`,
-            "--input",
-            "-",
-          ],
-          stdin: buildReviewerRequestJson(input.reviewers),
-        })
-        .pipe(Effect.asVoid);
-    },
-
-    listLabelCandidates: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return graphqlRead({
-        cwd: input.cwd,
-        host: input.host,
-        operation: "listLabelCandidates",
-        allowReserve: true,
-        variables: [
-          ["-f", `owner=${owner}`],
-          ["-f", `name=${name}`],
-          ["-F", `number=${input.number}`],
-        ],
-        query: LABEL_CANDIDATES_GRAPHQL_QUERY,
-        decode: decodeLabelCandidatesJson,
-      });
-    },
-
-    setLabels: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      // A pull request is an issue to the labels API. Adding posts a list and leaves what was
-      // already there; taking off is one delete per label, since the endpoint names one in its
-      // path. The name goes into the path encoded, because a label may carry a space or a slash.
-      const issue = `repos/${owner}/${name}/issues/${input.number}/labels`;
-      if (input.applied) {
-        return github
-          .execute({
-            cwd: input.cwd,
-            args: ["api", "--method", "POST", "--hostname", input.host, issue, "--input", "-"],
-            stdin: buildLabelRequestJson(input.labels),
-          })
-          .pipe(Effect.asVoid);
-      }
-      return Effect.forEach(
-        input.labels,
-        (label) =>
-          github.execute({
-            cwd: input.cwd,
-            args: [
-              "api",
-              "--method",
-              "DELETE",
-              "--hostname",
-              input.host,
-              `${issue}/${encodeURIComponent(label)}`,
-            ],
-          }),
-        { concurrency: 1, discard: true },
-      );
-    },
-
-    runPullRequestAction: (input) => {
-      if (input.stackNumber !== undefined)
-        return runGitHubStackAction({ ...input, stackNumber: input.stackNumber }).pipe(
-          Effect.provideService(GitHubCli.GitHubCli, github),
-        );
-      if (input.action === "revert") {
-        return pullRequestNodeId({ ...input, operation: "revertPullRequest" }).pipe(
-          Effect.flatMap((pullRequestId) =>
-            graphql({
-              cwd: input.cwd,
-              host: input.host,
-              query: REVERT_PULL_REQUEST_GRAPHQL_MUTATION,
-              variables: { pullRequestId },
+            Effect.flatMap(({ stdout }) => {
+              const decoded = decodePullRequestChecksJson(stdout.trim());
+              return Result.isSuccess(decoded)
+                ? Effect.succeed(decoded.success)
+                : Effect.fail(
+                    new GitHubPullRequestReadError({
+                      command: "gh",
+                      cwd: input.cwd,
+                      operation: "getPullRequestChecks",
+                      cause: decoded.failure,
+                    }),
+                  );
             }),
           ),
-        );
-      }
-      if (input.action === "approve-workflows") {
+      getPullRequestPreview: (input) => {
         const { owner, name } = parseRepositorySelector(input.repository);
-        return getPullRequestDetail(input).pipe(
-          Effect.flatMap((detail) => {
-            if (detail.isCrossRepository !== true) return Effect.void;
-            if (detail.headSha == null || detail.headRepositoryOwner == null) {
-              return Effect.fail(
-                new GitHubWorkflowApprovalHeadUnavailableError({
-                  command: "gh",
-                  cwd: input.cwd,
-                  number: input.number,
-                }),
-              );
-            }
-            const expectedHeadSha = detail.headSha;
-            const expectedHeadBranch = detail.headBranch;
-            const expectedHeadRepositoryOwner = detail.headRepositoryOwner;
-            return listWorkflowRunsRequiringApproval({
-              ...input,
-              headSha: expectedHeadSha,
-              headBranch: expectedHeadBranch,
-              headRepositoryOwner: expectedHeadRepositoryOwner,
-              isCrossRepository: true,
-            }).pipe(
-              Effect.flatMap((runs) =>
-                Effect.forEach(
-                  runs,
-                  (run) =>
-                    getPullRequestDetail(input).pipe(
-                      Effect.flatMap((current) => {
-                        if (current.headSha == null || current.headRepositoryOwner == null) {
-                          return Effect.fail(
-                            new GitHubWorkflowApprovalHeadUnavailableError({
-                              command: "gh",
-                              cwd: input.cwd,
-                              number: input.number,
-                            }),
-                          );
-                        }
-                        if (
-                          current.isCrossRepository !== true ||
-                          current.headSha !== expectedHeadSha ||
-                          current.headBranch !== expectedHeadBranch ||
-                          current.headRepositoryOwner.toLowerCase() !==
-                            expectedHeadRepositoryOwner.toLowerCase()
-                        ) {
-                          return Effect.fail(
-                            new GitHubWorkflowApprovalHeadChangedError({
-                              command: "gh",
-                              cwd: input.cwd,
-                              number: input.number,
-                            }),
-                          );
-                        }
-                        return listWorkflowRunsRequiringApproval({
-                          ...input,
-                          headSha: current.headSha,
-                          headBranch: current.headBranch,
-                          headRepositoryOwner: current.headRepositoryOwner,
-                          isCrossRepository: true,
-                        });
-                      }),
-                      Effect.flatMap((currentRuns) =>
-                        currentRuns.some((current) => current.id === run.id)
-                          ? github
-                              .execute({
-                                cwd: input.cwd,
-                                args: [
-                                  "api",
-                                  "--method",
-                                  "POST",
-                                  "--hostname",
-                                  input.host,
-                                  `repos/${owner}/${name}/actions/runs/${run.id}/approve`,
-                                  "--silent",
-                                ],
-                              })
-                              .pipe(Effect.asVoid)
-                          : Effect.void,
-                      ),
-                    ),
-                  { concurrency: 1, discard: true },
-                ),
-              ),
-            );
-          }),
-        );
-      }
-      const [subcommand, ...flags] = actionArgs(
-        input.action,
-        input.mergeMethod,
-        input.updateMethod,
-      );
-      return github
-        .execute({
-          cwd: input.cwd,
-          args: ["pr", subcommand!, String(input.number), ...repositoryArgs(input), ...flags],
-        })
-        .pipe(Effect.asVoid);
-    },
-
-    commentOnPullRequest: (input) =>
-      github
-        .execute({
-          cwd: input.cwd,
-          // The body travels over stdin: argv is visible in process listings and is echoed
-          // back inside process-runner failure messages.
-          args: [
-            "pr",
-            "comment",
-            String(input.number),
-            ...repositoryArgs(input),
-            "--body-file",
-            "-",
-          ],
-          stdin: input.body,
-        })
-        .pipe(Effect.asVoid),
-
-    submitReview: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      return github
-        .execute({
-          cwd: input.cwd,
-          // The whole review is one request, so nothing is visible to anyone else until the
-          // verdict is sent. The payload travels over stdin for the same reason a comment
-          // body does: argv is visible in process listings and echoed back in failures.
-          args: [
-            "api",
-            "--method",
-            "POST",
-            "--hostname",
-            input.host,
-            `repos/${owner}/${name}/pulls/${input.number}/reviews`,
-            "--input",
-            "-",
-          ],
-          stdin: buildReviewSubmissionJson({
-            verdict: input.verdict,
-            body: input.body,
-            comments: input.comments,
-          }),
-        })
-        .pipe(Effect.asVoid);
-    },
-
-    replyToReviewThread: (input) =>
-      graphql({
-        cwd: input.cwd,
-        host: input.host,
-        query: REVIEW_THREAD_REPLY_GRAPHQL_MUTATION,
-        variables: { threadId: input.threadId, body: input.body },
-      }),
-
-    getPullRequestFilesViewed: (input) => {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      const read = (
-        after: string | null,
-        collected: ReadonlyArray<PullRequestFileViewed>,
-        pagesLeft: number,
-      ): Effect.Effect<GitHubPullRequestFilesViewed, GitHubPullRequestCliError> =>
-        graphqlRead({
+        return graphqlRead({
           cwd: input.cwd,
           host: input.host,
-          operation: "getPullRequestFilesViewed",
+          operation: "getPullRequestPreview",
           variables: [
             ["-f", `owner=${owner}`],
             ["-f", `name=${name}`],
             ["-F", `number=${input.number}`],
-            ...(after === null
-              ? []
-              : ([["-f", `after=${after}`]] as ReadonlyArray<readonly [string, string]>)),
           ],
-          query: PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
-          decode: decodePullRequestFilesViewedJson,
-        }).pipe(
-          Effect.flatMap((page) => {
-            const files = [...collected, ...page.files];
-            if (page.nextCursor === null) {
-              return Effect.succeed({ files, truncated: false });
-            }
-            return pagesLeft <= 1
-              ? Effect.succeed({ files, truncated: true })
-              : read(page.nextCursor, files, pagesLeft - 1);
-          }),
-        );
-      return read(null, [], FILES_VIEWED_MAX_PAGES);
-    },
+          query: PULL_REQUEST_PREVIEW_GRAPHQL_QUERY,
+          decode: decodePullRequestPreviewJson,
+        });
+      },
+      listWorkflowRunsRequiringApproval,
 
-    setPullRequestFilesViewed: (input) => {
-      const mutation = buildSetFilesViewedGraphQlMutation(input.files);
-      if (mutation === null) return Effect.void;
-      return pullRequestNodeId({ ...input, operation: "setPullRequestFilesViewed" }).pipe(
-        Effect.flatMap((pullRequestId) =>
-          graphql({
+      getPullRequestStack: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return github
+          .execute({
             cwd: input.cwd,
-            host: input.host,
-            query: mutation.query,
-            variables: { pullRequestId, ...mutation.variables },
-          }),
-        ),
-      );
-    },
-
-    setReviewThreadResolution: (input) =>
-      graphql({
-        cwd: input.cwd,
-        host: input.host,
-        query: input.resolved
-          ? RESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION
-          : UNRESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION,
-        variables: { threadId: input.threadId },
-      }),
-
-    setReaction: (input) => {
-      const givenSubjectId = input.subjectId;
-      const subjectId =
-        givenSubjectId === undefined
-          ? pullRequestNodeId({ ...input, operation: "setReaction" })
-          : subjectBelongsToPullRequest({
-              ...input,
-              subjectId: givenSubjectId,
-              operation: "setReaction",
-            }).pipe(
-              Effect.flatMap((belongs) =>
-                belongs
-                  ? Effect.succeed(givenSubjectId)
-                  : Effect.fail(
-                      new GitHubSubjectScopeError({
-                        command: "gh",
-                        cwd: input.cwd,
-                        operation: "setReaction",
-                      }),
-                    ),
-              ),
-            );
-      return subjectId.pipe(
-        Effect.flatMap((subjectId) =>
-          graphql({
-            cwd: input.cwd,
-            host: input.host,
-            query: input.reacted ? ADD_REACTION_GRAPHQL_MUTATION : REMOVE_REACTION_GRAPHQL_MUTATION,
-            variables: { subjectId, content: gitHubReactionContent(input.content) },
-          }),
-        ),
-      );
-    },
-
-    updatePullRequest: (input) =>
-      pullRequestNodeId({ ...input, operation: "updatePullRequest" }).pipe(
-        Effect.flatMap((pullRequestId) =>
-          graphql({
-            cwd: input.cwd,
-            host: input.host,
-            query: UPDATE_PULL_REQUEST_GRAPHQL_MUTATION,
-            // A field the caller did not name is left out of the request entirely, so GitHub
-            // keeps the words that are there rather than being asked for an empty one.
-            variables: {
-              pullRequestId,
-              ...(input.title === undefined ? {} : { title: input.title }),
-              ...(input.body === undefined ? {} : { body: input.body }),
-            },
-          }),
-        ),
-      ),
-
-    updateComment: (input) =>
-      subjectBelongsToPullRequest({
-        cwd: input.cwd,
-        repository: input.repository,
-        host: input.host,
-        number: input.number,
-        subjectId: input.commentId,
-        operation: "updateComment",
-      }).pipe(
-        Effect.flatMap((belongs) =>
-          belongs
-            ? Effect.succeed(input.commentId)
-            : Effect.fail(
-                new GitHubSubjectScopeError({
-                  command: "gh",
+            args: [
+              "api",
+              "--hostname",
+              input.host,
+              `repos/${owner}/${name}/stacks?pull_request=${input.number}`,
+            ],
+          })
+          .pipe(
+            Effect.flatMap((result) => {
+              const decoded = decodePullRequestStacksJson(result.stdout.trim());
+              return Result.isSuccess(decoded)
+                ? Effect.succeed(decoded.success)
+                : Effect.fail(
+                    new GitHubPullRequestReadError({
+                      command: "gh",
+                      cwd: input.cwd,
+                      operation: "getPullRequestStack",
+                      cause: decoded.failure,
+                    }),
+                  );
+            }),
+            // @effect-diagnostics-next-line flatMapConditionalToFilterOrFail:off - the fallback needs a non-null stack, which a predicate that also reads includeDetails cannot refine.
+            Effect.flatMap((stack) => {
+              if (!input.includeDetails || stack === null) return Effect.succeed(stack);
+              return github
+                .execute({
                   cwd: input.cwd,
-                  operation: "updateComment",
-                }),
-              ),
-        ),
-        Effect.flatMap((commentId) =>
-          graphql({
+                  args: [
+                    "api",
+                    "--hostname",
+                    input.host,
+                    `repos/${owner}/${name}/stacks/${stack.number}`,
+                  ],
+                })
+                .pipe(
+                  Effect.flatMap((result) => {
+                    const decoded = decodePullRequestStacksJson(`[${result.stdout.trim()}]`);
+                    return Result.isSuccess(decoded)
+                      ? Effect.succeed(decoded.success)
+                      : Effect.fail(
+                          new GitHubPullRequestReadError({
+                            command: "gh",
+                            cwd: input.cwd,
+                            operation: "getPullRequestStack",
+                            cause: decoded.failure,
+                          }),
+                        );
+                  }),
+                );
+            }),
+            // Hosts without the stacks preview return 404. Other failures must preserve the
+            // previously synced stack and let the caller retry.
+            Effect.catchTags({
+              GitHubPullRequestNotFoundError: () => Effect.succeed(null),
+            }),
+          );
+      },
+
+      getPullRequestBaseComparison: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "getPullRequestBaseComparison",
+          ...(input.allowReserve === true ? { allowReserve: true } : {}),
+          variables: [
+            ["-f", `owner=${owner}`],
+            ["-f", `name=${name}`],
+            ["-F", `number=${input.number}`],
+            ["-f", `headRef=${input.headRef}`],
+          ],
+          query: BASE_COMPARISON_GRAPHQL_QUERY,
+          decode: decodeBaseComparisonJson,
+        });
+      },
+
+      getPullRequestActivity: (input) =>
+        github
+          .execute({
+            cwd: input.cwd,
+            args: [
+              "pr",
+              "view",
+              String(input.number),
+              ...repositoryArgs(input),
+              "--json",
+              PULL_REQUEST_ACTIVITY_JSON_FIELDS,
+            ],
+          })
+          .pipe(
+            Effect.flatMap((result) => {
+              const decoded = decodePullRequestActivityJson(result.stdout.trim());
+              return Result.isSuccess(decoded)
+                ? Effect.succeed(decoded.success)
+                : Effect.fail(
+                    new GitHubPullRequestReadError({
+                      command: "gh",
+                      cwd: input.cwd,
+                      operation: "getPullRequestActivity",
+                      cause: decoded.failure,
+                    }),
+                  );
+            }),
+          ),
+
+      getPullRequestDiff: (input) => {
+        const filesPage = (page: number) =>
+          diffFilesPage({
+            cwd: input.cwd,
+            repository: input.repository,
+            host: input.host,
+            number: input.number,
+            page,
+            ...(input.commit === undefined ? {} : { commit: input.commit }),
+          });
+        if (input.commit !== undefined && !isCommitSha(input.commit)) {
+          return Effect.fail(new GitHubDiffCommitError({ command: "gh", cwd: input.cwd }));
+        }
+        // A cursor only ever comes from the files walk, so a reader carrying one is already past
+        // the point where `gh pr diff` had anything to say.
+        if (input.cursor !== undefined) {
+          const page = diffCursorPage(input.cursor);
+          return page === null
+            ? Effect.fail(new GitHubDiffCursorError({ command: "gh", cwd: input.cwd }))
+            : filesPage(page);
+        }
+        // `gh pr diff` speaks for the whole pull request and has no way to name one commit of it.
+        if (input.commit !== undefined) {
+          return filesPage(1);
+        }
+        return github
+          .execute({
+            cwd: input.cwd,
+            args: [
+              "pr",
+              "diff",
+              String(input.number),
+              ...repositoryArgs(input),
+              "--color",
+              "never",
+            ],
+            maxOutputBytes: DIFF_MAX_OUTPUT_BYTES,
+            timeoutMs: DIFF_TIMEOUT_MS,
+          })
+          .pipe(
+            Effect.flatMap((result) =>
+              // A patch cut at a byte boundary ends mid-file, which is neither a whole slice nor
+              // something the reader can carry on from. The files API can serve the same change a
+              // whole number of files at a time, so an oversized patch takes that road as well.
+              result.stdoutTruncated
+                ? filesPage(1)
+                : // One read served the whole patch, so there is no next slice to ask for.
+                  Effect.succeed({ patch: result.stdout, truncated: false, nextCursor: null }),
+            ),
+            // GitHub answers 406 rather than a diff past 300 changed files, so the patch is read
+            // from the files API instead, a page per call. Only once the direct read has failed: a
+            // pull request GitHub will serve a diff for must not pay for a second request. A
+            // fallback that fails too reports the original refusal, which is the one that explains
+            // the page. Narrowed to a command that ran and was refused: a missing `gh` or a
+            // signed-out one fails the same way for every request.
+            Effect.catchTags({
+              GitHubCliCommandError: (error) => filesPage(1).pipe(Effect.mapError(() => error)),
+            }),
+          );
+      },
+
+      getPullRequestDiffFileContents,
+
+      getReviewThreadComments: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "getReviewThreadComments",
+          variables: [
+            ["-f", `owner=${owner}`],
+            ["-f", `name=${name}`],
+            ["-F", `number=${input.number}`],
+            ["-f", `threadId=${input.threadId}`],
+            cursorVariable(input.cursor),
+          ],
+          query: REVIEW_THREAD_COMMENTS_GRAPHQL_QUERY,
+          decode: decodeReviewThreadCommentsJson,
+        }).pipe(
+          Effect.flatMap(({ belongsToPullRequest, comments, nextCursor }) =>
+            belongsToPullRequest
+              ? Effect.succeed({ comments, nextCursor })
+              : Effect.fail(
+                  new GitHubSubjectScopeError({
+                    command: "gh",
+                    cwd: input.cwd,
+                    operation: "getReviewThreadComments",
+                  }),
+                ),
+          ),
+        );
+      },
+
+      listReviewThreadComments: (input) =>
+        Effect.gen(function* () {
+          const { owner, name } = parseRepositorySelector(input.repository);
+          const threadPage = (
+            cursor: string | null,
+          ): Effect.Effect<GitHubReviewThreadPage, GitHubPullRequestCliError> =>
+            graphqlRead({
+              cwd: input.cwd,
+              host: input.host,
+              operation: "listReviewThreadComments",
+              variables: [
+                ["-f", `owner=${owner}`],
+                ["-f", `name=${name}`],
+                ["-F", `number=${input.number}`],
+                cursorVariable(cursor),
+              ],
+              query: REVIEW_THREADS_GRAPHQL_QUERY,
+              decode: decodeReviewThreadsJson,
+            });
+          const entries: GitHubReviewThreadEntry[] = [];
+          const avatarsByLogin = new Map<string, string>();
+          const botLogins = new Set<string>();
+          const commitStats = new Map<
+            string,
+            { readonly additions: number; readonly deletions: number }
+          >();
+          let reviewers: ReadonlyArray<PullRequestActor> = [];
+          let reactions: GitHubReviewThreadPage["reactions"] = [];
+          const reactionsById = new Map<string, ReadonlyArray<PullRequestReaction>>();
+          let commits: GitHubReviewThreadPage["commits"] = [];
+          let viewer: GitHubReviewThreadPage["viewer"] = { canUpdate: true, didAuthor: false };
+          const dismissalsByReviewId = new Map<string, string>();
+          let dismissalCursor: string | null = null;
+          let cursor: string | null = null;
+          let page = 0;
+          do {
+            const read: GitHubReviewThreadPage = yield* threadPage(cursor);
+            entries.push(...read.threads);
+            for (const login of read.botLogins) botLogins.add(login);
+            for (const [login, avatarUrl] of read.avatarsByLogin)
+              avatarsByLogin.set(login, avatarUrl);
+            // The roster, the commits and the viewer's standing travel with every page, and the
+            // first one already carries all of them.
+            if (page === 0) {
+              reviewers = read.reviewers;
+              reactions = read.reactions;
+              for (const [id, entry] of read.reactionsById) reactionsById.set(id, entry);
+              commits = read.commits;
+              viewer = read.viewer;
+              for (const [id, message] of read.dismissalsByReviewId)
+                dismissalsByReviewId.set(id, message);
+              dismissalCursor = read.nextDismissalCursor;
+              for (const [oid, stat] of read.commitStats) commitStats.set(oid, stat);
+            }
+            cursor = read.nextCursor;
+            page += 1;
+          } while (cursor !== null && page < REVIEW_THREAD_PAGES);
+
+          // Almost never entered: the embedded page already holds every dismissal a pull request
+          // ordinarily accrues. Followed so a review whose event fell past that page still finds
+          // its reason.
+          let dismissalPage = 0;
+          while (dismissalCursor !== null && dismissalPage < REVIEW_THREAD_PAGES) {
+            const read: {
+              readonly dismissalsByReviewId: ReadonlyMap<string, string>;
+              readonly nextCursor: string | null;
+            } = yield* graphqlRead({
+              cwd: input.cwd,
+              host: input.host,
+              operation: "listReviewThreadComments",
+              variables: [
+                ["-f", `owner=${owner}`],
+                ["-f", `name=${name}`],
+                ["-F", `number=${input.number}`],
+                ["-f", `cursor=${dismissalCursor}`],
+              ],
+              query: REVIEW_DISMISSALS_GRAPHQL_QUERY,
+              decode: decodeReviewDismissalsJson,
+            });
+            for (const [id, message] of read.dismissalsByReviewId)
+              dismissalsByReviewId.set(id, message);
+            dismissalCursor = read.nextCursor;
+            dismissalPage += 1;
+          }
+
+          const reviewThreads = entries.map((entry) => ({
+            ...entry.thread,
+            commentCount: entry.commentCount,
+            ...(entry.nextCommentCursor === null
+              ? {}
+              : { nextCommentsCursor: entry.nextCommentCursor }),
+          }));
+          return {
+            comments: reviewThreadConversation(reviewThreads),
+            dismissalsByReviewId,
+            reviewThreads,
+            // GitHub's own count of each thread, so the number the page shows is the host's even
+            // where a bound kept some of the words on GitHub.
+            commentCount: entries.reduce((total, entry) => total + entry.commentCount, 0),
+            truncated: cursor !== null || entries.some((entry) => entry.nextCommentCursor !== null),
+            reactions,
+            reactionsById,
+            reviewers,
+            avatarsByLogin,
+            botLogins,
+            commitStats,
+            commits,
+            viewer,
+          };
+        }),
+
+      listActorAvatars: (input) => {
+        if (input.ids.length === 0) {
+          return Effect.succeed(new Map<string, string>());
+        }
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "listActorAvatars",
+          variables: input.ids.map((id) => ["-f", `ids[]=${id}`]),
+          query: ACTOR_AVATARS_GRAPHQL_QUERY,
+          decode: decodeActorAvatarsJson,
+        });
+      },
+
+      getViewerAccess: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "getViewerAccess",
+          ...(input.allowReserve === true ? { allowReserve: true } : {}),
+          variables: [
+            ["-f", `owner=${owner}`],
+            ["-f", `name=${name}`],
+            ["-F", `number=${input.number}`],
+          ],
+          query: VIEWER_PERMISSIONS_GRAPHQL_QUERY,
+          decode: decodeViewerPermissionsJson,
+        });
+      },
+
+      listReviewerCandidates: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "listReviewerCandidates",
+          allowReserve: true,
+          variables: [
+            ["-f", `owner=${owner}`],
+            ["-f", `name=${name}`],
+            ["-F", `number=${input.number}`],
+          ],
+          query: REVIEWER_CANDIDATES_GRAPHQL_QUERY,
+          decode: decodeReviewerCandidatesJson,
+        });
+      },
+
+      setReviewerRequest: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return github
+          .execute({
+            cwd: input.cwd,
+            // Posting to a login GitHub has already been asked about is what a re-request is, so
+            // there is nothing to say here about somebody who has reviewed once already. The body
+            // travels over stdin for the reason every other one does: argv is visible in process
+            // listings and echoed back inside process-runner failure messages.
+            args: [
+              "api",
+              "--method",
+              input.requested ? "POST" : "DELETE",
+              "--hostname",
+              input.host,
+              `repos/${owner}/${name}/pulls/${input.number}/requested_reviewers`,
+              "--input",
+              "-",
+            ],
+            stdin: buildReviewerRequestJson(input.reviewers),
+          })
+          .pipe(Effect.asVoid);
+      },
+
+      listLabelCandidates: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "listLabelCandidates",
+          allowReserve: true,
+          variables: [
+            ["-f", `owner=${owner}`],
+            ["-f", `name=${name}`],
+            ["-F", `number=${input.number}`],
+          ],
+          query: LABEL_CANDIDATES_GRAPHQL_QUERY,
+          decode: decodeLabelCandidatesJson,
+        });
+      },
+
+      setLabels: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        // A pull request is an issue to the labels API. Adding posts a list and leaves what was
+        // already there; taking off is one delete per label, since the endpoint names one in its
+        // path. The name goes into the path encoded, because a label may carry a space or a slash.
+        const issue = `repos/${owner}/${name}/issues/${input.number}/labels`;
+        if (input.applied) {
+          return github
+            .execute({
+              cwd: input.cwd,
+              args: ["api", "--method", "POST", "--hostname", input.host, issue, "--input", "-"],
+              stdin: buildLabelRequestJson(input.labels),
+            })
+            .pipe(Effect.asVoid);
+        }
+        return Effect.forEach(
+          input.labels,
+          (label) =>
+            github.execute({
+              cwd: input.cwd,
+              args: [
+                "api",
+                "--method",
+                "DELETE",
+                "--hostname",
+                input.host,
+                `${issue}/${encodeURIComponent(label)}`,
+              ],
+            }),
+          { concurrency: 1, discard: true },
+        );
+      },
+
+      runPullRequestAction: (input) => {
+        if (input.stackNumber !== undefined)
+          return runGitHubStackAction({ ...input, stackNumber: input.stackNumber }).pipe(
+            Effect.provideService(GitHubCli.GitHubCli, github),
+          );
+        if (input.action === "revert") {
+          return pullRequestNodeId({ ...input, operation: "revertPullRequest" }).pipe(
+            Effect.flatMap((pullRequestId) =>
+              graphql({
+                cwd: input.cwd,
+                host: input.host,
+                query: REVERT_PULL_REQUEST_GRAPHQL_MUTATION,
+                variables: { pullRequestId },
+              }),
+            ),
+          );
+        }
+        if (input.action === "approve-workflows") {
+          const { owner, name } = parseRepositorySelector(input.repository);
+          return getPullRequestDetail(input).pipe(
+            Effect.flatMap((detail) => {
+              if (detail.isCrossRepository !== true) return Effect.void;
+              if (detail.headSha == null || detail.headRepositoryOwner == null) {
+                return Effect.fail(
+                  new GitHubWorkflowApprovalHeadUnavailableError({
+                    command: "gh",
+                    cwd: input.cwd,
+                    number: input.number,
+                  }),
+                );
+              }
+              const expectedHeadSha = detail.headSha;
+              const expectedHeadBranch = detail.headBranch;
+              const expectedHeadRepositoryOwner = detail.headRepositoryOwner;
+              return listWorkflowRunsRequiringApproval({
+                ...input,
+                headSha: expectedHeadSha,
+                headBranch: expectedHeadBranch,
+                headRepositoryOwner: expectedHeadRepositoryOwner,
+                isCrossRepository: true,
+              }).pipe(
+                Effect.flatMap((runs) =>
+                  Effect.forEach(
+                    runs,
+                    (run) =>
+                      getPullRequestDetail(input).pipe(
+                        Effect.flatMap((current) => {
+                          if (current.headSha == null || current.headRepositoryOwner == null) {
+                            return Effect.fail(
+                              new GitHubWorkflowApprovalHeadUnavailableError({
+                                command: "gh",
+                                cwd: input.cwd,
+                                number: input.number,
+                              }),
+                            );
+                          }
+                          if (
+                            current.isCrossRepository !== true ||
+                            current.headSha !== expectedHeadSha ||
+                            current.headBranch !== expectedHeadBranch ||
+                            current.headRepositoryOwner.toLowerCase() !==
+                              expectedHeadRepositoryOwner.toLowerCase()
+                          ) {
+                            return Effect.fail(
+                              new GitHubWorkflowApprovalHeadChangedError({
+                                command: "gh",
+                                cwd: input.cwd,
+                                number: input.number,
+                              }),
+                            );
+                          }
+                          return listWorkflowRunsRequiringApproval({
+                            ...input,
+                            headSha: current.headSha,
+                            headBranch: current.headBranch,
+                            headRepositoryOwner: current.headRepositoryOwner,
+                            isCrossRepository: true,
+                          });
+                        }),
+                        Effect.flatMap((currentRuns) =>
+                          currentRuns.some((current) => current.id === run.id)
+                            ? github
+                                .execute({
+                                  cwd: input.cwd,
+                                  args: [
+                                    "api",
+                                    "--method",
+                                    "POST",
+                                    "--hostname",
+                                    input.host,
+                                    `repos/${owner}/${name}/actions/runs/${run.id}/approve`,
+                                    "--silent",
+                                  ],
+                                })
+                                .pipe(Effect.asVoid)
+                            : Effect.void,
+                        ),
+                      ),
+                    { concurrency: 1, discard: true },
+                  ),
+                ),
+              );
+            }),
+          );
+        }
+        const [subcommand, ...flags] = actionArgs(
+          input.action,
+          input.mergeMethod,
+          input.updateMethod,
+        );
+        return github
+          .execute({
+            cwd: input.cwd,
+            args: ["pr", subcommand!, String(input.number), ...repositoryArgs(input), ...flags],
+          })
+          .pipe(Effect.asVoid);
+      },
+
+      commentOnPullRequest: (input) =>
+        github
+          .execute({
+            cwd: input.cwd,
+            // The body travels over stdin: argv is visible in process listings and is echoed
+            // back inside process-runner failure messages.
+            args: [
+              "pr",
+              "comment",
+              String(input.number),
+              ...repositoryArgs(input),
+              "--body-file",
+              "-",
+            ],
+            stdin: input.body,
+          })
+          .pipe(Effect.asVoid),
+
+      submitReview: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        return github
+          .execute({
+            cwd: input.cwd,
+            // The whole review is one request, so nothing is visible to anyone else until the
+            // verdict is sent. The payload travels over stdin for the same reason a comment
+            // body does: argv is visible in process listings and echoed back in failures.
+            args: [
+              "api",
+              "--method",
+              "POST",
+              "--hostname",
+              input.host,
+              `repos/${owner}/${name}/pulls/${input.number}/reviews`,
+              "--input",
+              "-",
+            ],
+            stdin: buildReviewSubmissionJson({
+              verdict: input.verdict,
+              body: input.body,
+              comments: input.comments,
+            }),
+          })
+          .pipe(Effect.asVoid);
+      },
+
+      replyToReviewThread: (input) =>
+        graphql({
+          cwd: input.cwd,
+          host: input.host,
+          query: REVIEW_THREAD_REPLY_GRAPHQL_MUTATION,
+          variables: { threadId: input.threadId, body: input.body },
+        }),
+
+      getPullRequestFilesViewed: (input) => {
+        const { owner, name } = parseRepositorySelector(input.repository);
+        const read = (
+          after: string | null,
+          collected: ReadonlyArray<PullRequestFileViewed>,
+          pagesLeft: number,
+        ): Effect.Effect<GitHubPullRequestFilesViewed, GitHubPullRequestCliError> =>
+          graphqlRead({
             cwd: input.cwd,
             host: input.host,
-            query:
-              input.kind === "issue-comment"
-                ? UPDATE_ISSUE_COMMENT_GRAPHQL_MUTATION
-                : UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
-            variables: { commentId, body: input.body },
-          }),
+            operation: "getPullRequestFilesViewed",
+            variables: [
+              ["-f", `owner=${owner}`],
+              ["-f", `name=${name}`],
+              ["-F", `number=${input.number}`],
+              ...(after === null
+                ? []
+                : ([["-f", `after=${after}`]] as ReadonlyArray<readonly [string, string]>)),
+            ],
+            query: PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+            decode: decodePullRequestFilesViewedJson,
+          }).pipe(
+            Effect.flatMap((page) => {
+              const files = [...collected, ...page.files];
+              if (page.nextCursor === null) {
+                return Effect.succeed({ files, truncated: false });
+              }
+              return pagesLeft <= 1
+                ? Effect.succeed({ files, truncated: true })
+                : read(page.nextCursor, files, pagesLeft - 1);
+            }),
+          );
+        return read(null, [], FILES_VIEWED_MAX_PAGES);
+      },
+
+      setPullRequestFilesViewed: (input) => {
+        const mutation = buildSetFilesViewedGraphQlMutation(input.files);
+        if (mutation === null) return Effect.void;
+        return pullRequestNodeId({ ...input, operation: "setPullRequestFilesViewed" }).pipe(
+          Effect.flatMap((pullRequestId) =>
+            graphql({
+              cwd: input.cwd,
+              host: input.host,
+              query: mutation.query,
+              variables: { pullRequestId, ...mutation.variables },
+            }),
+          ),
+        );
+      },
+
+      setReviewThreadResolution: (input) =>
+        graphql({
+          cwd: input.cwd,
+          host: input.host,
+          query: input.resolved
+            ? RESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION
+            : UNRESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION,
+          variables: { threadId: input.threadId },
+        }),
+
+      setReaction: (input) => {
+        const givenSubjectId = input.subjectId;
+        const subjectId =
+          givenSubjectId === undefined
+            ? pullRequestNodeId({ ...input, operation: "setReaction" })
+            : subjectBelongsToPullRequest({
+                ...input,
+                subjectId: givenSubjectId,
+                operation: "setReaction",
+              }).pipe(
+                Effect.flatMap((belongs) =>
+                  belongs
+                    ? Effect.succeed(givenSubjectId)
+                    : Effect.fail(
+                        new GitHubSubjectScopeError({
+                          command: "gh",
+                          cwd: input.cwd,
+                          operation: "setReaction",
+                        }),
+                      ),
+                ),
+              );
+        return subjectId.pipe(
+          Effect.flatMap((subjectId) =>
+            graphql({
+              cwd: input.cwd,
+              host: input.host,
+              query: input.reacted
+                ? ADD_REACTION_GRAPHQL_MUTATION
+                : REMOVE_REACTION_GRAPHQL_MUTATION,
+              variables: { subjectId, content: gitHubReactionContent(input.content) },
+            }),
+          ),
+        );
+      },
+
+      updatePullRequest: (input) =>
+        pullRequestNodeId({ ...input, operation: "updatePullRequest" }).pipe(
+          Effect.flatMap((pullRequestId) =>
+            graphql({
+              cwd: input.cwd,
+              host: input.host,
+              query: UPDATE_PULL_REQUEST_GRAPHQL_MUTATION,
+              // A field the caller did not name is left out of the request entirely, so GitHub
+              // keeps the words that are there rather than being asked for an empty one.
+              variables: {
+                pullRequestId,
+                ...(input.title === undefined ? {} : { title: input.title }),
+                ...(input.body === undefined ? {} : { body: input.body }),
+              },
+            }),
+          ),
         ),
-      ),
-  });
+
+      updateComment: (input) =>
+        subjectBelongsToPullRequest({
+          cwd: input.cwd,
+          repository: input.repository,
+          host: input.host,
+          number: input.number,
+          subjectId: input.commentId,
+          operation: "updateComment",
+        }).pipe(
+          Effect.flatMap((belongs) =>
+            belongs
+              ? Effect.succeed(input.commentId)
+              : Effect.fail(
+                  new GitHubSubjectScopeError({
+                    command: "gh",
+                    cwd: input.cwd,
+                    operation: "updateComment",
+                  }),
+                ),
+          ),
+          Effect.flatMap((commentId) =>
+            graphql({
+              cwd: input.cwd,
+              host: input.host,
+              query:
+                input.kind === "issue-comment"
+                  ? UPDATE_ISSUE_COMMENT_GRAPHQL_MUTATION
+                  : UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
+              variables: { commentId, body: input.body },
+            }),
+          ),
+        ),
+    }),
+  );
 });
 
 export const layer = Layer.effect(GitHubPullRequestCli, make);

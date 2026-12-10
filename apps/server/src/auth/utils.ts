@@ -222,6 +222,20 @@ export function isDirectLocalHttpRequest(request: HttpServerRequest.HttpServerRe
   );
 }
 
+/**
+ * True when the request reached this server over HTTPS through a proxy on this
+ * machine (Tailscale Serve, the relay tunnel): the direct peer is loopback and
+ * that proxy reported `x-forwarded-proto: https`. A header sent by a
+ * non-loopback peer is never trusted, so a LAN client cannot claim HTTPS.
+ */
+export function isForwardedHttpsRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  if (!isLoopbackRemoteAddress(readRemoteAddressFromSource(request.source))) {
+    return false;
+  }
+  const proto = request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase();
+  return proto === "https";
+}
+
 export function deriveAuthClientMetadata(input: {
   readonly request: HttpServerRequest.HttpServerRequest;
   readonly presented?: AuthClientPresentationMetadata;

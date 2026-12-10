@@ -11,6 +11,7 @@
 //!
 //! Payloads and items stay `serde_json::Value`; callers read only the fields they need.
 
+use crate::panels_common::s;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -422,6 +423,27 @@ pub fn describe_cause(cause: Option<&Value>) -> String {
                 if let Some(text) = error.as_str() {
                     return text.to_string();
                 }
+                // A device paired without full access may not move agents above `auto`.
+                if error.get("_tag").and_then(Value::as_str) == Some("RuntimeModeCeilingError") {
+                    return s(
+                        "This device is paired with limited permissions, so it can't do this. Pair it again with full access, or do it on the computer itself.",
+                        "이 기기는 권한이 제한된 상태로 페어링돼 있어 이 작업을 할 수 없습니다. 전체 권한으로 다시 페어링하거나 이 컴퓨터에서 직접 하세요.",
+                    )
+                    .to_string();
+                }
+                // A session without `orchestration:operate` was paired for viewing only. The
+                // server's own text names a scope; say what the device is instead.
+                if error.get("_tag").and_then(Value::as_str)
+                    == Some("EnvironmentAuthorizationError")
+                    && error.get("requiredScope").and_then(Value::as_str)
+                        == Some("orchestration:operate")
+                {
+                    return s(
+                        "This device is connected as view-only, so it can't do this. Pair it again with a link that allows operating, or do it on the computer itself.",
+                        "이 기기는 보기 전용으로 연결돼 있어 이 작업을 할 수 없습니다. 조작을 허용하는 링크로 다시 페어링하거나 이 컴퓨터에서 직접 하세요.",
+                    )
+                    .to_string();
+                }
                 if let Some(text) = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -513,6 +535,39 @@ pub(crate) async fn delayed_reply(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn a_runtime_mode_ceiling_refusal_says_what_to_do_and_other_failures_keep_their_message() {
+        crate::i18n::init(Some("en"));
+        let ceiling = json!([{"_tag": "Fail", "error": {
+            "_tag": "RuntimeModeCeilingError",
+            "message": "This device may only run threads up to auto. The thread runs in full-access.",
+            "ceiling": "auto",
+        }}]);
+        let said = describe_cause(Some(&ceiling));
+        assert!(said.contains("limited permissions"), "{said}");
+        assert!(said.contains("Pair it again with full access"), "{said}");
+        let other = json!([{"_tag": "Fail", "error": {
+            "_tag": "OrchestrationDispatchCommandError", "message": "no provider"}}]);
+        assert_eq!(describe_cause(Some(&other)), "no provider");
+    }
+
+    #[test]
+    fn a_missing_operate_scope_says_the_device_is_view_only_and_other_scopes_keep_their_message() {
+        crate::i18n::init(Some("en"));
+        let refusal = |scope: &str| {
+            json!([{"_tag": "Fail", "error": {
+                "_tag": "EnvironmentAuthorizationError",
+                "message": format!("The authenticated token is missing required scope: {scope}."),
+                "requiredScope": scope,
+            }}])
+        };
+        let said = describe_cause(Some(&refusal("orchestration:operate")));
+        assert!(said.contains("view-only"), "{said}");
+        assert!(!said.contains("orchestration:operate"), "{said}");
+        let other = describe_cause(Some(&refusal("terminal:operate")));
+        assert!(other.contains("terminal:operate"), "{other}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn unanswered_rpc_times_out_while_the_socket_keeps_answering_pings() {

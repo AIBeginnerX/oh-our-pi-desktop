@@ -119,6 +119,31 @@ it.effect("looks up repositories through the requested provider without search",
   }).pipe(Effect.provide(makeLayer({ provider })));
 });
 
+it.effect(
+  "rejects option-like or whitespace-bearing repository locators before any provider call",
+  () => {
+    const calls: Array<string> = [];
+    const provider = makeProvider({
+      getRepositoryCloneUrls: (input) =>
+        Effect.sync(() => {
+          calls.push(input.repository);
+          return CLONE_URLS;
+        }),
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      for (const repository of ["--web", "-x", "owner/repo --web", "owner/re\npo", "a\tb/c"]) {
+        const error = yield* Effect.flip(
+          service.lookupRepository({ provider: "github", repository, cwd: "/workspace" }),
+        );
+        assert.strictEqual(error.operation, "lookupRepository");
+      }
+      assert.deepStrictEqual(calls, []);
+    }).pipe(Effect.provide(makeLayer({ provider })));
+  },
+);
+
 it.effect("preserves provider failures without deriving the repository message from them", () => {
   const providerCause = new SourceControlProviderError({
     provider: "github",

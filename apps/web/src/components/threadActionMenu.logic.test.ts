@@ -174,4 +174,20 @@ describe("buildThreadActionMenuItems", () => {
     );
     expect(archiveItem?.disabled).toBe(true);
   });
+
+  it("keeps only read and local items for a device that cannot operate", () => {
+    const state = {
+      ...baseState,
+      branch: "main",
+      projectFilter: { label: "Project", isActive: false },
+      canOperate: false,
+    };
+    expect(ids(state)).toEqual(["mark-unread", "filter-by-project", "copy", "project-settings"]);
+    expect(buildThreadActionMenuItems(state)[0]?.separatorBefore).toBeFalsy();
+  });
+
+  it("leaves the menu whole when operate is unspecified or true", () => {
+    expect(ids({ ...baseState, canOperate: true })).toEqual(ids(baseState));
+    expect(ids(baseState)).toContain("delete");
+  });
 });

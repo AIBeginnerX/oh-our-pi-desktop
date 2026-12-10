@@ -26,6 +26,9 @@ vi.mock("../state/environments", () => ({
     environments: state.environmentIds.map((environmentId) => ({ environmentId })),
   }),
 }));
+// Suggestions from other devices are not under test here.
+vi.mock("../state/session", () => ({ useEnvironmentAccessTier: () => "full" }));
+vi.mock("../state/threadProposals", () => ({ useEnvironmentThreadProposals: () => null }));
 vi.mock("../hooks/useSettings", () => ({
   useClientSettings: (
     select: (settings: { notificationMode: string; inAppNotificationsEnabled: boolean }) => unknown,

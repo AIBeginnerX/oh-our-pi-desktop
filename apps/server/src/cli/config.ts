@@ -486,6 +486,7 @@ export const resolveServerConfig = (
       logWebSocketEvents,
       tailscaleServeEnabled,
       tailscaleServePort,
+      ...(bootstrap?.remotePairing === true ? { remotePairing: true } : {}),
       ...(daemon ? { daemon } : {}),
       ...(instanceLock ? { instanceLock } : {}),
     };

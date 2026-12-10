@@ -12,10 +12,12 @@
  */
 import {
   clearScheduledPromptFields,
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_SERVER_SETTINGS,
+  LEGACY_RUNTIME_MODE,
   ModelSelection,
   ProjectId,
   ProjectScript,
@@ -26,6 +28,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
+  RuntimeMode,
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
@@ -389,6 +392,7 @@ export const layerTest = (overrides: DeepPartial<ServerSettings> = {}) =>
 const ServerSettingsJson = fromLenientJson(ServerSettings);
 const decodeServerSettingsJsonExit = Schema.decodeUnknownExit(ServerSettingsJson);
 const PersistedOptionalProviderSettings = Schema.Struct({
+  defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   providers: Schema.optionalKey(
     Schema.Struct({
       cursor: Schema.optionalKey(Schema.Struct({ enabled: Schema.optionalKey(Schema.Boolean) })),
@@ -492,8 +496,11 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 // Preserve both enabled states because provider history cannot recover a new opt-in.
+// `defaultRuntimeMode` is always written: its schema default (`auto`) is for new installs,
+// so a missing key must mean "not decided yet", never "auto".
 const PERSISTED_SERVER_SETTINGS_DEFAULTS = {
   ...DEFAULT_SERVER_SETTINGS,
+  defaultRuntimeMode: undefined,
   providers: {
     ...DEFAULT_SERVER_SETTINGS.providers,
     cursor: { ...DEFAULT_SERVER_SETTINGS.providers.cursor, enabled: undefined },
@@ -716,6 +723,15 @@ const make = Effect.gen(function* () {
       return moved ? { ...settings, bitbucket } : settings;
     });
 
+  /**
+   * Orchestration events are append-only, so any past project or thread leaves a row
+   * even if its projection was deleted. A settings file is not enough: settings are
+   * stored sparsely, and a user who never changed one has no file.
+   */
+  const hasOrchestrationHistory = sql<{ readonly found: number }>`
+    SELECT 1 AS found FROM orchestration_events LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
   const readNormalizedSettingsFromDisk = Effect.gen(function* () {
     let settings = DEFAULT_SERVER_SETTINGS;
     let persisted: typeof PersistedOptionalProviderSettings.Type = {};
@@ -723,7 +739,8 @@ const make = Effect.gen(function* () {
     // the fold below only writes when it started from the file's real contents.
     let settingsFileTrusted = true;
 
-    if (yield* readConfigExists) {
+    const settingsFileExists = yield* readConfigExists;
+    if (settingsFileExists) {
       const raw = yield* readRawConfig;
       const decoded = decodeServerSettingsJsonExit(raw);
       const persistedSettings = decodePersistedOptionalProviderSettingsJsonExit(raw);
@@ -794,19 +811,49 @@ const make = Effect.gen(function* () {
             ),
           );
 
+    // The schema default is `auto`, for new installs. An install that already
+    // existed before the setting was recorded keeps `full-access`; the decision
+    // is written once (see `persistRuntimeMode`) and never re-made.
+    let persistRuntimeMode = false;
+    if (persisted.defaultRuntimeMode !== undefined) {
+      settings = { ...settings, defaultRuntimeMode: persisted.defaultRuntimeMode };
+    } else {
+      const hadHistory = yield* hasOrchestrationHistory.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("failed to read install history, defaulting to auto", {
+            path: settingsPath,
+            cause,
+          }).pipe(Effect.as(undefined)),
+        ),
+      );
+      const existingInstall = settingsFileExists || providerHistory.length > 0 || hadHistory;
+      settings = {
+        ...settings,
+        defaultRuntimeMode: existingInstall ? LEGACY_RUNTIME_MODE : DEFAULT_RUNTIME_MODE,
+      };
+      // Unknown history (read failed) or an unreadable file is not recorded, so the
+      // decision is made again on the next load instead of fixing a guess.
+      persistRuntimeMode = settingsFileTrusted && hadHistory !== undefined;
+    }
+
     const loaded = foldProviderInstanceEnabledFlags(
       restoreUsedProviders(settings, persisted, providerHistory),
     );
     const folded = settingsFileTrusted
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)
       : loaded;
-    return { settings: folded, loaded, settingsFileTrusted };
+    return { settings: folded, loaded, settingsFileTrusted, persistRuntimeMode };
   });
 
   const loadSettingsFromDisk = Effect.gen(function* () {
-    const { settings: folded, loaded, settingsFileTrusted } = yield* readNormalizedSettingsFromDisk;
+    const {
+      settings: folded,
+      loaded,
+      settingsFileTrusted,
+      persistRuntimeMode,
+    } = yield* readNormalizedSettingsFromDisk;
     const migrated = settingsFileTrusted ? yield* moveInlineBitbucketTokens(folded) : folded;
-    if (migrated !== loaded) {
+    if (migrated !== loaded || persistRuntimeMode) {
       yield* writeSettingsAtomically(migrated);
     }
     return migrated;

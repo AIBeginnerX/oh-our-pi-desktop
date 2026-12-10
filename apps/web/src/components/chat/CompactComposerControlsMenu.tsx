@@ -1,4 +1,4 @@
-import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import { memo, type ReactNode } from "react";
 import { EllipsisIcon } from "lucide-react";
 import {
@@ -12,8 +12,11 @@ import {
 import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
 import { useComposerMenuProps } from "./composerEventScope";
 import { useComposerMenuState } from "./useComposerMenuState";
+import { useEnvironmentRuntimeModeCeiling } from "../../state/session";
+import { isRuntimeModeSelectable, runtimeModeCeilingNote } from "./runtimeModeCeiling.logic";
 
 export const CompactComposerControlsMenu = memo(function CompactComposerControlsMenu(props: {
+  environmentId: EnvironmentId;
   interactionMode: ProviderInteractionMode;
   runtimeMode: RuntimeMode;
   showInteractionModeToggle: boolean;
@@ -31,6 +34,8 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
   const composerFloatingLayerProps = useComposerMenuProps();
   const size = props.size ?? "sm";
   const [open, setOpen] = useComposerMenuState(props.hidden);
+  const runtimeModeCeiling = useEnvironmentRuntimeModeCeiling(props.environmentId);
+  const ceilingNote = runtimeModeCeilingNote(runtimeModeCeiling);
 
   return (
     <Menu open={open} onOpenChange={setOpen}>
@@ -79,11 +84,36 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
             props.onRuntimeModeChange(value as RuntimeMode);
           }}
         >
-          <MenuRadioItem value="approval-required">Supervised</MenuRadioItem>
-          <MenuRadioItem value="auto-accept-edits">Auto-accept edits</MenuRadioItem>
-          <MenuRadioItem value="auto">Auto</MenuRadioItem>
-          <MenuRadioItem value="full-access">Full access</MenuRadioItem>
+          <MenuRadioItem
+            value="approval-required"
+            disabled={!isRuntimeModeSelectable("approval-required", runtimeModeCeiling)}
+          >
+            Supervised
+          </MenuRadioItem>
+          <MenuRadioItem
+            value="auto-accept-edits"
+            disabled={!isRuntimeModeSelectable("auto-accept-edits", runtimeModeCeiling)}
+          >
+            Auto-accept edits
+          </MenuRadioItem>
+          <MenuRadioItem
+            value="auto"
+            disabled={!isRuntimeModeSelectable("auto", runtimeModeCeiling)}
+          >
+            Auto
+          </MenuRadioItem>
+          <MenuRadioItem
+            value="full-access"
+            disabled={!isRuntimeModeSelectable("full-access", runtimeModeCeiling)}
+          >
+            Full access
+          </MenuRadioItem>
         </MenuRadioGroup>
+        {ceilingNote ? (
+          <p className="max-w-64 px-2 py-1.5 text-muted-foreground text-xs leading-4">
+            {ceilingNote}
+          </p>
+        ) : null}
       </MenuPopup>
     </Menu>
   );

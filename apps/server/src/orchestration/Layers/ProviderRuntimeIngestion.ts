@@ -1,3 +1,4 @@
+import { RoomReactor } from "../../assistantRoom/RoomReactor.ts";
 import {
   CommandId,
   MessageId,
@@ -115,10 +116,17 @@ const make = Effect.gen(function* () {
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const memoryEchoGuard = yield* makeMemoryEchoGuard;
   const sql = yield* SqlClient.SqlClient;
+  const assistantRoom = yield* Effect.serviceOption(RoomReactor);
   const providerCommandId = (event: ProviderRuntimeEvent, tag: string) =>
     crypto.randomUUIDv4.pipe(
       Effect.map((uuid) => CommandId.make(`provider:${event.eventId}:${tag}:${uuid}`)),
     );
+
+  const roomFinalMessages = yield* Cache.make<string, MessageId | undefined>({
+    capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
+    timeToLive: TURN_MESSAGE_IDS_BY_TURN_TTL,
+    lookup: () => Effect.succeed(undefined),
+  });
 
   const turnMessageIdsByTurnKey = yield* Cache.make<string, Set<MessageId>>({
     capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
@@ -1679,6 +1687,15 @@ const make = Effect.gen(function* () {
             }
           : undefined;
 
+      if (
+        Option.isSome(assistantRoom) &&
+        eventTurnId !== undefined &&
+        (event.type === "item.started" ||
+          event.type === "item.completed" ||
+          event.type === "turn.proposed.completed")
+      ) {
+        yield* Cache.invalidate(roomFinalMessages, providerTurnKey(thread.id, eventTurnId));
+      }
       if (assistantCompletion) {
         const turnId = toTurnId(event.turnId);
         if (turnId) {
@@ -1742,6 +1759,21 @@ const make = Effect.gen(function* () {
 
           if (turnId) {
             yield* forgetAssistantMessageId(thread.id, turnId, assistantMessageId);
+            if (
+              Option.isSome(assistantRoom) &&
+              event.type === "item.completed" &&
+              !event.payload.parentToolUseId &&
+              !event.payload.agentId
+            ) {
+              const raw = event.payload.data as { item?: { phase?: unknown } } | undefined;
+              if (raw?.item?.phase !== "commentary") {
+                yield* Cache.set(
+                  roomFinalMessages,
+                  providerTurnKey(thread.id, turnId),
+                  assistantMessageId,
+                );
+              }
+            }
           }
         }
 
@@ -2031,6 +2063,28 @@ const make = Effect.gen(function* () {
 
       const activities = runtimeEventToActivities(activityEvent, taskTitle);
       yield* appendRuntimeActivities(event, activities);
+      if (isTerminalTurn && eventTurnId !== undefined && Option.isSome(assistantRoom)) {
+        const reason =
+          !shouldApplyThreadLifecycle || activeTurnId === null
+            ? "ambiguous-turn"
+            : event.type === "turn.aborted" ||
+                event.payload.state === "interrupted" ||
+                event.payload.state === "cancelled"
+              ? "interrupted"
+              : event.payload.state !== "completed" ||
+                  faultByThread.get(thread.id)?.turnId === eventTurnId
+                ? "provider-failed"
+                : null;
+        const room = assistantRoom.value;
+        const finalMessage = Option.getOrUndefined(
+          yield* Cache.getOption(roomFinalMessages, providerTurnKey(thread.id, eventTurnId)),
+        );
+        yield* Cache.invalidate(roomFinalMessages, providerTurnKey(thread.id, eventTurnId));
+        yield* room.complete(thread.id, eventTurnId, reason, finalMessage).pipe(
+          Effect.flatMap((changed) => (changed ? room.sweep : Effect.void)),
+          Effect.catch(() => Effect.logWarning("Could not record assistant room completion")),
+        );
+      }
     });
 
   const processDomainEvent = (_event: TurnStartRequestedDomainEvent) => Effect.void;

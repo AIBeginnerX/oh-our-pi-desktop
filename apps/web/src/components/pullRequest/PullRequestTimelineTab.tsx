@@ -18,7 +18,9 @@ import { useState, type ReactNode } from "react";
 import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { useEnvironmentAccessTier } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 import { formatRelativeTimeLabel } from "~/timestampFormat";
 
 import { Button } from "../ui/button";
@@ -565,9 +567,11 @@ export function PullRequestTimelineTab({
   };
   // A timeline entry keeps only what it draws, so the remarks this reader may rewrite are looked
   // up here by the id the entry carries.
+  // Editing needs operate scope on this environment; without it nothing here is editable.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
   const editable = new Map(
     detail.comments
-      .filter((comment) => canEditPullRequestComment(detail, comment))
+      .filter((comment) => canOperate && canEditPullRequestComment(detail, comment))
       .map((comment) => [comment.id, comment] as const),
   );
   const orderedEvents = order === "newest" ? events : events.toReversed();

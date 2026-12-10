@@ -36,7 +36,12 @@ const testState = vi.hoisted(() => {
     setModelSelection: vi.fn(),
   };
 
+  const viewOnly = { value: false };
+  const toastAdd = vi.fn();
+
   return {
+    viewOnly,
+    toastAdd,
     completeProjectFileRead: (value: null) => completeProjectFileRead(value),
     draftStore,
     get projectFileRead() {
@@ -59,6 +64,8 @@ const testState = vi.hoisted(() => {
         defaultModelSelection: null,
         defaultRuntimeMode: "full-access",
       };
+      viewOnly.value = false;
+      toastAdd.mockClear();
       router.state.location.href = "/";
       router.navigate.mockClear();
       draftStore.setDraftThreadContext.mockClear();
@@ -179,6 +186,13 @@ vi.mock("../uiStateStore", () => ({
   useUiStateStore: () => [],
 }));
 vi.mock("./useSettings", () => ({ useClientSettings: () => ({}) }));
+vi.mock("../state/session", () => ({
+  readEnvironmentAccessTier: () => (testState.viewOnly.value ? "view" : "full"),
+}));
+vi.mock("../components/chat/runtimeModeCeiling.logic", () => ({
+  newThreadDisabledReasonForTier: (tier: string) => (tier === "view" ? "view only" : null),
+}));
+vi.mock("../components/ui/toast", () => ({ toastManager: { add: testState.toastAdd } }));
 
 import { useNewThreadHandler } from "./useHandleNewThread";
 
@@ -215,6 +229,22 @@ describe.each([
       );
     },
   );
+
+  it("opens nothing and says why for a view-only device", async () => {
+    testState.reset(draft);
+    testState.viewOnly.value = true;
+    const opened = await useNewThreadHandler()({
+      environmentId: "environment-ssh",
+      projectId: "project-remote",
+    } as never);
+
+    expect(opened).toBeNull();
+    expect(testState.toastAdd).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "warning", title: "view only" }),
+    );
+    expect(testState.router.navigate).not.toHaveBeenCalled();
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).not.toHaveBeenCalled();
+  });
 
   it("abandons a delayed draft open when the user navigates elsewhere", async () => {
     testState.reset(draft);

@@ -745,6 +745,105 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
+  // Default runtime mode: new installs start on auto, existing ones keep full-access.
+  {
+    const recordOrchestrationEvent = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json
+        )
+        VALUES (
+          ${"event-1"}, ${"project"}, ${"project-1"}, ${1}, ${"project.created"},
+          ${"2026-08-25T00:00:00.000Z"}, ${"user"}, ${"{}"}, ${"{}"}
+        )
+      `;
+    });
+    const readPersistedRuntimeMode = Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const raw = yield* fileSystem.readFileString(serverConfig.settingsPath);
+      // @effect-diagnostics-next-line preferSchemaOverJson:off
+      return JSON.parse(raw).defaultRuntimeMode as unknown;
+    });
+
+    it.effect("starts an install with no trace on auto and records it", () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "auto");
+        assert.equal(yield* readPersistedRuntimeMode, "auto");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+
+    it.effect("keeps full-access for a settings file saved before the key existed", () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fileSystem.writeFileString(serverConfig.settingsPath, "{}");
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "full-access");
+        assert.equal(yield* readPersistedRuntimeMode, "full-access");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+
+    it.effect("keeps full-access when only orchestration data exists (no settings file)", () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        yield* recordOrchestrationEvent;
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "full-access");
+        assert.equal(yield* readPersistedRuntimeMode, "full-access");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+
+    it.effect("keeps full-access for an unreadable settings file without overwriting it", () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fileSystem.writeFileString(serverConfig.settingsPath, "{invalid json");
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "full-access");
+        assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), "{invalid json");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+
+    it.effect("follows a recorded value and does not decide again", () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        yield* recordOrchestrationEvent;
+        yield* fileSystem.writeFileString(
+          serverConfig.settingsPath,
+          '{"defaultRuntimeMode":"approval-required"}',
+        );
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "approval-required");
+        assert.equal(yield* readPersistedRuntimeMode, "approval-required");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+
+    it.effect("keeps a user's choice of auto on an existing install", () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fileSystem.writeFileString(serverConfig.settingsPath, "{}");
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "full-access");
+
+        yield* serverSettings.updateSettings({ defaultRuntimeMode: "auto" });
+        // Same value as the schema default, yet it must stay on disk as a decision.
+        assert.equal(yield* readPersistedRuntimeMode, "auto");
+
+        const seam = serverSettings.skillFenceTestSeam;
+        assert.isDefined(seam);
+        if (seam === undefined) return;
+        yield* seam.revalidateFromDisk;
+        assert.equal((yield* serverSettings.getSettings).defaultRuntimeMode, "auto");
+        assert.equal(yield* readPersistedRuntimeMode, "auto");
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+    );
+  }
+
   it.effect("keeps unused providers disabled in existing sparse settings files", () =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig.ServerConfig;
@@ -1103,6 +1202,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       // @effect-diagnostics-next-line preferSchemaOverJson:off
       assert.deepEqual(JSON.parse(raw), {
         addProjectBaseDirectory: "~/Development",
+        defaultRuntimeMode: "auto",
         observability: {
           otlpTracesUrl: "http://localhost:4318/v1/traces",
           otlpMetricsUrl: "http://localhost:4318/v1/metrics",
@@ -1180,7 +1280,13 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       );
       assert.equal(error.operation, "write-secret");
       assert.strictEqual(error.cause, cause);
-      assert.equal(yield* fs.readFileString(config.settingsPath), original);
+      // The first load also records the default runtime mode, so the file is no longer
+      // byte-identical; the inline secret and the provider instance must be.
+      // @effect-diagnostics-next-line preferSchemaOverJson:off
+      const onDisk = JSON.parse(yield* fs.readFileString(config.settingsPath));
+      // @effect-diagnostics-next-line preferSchemaOverJson:off
+      assert.deepEqual(onDisk.providerInstances, JSON.parse(original).providerInstances);
+      assert.equal(onDisk.defaultRuntimeMode, "full-access");
       const settings = yield* service.getSettings;
       assert.equal(
         settings.providerInstances[instanceId]?.environment?.[0]?.value,

@@ -18,7 +18,11 @@ export class EnvironmentAuthPolicy extends Context.Service<
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
-  const isRemoteReachable = isRemoteReachableHost(config.host);
+  // A loopback bind is still remote-reachable when the desktop says a local
+  // proxy (relay tunnel, Tailscale Serve) carries paired remote devices.
+  const isRemoteReachable =
+    isRemoteReachableHost(config.host) ||
+    (config.mode === "desktop" && config.remotePairing === true);
 
   const policy =
     config.mode === "desktop"

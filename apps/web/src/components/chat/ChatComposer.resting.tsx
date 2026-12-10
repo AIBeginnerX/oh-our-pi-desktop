@@ -840,6 +840,7 @@ export function useComposerRestingChrome(args: {
       id: "mode",
       content: (
         <ComposerFooterModeControls
+          environmentId={environmentId}
           showInteractionModeToggle={planModeUiEnabled}
           interactionMode={interactionMode}
           runtimeMode={runtimeMode}
@@ -1013,6 +1014,7 @@ export function useComposerRestingChrome(args: {
           )}
         >
           <CompactComposerControlsMenu
+            environmentId={environmentId}
             interactionMode={interactionMode}
             runtimeMode={runtimeMode}
             size={composerControlsInStrip ? "xs" : "sm"}

@@ -119,6 +119,7 @@ import {
 } from "../components/WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { anyEnvironmentCanOperate } from "../components/environmentOperate.logic";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { isElectron } from "../env";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
@@ -153,6 +154,7 @@ import {
   usePullRequestTurnRefreshes,
   type EnvironmentQueryTarget,
 } from "../state/pullRequests";
+import { useEnvironmentAccessTiers } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "~/lib/utils";
 import { Separator } from "~/components/ui/separator";
@@ -391,6 +393,16 @@ function PullRequestsRouteView() {
   // waits rather than telling a reader to upgrade a server that has not spoken.
   const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
   const pullRequestsSupported = environmentIds.length > 0;
+  // Adding a project is a server command; the empty list offers it only where some connected
+  // environment can take it (a tier still loading counts as able).
+  const allEnvironmentIds = useMemo(
+    () => environments.map((environment) => environment.environmentId),
+    [environments],
+  );
+  const canAddProject = anyEnvironmentCanOperate(
+    useEnvironmentAccessTiers(allEnvironmentIds),
+    allEnvironmentIds,
+  );
   const allProjects = useProjects();
   // Whether the workspace has said what it holds yet. Until it has, an empty project list is
   // "not loaded" rather than "none", and telling a reader to add a project they already have is
@@ -1764,6 +1776,7 @@ function PullRequestsRouteView() {
       ) : shownCount === 0 ? (
         <PullRequestListEmptyState
           hasProjects={!projectsKnown || projects.length > 0}
+          canAddProject={canAddProject}
           refreshing={refreshing}
           onRefresh={() => void refreshFromHost()}
           query={typedQuery}

@@ -26,7 +26,9 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
-  serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
+  serverExposureMode: Schema.optionalKey(
+    Schema.Literals(["local-only", "tunnel-only", "network-accessible", "future-mode"]),
+  ),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
   updateChannel: Schema.optionalKey(Schema.Literals(["latest", "nightly"])),
@@ -284,6 +286,21 @@ describe("DesktopSettings", () => {
         } satisfies DesktopAppSettings.DesktopSettings);
       }),
     ),
+  );
+
+  it.effect(
+    "keeps a persisted tunnel-only mode and falls back to local-only for unknown modes",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* writeSettingsPatch({ serverExposureMode: "tunnel-only" });
+          assert.equal((yield* settings.load).serverExposureMode, "tunnel-only");
+
+          yield* writeSettingsPatch({ serverExposureMode: "future-mode" });
+          assert.equal((yield* settings.load).serverExposureMode, "local-only");
+        }),
+      ),
   );
 
   it.effect("rejects window bounds that do not satisfy the domain schema", () =>

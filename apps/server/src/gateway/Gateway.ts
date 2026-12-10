@@ -12,7 +12,6 @@
 import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   AuthWebSocketTicketResult,
   GATEWAY_ENVIRONMENTS_PATH,
   GATEWAY_PATH_PREFIX,
@@ -270,7 +269,8 @@ const listRoute = HttpRouter.add(
   "GET",
   GATEWAY_ENVIRONMENTS_PATH,
   Effect.gen(function* () {
-    yield* authenticate(AuthOrchestrationReadScope);
+    // An environment in this list is only reachable through `/_gw/*`, which needs operate.
+    yield* authenticate(AuthOrchestrationOperateScope);
     const list = yield* (yield* GatewayUpstreams).list;
     return HttpServerResponse.jsonUnsafe(yield* encodeEnvironmentList(list).pipe(Effect.orDie), {
       headers: { "cache-control": "no-store" },
@@ -429,13 +429,10 @@ const gatewayRoute = HttpRouter.add(
     const url = HttpServerRequest.toURL(request);
     if (Option.isNone(url)) return badRequest();
     const upgrade = isWebSocketUpgrade(request);
-    const readOnly = request.method === "GET" || request.method === "HEAD";
-    // The upstream bearer is a standard-scope session, so the host session must be able to
-    // operate to borrow it; the upstream still enforces its own scopes per request.
-    const session = yield* authenticate(
-      readOnly && !upgrade ? AuthOrchestrationReadScope : AuthOrchestrationOperateScope,
-      "upgrade",
-    );
+    // Every upstream request carries a standard-scope bearer, even a GET, so a session that may
+    // only read on this host must not borrow it: the host's read limits would not reach the
+    // upstream. The upstream still enforces its own scopes per request.
+    const session = yield* authenticate(AuthOrchestrationOperateScope, "upgrade");
 
     const match = /^\/([^/]+)(\/.*)?$/.exec(url.value.pathname.slice(GATEWAY_PATH_PREFIX.length));
     if (!match) return notFound();

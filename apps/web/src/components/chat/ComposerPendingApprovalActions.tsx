@@ -13,6 +13,8 @@ import { composerFloatingLayerProps } from "./composerEventScope";
 interface ComposerPendingApprovalActionsProps {
   requestId: ApprovalRequestId;
   isResponding: boolean;
+  /** Why the device may not answer (view-only), shown beside the disabled buttons. */
+  disabledReason?: string | null | undefined;
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
   onRespondToApproval: (
     requestId: ApprovalRequestId,
@@ -29,10 +31,12 @@ const DEFAULT_APPROVAL_OPTIONS = [
 
 export const ComposerPendingApprovalActions = memo(function ComposerPendingApprovalActions({
   requestId,
-  isResponding,
+  isResponding: respondingNow,
+  disabledReason = null,
   options = DEFAULT_APPROVAL_OPTIONS,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
+  const isResponding = respondingNow || disabledReason !== null;
   const primaryOptions = options.filter(
     (option) => option.decision === "decline" || option.decision === "accept",
   );
@@ -42,6 +46,9 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
 
   return (
     <>
+      {disabledReason !== null ? (
+        <span className="min-w-0 truncate text-xs text-muted-foreground">{disabledReason}</span>
+      ) : null}
       {primaryOptions.map((option) => {
         const button = (
           <Button

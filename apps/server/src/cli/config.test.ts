@@ -263,6 +263,50 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
+  it.effect("reads remotePairing from the desktop bootstrap and treats absence as false", () =>
+    Effect.gen(function* () {
+      const flags = {
+        mode: Option.none<"web" | "desktop">(),
+        port: Option.none<number>(),
+        host: Option.none<string>(),
+        baseDir: Option.none<string>(),
+        cwd: Option.none<string>(),
+        devUrl: Option.none<URL>(),
+        noBrowser: Option.none<boolean>(),
+        bootstrapFd: Option.none<number>(),
+        autoBootstrapProjectFromCwd: Option.none<boolean>(),
+        logWebSocketEvents: Option.none<boolean>(),
+        tailscaleServeEnabled: Option.none<boolean>(),
+        tailscaleServePort: Option.none<number>(),
+      };
+      const resolveWith = (bootstrap?: Partial<DesktopBackendBootstrapValue>) =>
+        Effect.gen(function* () {
+          const fd = yield* openBootstrapFd(bootstrap);
+          return yield* resolveServerConfig(flags, Option.none()).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({ env: { T3CODE_BOOTSTRAP_FD: String(fd) } }),
+                ),
+                NetService.layer,
+              ),
+            ),
+          );
+        });
+
+      // An older desktop never sends the field; the bootstrap must still decode.
+      const legacy = yield* resolveWith();
+      const paired = yield* resolveWith({ remotePairing: true });
+      const unpaired = yield* resolveWith({ remotePairing: false });
+
+      expect(legacy.host).toBe("127.0.0.1");
+      expect(legacy.remotePairing).not.toBe(true);
+      expect(paired.host).toBe("127.0.0.1");
+      expect(paired.remotePairing).toBe(true);
+      expect(unpaired.remotePairing).not.toBe(true);
+    }),
+  );
+
   it.effect("does not expose an invalid reusable auth token", () =>
     Effect.gen(function* () {
       const secret = "short-secret";

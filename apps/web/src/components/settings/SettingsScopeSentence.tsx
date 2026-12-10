@@ -19,6 +19,7 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
+import { SETTINGS_VIEW_ONLY_NOTICE, settingsViewOnlyNoticeVisible } from "./settingsViewOnly.logic";
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 import {
   ALL_ENVIRONMENTS_VALUE,
@@ -66,20 +67,26 @@ export function SettingsScopeSentence() {
     onChange: scope.selectScope,
   };
   return (
-    <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-base text-muted-foreground sm:px-4">
-      {/* Each connective stays with its picker so a wrap never strands "on". */}
-      <span className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0">{t("Applying settings for")}</span>
-        <ProjectScopeMenu {...props} />
-      </span>
-      <span className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0">
-          {/* A legacy checkout link names one environment without `machine`. */}
-          {scope.search.machine || scope.scope.kind === "checkout" ? t("on") : t("across")}
+    <div className="flex flex-col gap-1.5">
+      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-base text-muted-foreground sm:px-4">
+        {/* Each connective stays with its picker so a wrap never strands "on". */}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0">{t("Applying settings for")}</span>
+          <ProjectScopeMenu {...props} />
         </span>
-        <EnvironmentScopeMenu {...props} />
-      </span>
-    </p>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0">
+            {/* A legacy checkout link names one environment without `machine`. */}
+            {scope.search.machine || scope.scope.kind === "checkout" ? t("on") : t("across")}
+          </span>
+          <EnvironmentScopeMenu {...props} />
+        </span>
+      </p>
+      {/* One line for the whole page: this device reads these settings but cannot change them. */}
+      {settingsViewOnlyNoticeVisible(scope.viewOnly, pathname) ? (
+        <p className="px-3 text-sm text-muted-foreground sm:px-4">{t(SETTINGS_VIEW_ONLY_NOTICE)}</p>
+      ) : null}
+    </div>
   );
 }
 

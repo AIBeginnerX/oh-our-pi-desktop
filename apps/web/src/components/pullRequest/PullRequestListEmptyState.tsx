@@ -71,6 +71,7 @@ export function PullRequestListEmptyState({
   filtered,
   searching,
   hasProjects,
+  canAddProject,
   canLoadMore,
   loadingMore,
   refreshing,
@@ -89,6 +90,8 @@ export function PullRequestListEmptyState({
    * remotes, so without one there is no host to ask and no filter or search that could help.
    */
   hasProjects: boolean;
+  /** Whether some connected environment can take a new project; without one the button is left out. */
+  canAddProject: boolean;
   canLoadMore: boolean;
   loadingMore: boolean;
   /** A re-read of the hosts is already running, from here or from the header. */
@@ -108,12 +111,14 @@ export function PullRequestListEmptyState({
             Add a project, and the pull requests from its repository appear here.
           </EmptyDescription>
         </EmptyHeader>
-        <EmptyContent>
-          <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
-            <PlusIcon className="size-3.5" />
-            Add project
-          </Button>
-        </EmptyContent>
+        {canAddProject ? (
+          <EmptyContent>
+            <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
+              <PlusIcon className="size-3.5" />
+              Add project
+            </Button>
+          </EmptyContent>
+        ) : null}
       </Empty>
     );
   }

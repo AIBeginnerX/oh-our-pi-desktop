@@ -93,6 +93,13 @@ import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import { useEnvironmentAccessTiers } from "../state/session";
+import {
+  anyEnvironmentCanOperate,
+  environmentCanOperate,
+  filterOpenableProjects,
+  filterToOperableEnvironments,
+} from "./environmentOperate.logic";
 import { useProjects, useServerConfigs, useThreadShells, waitForProject } from "../state/entities";
 import { useThreadSearch } from "../state/queries";
 import {
@@ -586,6 +593,14 @@ function OpenCommandPaletteDialog(props: {
         .map((environment) => environment.environmentId),
     [environments],
   );
+  // Entries that need operate scope show only for an environment where it is not known to be
+  // missing; an unloaded session counts as operating.
+  const allEnvironmentIds = useMemo(
+    () => environments.map((environment) => environment.environmentId),
+    [environments],
+  );
+  const environmentAccessTiers = useEnvironmentAccessTiers(allEnvironmentIds);
+  const canOperateAnywhere = anyEnvironmentCanOperate(environmentAccessTiers, environmentIds);
   const threadSearchQuery = currentView === null && !isActionsOnly ? deferredQuery : "";
   const threadSearch = useThreadSearch(environmentIds, threadSearchQuery);
   const threadContentMatchByKey = useMemo(
@@ -634,10 +649,14 @@ function OpenCommandPaletteDialog(props: {
     () =>
       archivedSearchQuery === ""
         ? []
-        : archivedSnapshots.flatMap(({ environmentId, snapshot }) =>
-            snapshot.threads.map((thread) => ({ ...thread, environmentId })),
+        : // Opening an archived thread restores it, which needs operate scope.
+          filterToOperableEnvironments(
+            archivedSnapshots.flatMap(({ environmentId, snapshot }) =>
+              snapshot.threads.map((thread) => ({ ...thread, environmentId })),
+            ),
+            environmentAccessTiers,
           ),
-    [archivedSearchQuery, archivedSnapshots],
+    [archivedSearchQuery, archivedSnapshots, environmentAccessTiers],
   );
   const archivedThreadKeys = useMemo(
     () =>
@@ -777,21 +796,23 @@ function OpenCommandPaletteDialog(props: {
   );
 
   const addProjectEnvironmentOptions = useMemo(() => {
-    const options = environments.map((environment): AddProjectEnvironmentOption => {
-      const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
-      return {
-        environmentId: environment.environmentId,
-        label: resolveEnvironmentOptionLabel({
-          isPrimary,
+    const options = filterToOperableEnvironments(environments, environmentAccessTiers).map(
+      (environment): AddProjectEnvironmentOption => {
+        const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
+        return {
           environmentId: environment.environmentId,
-          runtimeLabel: environment.label,
-        }),
-        isPrimary,
-        machine: resolveEnvironmentMachineKind(environment.serverConfig),
-        isConnected: canCreateProjectInEnvironment(environment.connection.phase),
-        status: connectionStatusText(environment.connection),
-      };
-    });
+          label: resolveEnvironmentOptionLabel({
+            isPrimary,
+            environmentId: environment.environmentId,
+            runtimeLabel: environment.label,
+          }),
+          isPrimary,
+          machine: resolveEnvironmentMachineKind(environment.serverConfig),
+          isConnected: canCreateProjectInEnvironment(environment.connection.phase),
+          status: connectionStatusText(environment.connection),
+        };
+      },
+    );
 
     options.sort((left, right) => {
       if (left.isPrimary !== right.isPrimary) {
@@ -801,7 +822,7 @@ function OpenCommandPaletteDialog(props: {
     });
 
     return options;
-  }, [environments]);
+  }, [environments, environmentAccessTiers]);
   const defaultAddProjectEnvironmentId =
     addProjectEnvironmentOptions.find((option) => option.isConnected)?.environmentId ?? null;
   const wslAddProjectEnvironmentOption = useMemo(
@@ -1051,10 +1072,34 @@ function OpenCommandPaletteDialog(props: {
     ],
   );
 
+  // Starting a thread needs operate scope on the project's environment.
+  const newThreadPickerProjects = useMemo(
+    () => filterToOperableEnvironments(pickerProjects, environmentAccessTiers),
+    [environmentAccessTiers, pickerProjects],
+  );
+  const searchPickerProjects = useMemo(() => {
+    const projectKeysWithThreads = new Set(
+      threads
+        .filter((thread) => thread.archivedAt === null)
+        .map((thread) => `${thread.environmentId}:${thread.projectId}`),
+    );
+    return filterOpenableProjects({
+      projects: pickerProjects,
+      tiers: environmentAccessTiers,
+      memberKeys: (project) =>
+        projectGroupByTargetKey
+          .get(`${project.environmentId}:${project.id}`)
+          ?.memberProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`) ?? [
+          `${project.environmentId}:${project.id}`,
+        ],
+      projectKeysWithThreads,
+    });
+  }, [environmentAccessTiers, pickerProjects, projectGroupByTargetKey, threads]);
+
   const projectSearchItems = useMemo(
     () =>
       buildProjectActionItems({
-        projects: pickerProjects,
+        projects: searchPickerProjects,
         valuePrefix: "project",
         searchTerms: (project) => {
           const members = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`)
@@ -1090,9 +1135,9 @@ function OpenCommandPaletteDialog(props: {
       }),
     [
       openProjectFromSearch,
-      pickerProjects,
       projectEnvironmentLocationById,
       projectGroupByTargetKey,
+      searchPickerProjects,
     ],
   );
 
@@ -1100,7 +1145,7 @@ function OpenCommandPaletteDialog(props: {
     () =>
       enumerateCommandPaletteItems(
         buildProjectActionItems({
-          projects: pickerProjects,
+          projects: newThreadPickerProjects,
           valuePrefix: "new-thread-in",
           searchTerms: (project) => {
             const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
@@ -1155,7 +1200,7 @@ function OpenCommandPaletteDialog(props: {
     [
       contextualProjectRef,
       handleNewThread,
-      pickerProjects,
+      newThreadPickerProjects,
       projectEnvironmentLocationById,
       projectGroupByTargetKey,
     ],
@@ -1601,7 +1646,17 @@ function OpenCommandPaletteDialog(props: {
       projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
       (currentProjectId ? (projectTitleById.get(currentProjectId) ?? null) : null);
 
-    if (activeProjectTitle) {
+    const newThreadProjectRef = resolveThreadActionProjectRef({
+      activeDraftThread,
+      activeThread: activeThread ?? undefined,
+      defaultProjectRef,
+      handleNewThread,
+    });
+    if (
+      activeProjectTitle &&
+      (newThreadProjectRef === null ||
+        environmentCanOperate(environmentAccessTiers, newThreadProjectRef.environmentId))
+    ) {
       actionItems.push({
         kind: "action",
         value: "action:new-thread",
@@ -1624,18 +1679,23 @@ function OpenCommandPaletteDialog(props: {
       });
     }
 
-    actionItems.push({
-      kind: "submenu",
-      value: "action:new-thread-in",
-      searchTerms: ["new thread", "project", "pick", "choose", "select"],
-      title: "New thread in...",
-      icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
-      addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
-      groups: [{ value: "projects", label: "Projects", items: projectThreadItems }],
-    });
+    if (projectThreadItems.length > 0) {
+      actionItems.push({
+        kind: "submenu",
+        value: "action:new-thread-in",
+        searchTerms: ["new thread", "project", "pick", "choose", "select"],
+        title: "New thread in...",
+        icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+        addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
+        groups: [{ value: "projects", label: "Projects", items: projectThreadItems }],
+      });
+    }
   }
 
-  if (activeThread !== null) {
+  if (
+    activeThread !== null &&
+    environmentCanOperate(environmentAccessTiers, activeThread.environmentId)
+  ) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
       kind: "action",
@@ -1668,16 +1728,18 @@ function OpenCommandPaletteDialog(props: {
     threadPullRequestLinkMode(activeThreadServerConfig?.environment.capabilities) !== "unsupported"
   ) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
-    actionItems.push({
-      kind: "action",
-      value: "action:link-pull-request",
-      searchTerms: ["link", "pull request", "pr", "attach", "stack"],
-      title: "Link pull request to thread",
-      icon: <PullRequestGlyph.link className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        openLinkPullRequestDialog(threadRef);
-      },
-    });
+    if (environmentCanOperate(environmentAccessTiers, activeThread.environmentId)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:link-pull-request",
+        searchTerms: ["link", "pull request", "pr", "attach", "stack"],
+        title: "Link pull request to thread",
+        icon: <PullRequestGlyph.link className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openLinkPullRequestDialog(threadRef);
+        },
+      });
+    }
     if (activeThreadServerConfig?.environment.capabilities.threadPullRequests === true) {
       actionItems.push({
         kind: "action",
@@ -1719,35 +1781,37 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
-  actionItems.push({
-    kind: "action",
-    value: "action:add-project",
-    searchTerms: [
-      "add project",
-      "folder",
-      "directory",
-      "browse",
-      "clone",
-      "remote",
-      "repository",
-      "repo",
-      "git",
-      "github",
-      "gitlab",
-      "forgejo",
-      "bitbucket",
-      "azure",
-      "devops",
-      "url",
-      "environment",
-    ],
-    title: "Add project",
-    icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
-    keepOpen: true,
-    run: async () => {
-      openAddProjectFlow();
-    },
-  });
+  if (canOperateAnywhere) {
+    actionItems.push({
+      kind: "action",
+      value: "action:add-project",
+      searchTerms: [
+        "add project",
+        "folder",
+        "directory",
+        "browse",
+        "clone",
+        "remote",
+        "repository",
+        "repo",
+        "git",
+        "github",
+        "gitlab",
+        "forgejo",
+        "bitbucket",
+        "azure",
+        "devops",
+        "url",
+        "environment",
+      ],
+      title: "Add project",
+      icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+      keepOpen: true,
+      run: async () => {
+        openAddProjectFlow();
+      },
+    });
+  }
 
   if (wslAddProjectEnvironmentOption) {
     actionItems.push({

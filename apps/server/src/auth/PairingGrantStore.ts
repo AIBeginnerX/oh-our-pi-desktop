@@ -1,10 +1,15 @@
 import {
   AuthAdministrativeScopes,
+  AuthOrchestrationProposeScope,
   AuthStandardClientScopes,
+  AuthTerminalOperateScope,
+  AuthViewAndSuggestScopes,
   type AuthEnvironmentScope,
   type AuthPairingLink,
+  type RuntimeMode,
   type ServerAuthBootstrapMethod,
 } from "@t3tools/contracts";
+import { deviceLabelRejection } from "@t3tools/shared/proposalText";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -20,9 +25,47 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 
+/**
+ * The runtime mode a remote device may drive unless it was paired with full access. Terminal
+ * operation is withheld by the same default.
+ */
+export const REMOTE_DEVICE_RUNTIME_MODE_CEILING: RuntimeMode = "auto";
+
+/** Scopes a device paired without full access receives: the requested ones minus terminals. */
+export const withoutFullAccessScopes = (
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+): ReadonlyArray<AuthEnvironmentScope> =>
+  scopes.filter((scope) => scope !== AuthTerminalOperateScope);
+
+export type ProposeLinkViolation = "scopes" | "label-required" | "label-invalid" | "full-access";
+
+/**
+ * What a "view and suggest" link must look like, or undefined when the request is not for one
+ * (it names no propose scope) or is exactly right: only read and propose, a device name, and no
+ * full access. The link is the only way a session gets the propose scope, so the store refuses
+ * every other combination instead of trusting its callers.
+ */
+export const proposeLinkViolation = (input: {
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly label?: string | undefined;
+  readonly fullAccess: boolean;
+}): ProposeLinkViolation | undefined => {
+  if (!input.scopes.includes(AuthOrchestrationProposeScope)) return undefined;
+  const exact =
+    input.scopes.length === AuthViewAndSuggestScopes.length &&
+    AuthViewAndSuggestScopes.every((scope) => input.scopes.includes(scope));
+  if (!exact) return "scopes";
+  if (input.fullAccess) return "full-access";
+  if (input.label === undefined || input.label.trim().length === 0) return "label-required";
+  if (deviceLabelRejection(input.label) !== null) return "label-invalid";
+  return undefined;
+};
+
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  /** Set for a device paired without full access; absent means no ceiling. */
+  readonly runtimeModeCeiling?: RuntimeMode;
   readonly subject: string;
   readonly label?: string;
   readonly proofKeyThumbprint?: string;
@@ -122,6 +165,26 @@ export class PairingCredentialRandomGenerationError extends Schema.TaggedError<P
   }
 }
 
+export class InvalidProposeLinkError extends Schema.TaggedError<InvalidProposeLinkError>()(
+  "InvalidProposeLinkError",
+  {
+    violation: Schema.Literals(["scopes", "label-required", "label-invalid", "full-access"]),
+  },
+) {
+  override get message(): string {
+    switch (this.violation) {
+      case "scopes":
+        return "A view-and-suggest link grants exactly orchestration:read and orchestration:propose.";
+      case "label-required":
+        return "A view-and-suggest link needs a device name.";
+      case "label-invalid":
+        return "A view-and-suggest device name is at most 64 visible characters on one line.";
+      case "full-access":
+        return "A view-and-suggest link cannot grant full access.";
+    }
+  }
+}
+
 export class BootstrapCredentialConsumeError extends Schema.TaggedError<BootstrapCredentialConsumeError>()(
   "BootstrapCredentialConsumeError",
   {
@@ -160,6 +223,7 @@ export const BootstrapCredentialInternalError = Schema.Union([
   PairingLinkRevokeError,
   PairingCredentialIssueError,
   PairingCredentialRandomGenerationError,
+  InvalidProposeLinkError,
   BootstrapCredentialConsumeError,
   BootstrapCredentialConsumeAvailableError,
   BootstrapCredentialLookupError,
@@ -200,6 +264,13 @@ export class PairingGrantStore extends Context.Service<
       readonly subject?: string;
       readonly label?: string;
       readonly proofKeyThumbprint?: string;
+      /**
+       * Give the redeeming session no runtime mode ceiling and keep `terminal:operate` when
+       * requested. Absent or false pairs a remote device with the `auto` ceiling and without
+       * terminal access. Only the owner's own entry points (desktop bootstrap, the server's
+       * startup token) and an explicit "allow full access" choice should set it.
+       */
+      readonly fullAccess?: boolean;
       /**
        * "startup" marks the credential the server mints for itself at boot,
        * which gets the long dev TTL when a dev URL is configured.
@@ -334,23 +405,17 @@ export const make = Effect.gen(function* () {
       const now = yield* DateTime.now;
       const rows = yield* pairingLinks.listActive({ now });
 
-      return rows.map((row) =>
-        row.label
-          ? ({
-              id: row.id,
-              scopes: row.scopes,
-              subject: row.subject,
-              label: row.label,
-              createdAt: row.createdAt,
-              expiresAt: row.expiresAt,
-            } satisfies AuthPairingLink)
-          : ({
-              id: row.id,
-              scopes: row.scopes,
-              subject: row.subject,
-              createdAt: row.createdAt,
-              expiresAt: row.expiresAt,
-            } satisfies AuthPairingLink),
+      return rows.map(
+        (row) =>
+          ({
+            id: row.id,
+            scopes: row.fullAccess ? row.scopes : withoutFullAccessScopes(row.scopes),
+            subject: row.subject,
+            ...(row.label ? { label: row.label } : {}),
+            fullAccess: row.fullAccess,
+            createdAt: row.createdAt,
+            expiresAt: row.expiresAt,
+          }) satisfies AuthPairingLink,
       );
     },
     Effect.mapError((cause) => new ActivePairingLinksLoadError({ cause })),
@@ -375,6 +440,12 @@ export const make = Effect.gen(function* () {
   const issueOneTimeToken: PairingGrantStore["Service"]["issueOneTimeToken"] = Effect.fn(
     "PairingGrantStore.issueOneTimeToken",
   )(function* (input) {
+    const violation = proposeLinkViolation({
+      scopes: input?.scopes ?? AuthStandardClientScopes,
+      label: input?.label,
+      fullAccess: input?.fullAccess === true,
+    });
+    if (violation !== undefined) return yield* new InvalidProposeLinkError({ violation });
     const id = yield* crypto.randomUUIDv4.pipe(
       Effect.mapError(
         (cause) => new PairingCredentialRandomGenerationError({ operation: "generate-id", cause }),
@@ -395,12 +466,16 @@ export const make = Effect.gen(function* () {
       expiresAt,
     };
     const subject = input?.subject ?? "one-time-token";
+    const fullAccess = input?.fullAccess === true;
+    const requestedScopes = input?.scopes ?? AuthStandardClientScopes;
+    const scopes = fullAccess ? requestedScopes : withoutFullAccessScopes(requestedScopes);
     yield* pairingLinks
       .create({
         id,
         credential,
         method: "one-time-token",
-        scopes: input?.scopes ?? AuthStandardClientScopes,
+        scopes,
+        fullAccess,
         subject,
         label: input?.label ?? null,
         proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
@@ -420,9 +495,10 @@ export const make = Effect.gen(function* () {
       );
     yield* emitUpsert({
       id,
-      scopes: input?.scopes ?? AuthStandardClientScopes,
-      subject: input?.subject ?? "one-time-token",
+      scopes,
+      subject,
       ...(input?.label ? { label: input.label } : {}),
+      fullAccess,
       createdAt: now,
       expiresAt,
     });
@@ -520,9 +596,16 @@ export const make = Effect.gen(function* () {
 
       if (Option.isSome(consumed)) {
         yield* emitRemoved(consumed.value.id);
+        // A link stored without the full-access flag (including one issued before the flag
+        // existed) is read as the restricted default.
         return {
           method: consumed.value.method,
-          scopes: consumed.value.scopes,
+          scopes: consumed.value.fullAccess
+            ? consumed.value.scopes
+            : withoutFullAccessScopes(consumed.value.scopes),
+          ...(consumed.value.fullAccess
+            ? {}
+            : { runtimeModeCeiling: REMOTE_DEVICE_RUNTIME_MODE_CEILING }),
           subject: consumed.value.subject,
           ...(consumed.value.label ? { label: consumed.value.label } : {}),
           ...(consumed.value.proofKeyThumbprint

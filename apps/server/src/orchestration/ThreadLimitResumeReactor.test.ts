@@ -31,6 +31,8 @@ import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import { ASSISTANT_WAKE_MESSAGE_PREFIX } from "../assistantInbox/wakeIdentity.ts";
 import { LIMIT_RESUME_STALE_DETAIL } from "./decider.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { ThreadLimitResumeReactor, layer } from "./ThreadLimitResumeReactor.ts";
@@ -110,6 +112,8 @@ const makeWorld = Effect.fn("makeLimitResumeWorld")(function* (input?: {
   readonly activities?: ReadonlyArray<FakeActivity>;
   readonly messages?: ReadonlyArray<FakeMessage>;
   readonly providers?: ReadonlyArray<ServerProvider>;
+  /** The message that started the limited turn; a person's by default. */
+  readonly pendingMessageId?: string;
 }) {
   const settings = yield* Ref.make<ServerSettings>({
     ...DEFAULT_SERVER_SETTINGS,
@@ -139,6 +143,7 @@ const makeWorld = Effect.fn("makeLimitResumeWorld")(function* (input?: {
     providers,
     commands,
     rejectResume: input?.rejectResume,
+    pendingMessageId: input?.pendingMessageId ?? "m1",
     detailReads: yield* Ref.make(0),
     shellReads,
     settingsReads,
@@ -213,6 +218,10 @@ const layerFor = (world: World) =>
                 messages: yield* Ref.get(world.messages),
               } as never);
             }),
+        }),
+        Layer.mock(ProjectionTurnRepository)({
+          getByTurnId: () =>
+            Effect.succeedSome({ pendingMessageId: world.pendingMessageId } as never),
         }),
         Layer.mock(ProviderRegistry)({ getProviders: Ref.get(world.providers) }),
         Layer.succeed(
@@ -330,6 +339,22 @@ describe("ThreadLimitResumeReactor", () => {
           yield* sessionEnds(world, reactor);
           yield* minutePasses(world, reactor);
           expect(yield* kinds(world)).toHaveLength(1);
+        }),
+      );
+    }),
+  );
+
+  it.effect("does not resume or switch a turn that began from an assistant reply", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld({
+        pendingMessageId: `${ASSISTANT_WAKE_MESSAGE_PREFIX}exchange:1`,
+        settings: { switchAccountOnLimit: true },
+      });
+      yield* withReactor(world, FIRE_AT, (reactor) =>
+        Effect.gen(function* () {
+          yield* sessionEnds(world, reactor);
+          yield* minutePasses(world, reactor);
+          expect(yield* kinds(world)).toEqual([]);
         }),
       );
     }),

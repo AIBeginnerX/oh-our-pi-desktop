@@ -3,6 +3,7 @@ import {
   AuthAccessWriteScope,
   AuthAdministrativeScopes,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationProposeScope,
   AuthOrchestrationReadScope,
   AuthStandardClientScopes,
   type AuthAccessTokenResult,
@@ -19,6 +20,8 @@ import {
   type ServerAuthDescriptor,
   type ServerAuthSessionMethod,
   type AuthWebSocketTicketResult,
+  type RuntimeMode,
+  exceedsRuntimeModeCeiling,
   DpopFailureReason,
   type DpopFailureReason as DpopFailureReasonType,
 } from "@t3tools/contracts";
@@ -53,6 +56,7 @@ export interface IssuedPairingLink {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly subject: string;
   readonly label?: string;
+  readonly fullAccess: boolean;
   readonly createdAt: DateTime.Utc;
   readonly expiresAt: DateTime.Utc;
 }
@@ -97,6 +101,8 @@ export interface AuthenticatedSession {
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  /** Absent means no ceiling on the runtime modes this session may drive. */
+  readonly runtimeModeCeiling?: RuntimeMode;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
 }
@@ -494,6 +500,11 @@ export class EnvironmentAuth extends Context.Service<
       readonly subject?: string;
       readonly proofKeyThumbprint?: string;
       readonly purpose?: "startup";
+      /**
+       * The device that redeems the link gets no runtime mode ceiling and keeps terminal access.
+       * Absent or false: the `auto` ceiling and no `terminal:operate`.
+       */
+      readonly fullAccess?: boolean;
     }) => Effect.Effect<IssuedPairingLink, ServerAuthInternalError>;
     readonly issuePairingCredential: (
       input?: AuthCreatePairingCredentialInput,
@@ -758,6 +769,7 @@ export const make = Effect.gen(function* () {
         subject: session.subject,
         method: session.method,
         scopes: session.scopes,
+        ...(session.runtimeModeCeiling ? { runtimeModeCeiling: session.runtimeModeCeiling } : {}),
         ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
         ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
       })),
@@ -825,6 +837,9 @@ export const make = Effect.gen(function* () {
             auth: descriptor,
             scopes: session.scopes,
             sessionMethod: session.method,
+            ...(session.runtimeModeCeiling
+              ? { runtimeModeCeiling: session.runtimeModeCeiling }
+              : {}),
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
           }) satisfies AuthSessionState,
       ),
@@ -873,6 +888,7 @@ export const make = Effect.gen(function* () {
             method: "browser-session-cookie",
             subject: grant.subject,
             scopes: grant.scopes,
+            ...(grant.runtimeModeCeiling ? { runtimeModeCeiling: grant.runtimeModeCeiling } : {}),
             client: {
               ...requestMetadata,
               ...(grant.label ? { label: grant.label } : {}),
@@ -889,6 +905,9 @@ export const make = Effect.gen(function* () {
               authenticated: true,
               scopes: session.scopes,
               sessionMethod: session.method,
+              ...(session.runtimeModeCeiling
+                ? { runtimeModeCeiling: session.runtimeModeCeiling }
+                : {}),
               expiresAt: DateTime.toUtc(session.expiresAt),
             } satisfies AuthBrowserSessionResult,
             sessionToken: session.token,
@@ -900,7 +919,7 @@ export const make = Effect.gen(function* () {
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
-    "scopes" | "subject" | "label"
+    "scopes" | "subject" | "label" | "runtimeModeCeiling"
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
@@ -934,8 +953,31 @@ export const make = Effect.gen(function* () {
       resolveBootstrapGrant(credential, input).pipe(
         Effect.flatMap((grant) =>
           Effect.gen(function* () {
-            const grantedScopes = requestedScopes ?? grant.scopes;
-            if (!grantedScopes.every((scope) => grant.scopes.includes(scope))) {
+            // Clients always ask for the standard scopes. A request made only of standard
+            // scopes is narrowed to what the grant holds (a limited link has no terminal
+            // access, a view-only link only read); nothing wider than the grant is issued.
+            // Anything that includes an administrative scope must be fully granted.
+            const standardOnly =
+              requestedScopes !== undefined &&
+              requestedScopes.length > 0 &&
+              requestedScopes.every((scope) =>
+                (AuthStandardClientScopes as ReadonlyArray<AuthEnvironmentScope>).includes(scope),
+              );
+            // A client that asks to operate never names the "view and suggest" scope, so asking
+            // for operate also asks for propose. Only a link made for that tier holds it: every
+            // other grant narrows it away, and the result for them is unchanged.
+            const grantedScopes = standardOnly
+              ? [
+                  ...requestedScopes,
+                  ...(requestedScopes.includes(AuthOrchestrationOperateScope)
+                    ? [AuthOrchestrationProposeScope]
+                    : []),
+                ].filter((scope) => grant.scopes.includes(scope))
+              : (requestedScopes ?? grant.scopes);
+            if (
+              (standardOnly && grantedScopes.length === 0) ||
+              !grantedScopes.every((scope) => grant.scopes.includes(scope))
+            ) {
               return yield* new ServerAuthScopeNotGrantedError({});
             }
             return yield* sessions
@@ -943,6 +985,9 @@ export const make = Effect.gen(function* () {
                 method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                 subject: grant.subject,
                 scopes: grantedScopes,
+                ...(grant.runtimeModeCeiling
+                  ? { runtimeModeCeiling: grant.runtimeModeCeiling }
+                  : {}),
                 ...(input?.proofKeyThumbprint
                   ? {
                       proofKeyThumbprint: input.proofKeyThumbprint,
@@ -991,10 +1036,12 @@ export const make = Effect.gen(function* () {
     readonly subject: string;
     readonly label?: string;
     readonly purpose?: "startup";
+    readonly fullAccess?: boolean;
   }) =>
     createPairingLink({
       scopes: input.scopes,
       subject: input.subject,
+      ...(input.fullAccess ? { fullAccess: true } : {}),
       ...(input.label ? { label: input.label } : {}),
       ...(input.purpose ? { purpose: input.purpose } : {}),
     }).pipe(
@@ -1004,6 +1051,7 @@ export const make = Effect.gen(function* () {
             id: issued.id,
             credential: issued.credential,
             ...(issued.label ? { label: issued.label } : {}),
+            fullAccess: issued.fullAccess,
             expiresAt: issued.expiresAt,
           }) satisfies AuthPairingCredentialResult,
       ),
@@ -1014,8 +1062,11 @@ export const make = Effect.gen(function* () {
   )(
     function* (input) {
       const createdAt = yield* DateTime.now;
+      const fullAccess = input?.fullAccess === true;
+      const requestedScopes = input?.scopes ?? AuthStandardClientScopes;
       const issued = yield* bootstrapCredentials.issueOneTimeToken({
-        scopes: input?.scopes ?? AuthStandardClientScopes,
+        scopes: requestedScopes,
+        fullAccess,
         subject: input?.subject ?? "one-time-token",
         ...(input?.ttl ? { ttl: input.ttl } : {}),
         ...(input?.label ? { label: input.label } : {}),
@@ -1025,9 +1076,12 @@ export const make = Effect.gen(function* () {
       return {
         id: issued.id,
         credential: issued.credential,
-        scopes: input?.scopes ?? AuthStandardClientScopes,
+        scopes: fullAccess
+          ? requestedScopes
+          : PairingGrantStore.withoutFullAccessScopes(requestedScopes),
         subject: input?.subject ?? "one-time-token",
         ...(issued.label ? { label: issued.label } : {}),
+        fullAccess,
         createdAt: DateTime.toUtc(createdAt),
         expiresAt: DateTime.toUtc(issued.expiresAt),
       } satisfies IssuedPairingLink;
@@ -1112,6 +1166,7 @@ export const make = Effect.gen(function* () {
       scopes: input?.scopes ?? AuthStandardClientScopes,
       subject: "one-time-token",
       ...(input?.label ? { label: input.label } : {}),
+      ...(input?.fullAccess ? { fullAccess: true } : {}),
     }).pipe(Effect.withSpan("EnvironmentAuth.issuePairingCredential"));
 
   const issueStartupPairingCredential: EnvironmentAuth["Service"]["issueStartupPairingCredential"] =
@@ -1120,6 +1175,8 @@ export const make = Effect.gen(function* () {
         scopes: AuthAdministrativeScopes,
         subject: INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
         purpose: "startup",
+        // The owner's own first token, printed on this machine: never limited.
+        fullAccess: true,
       });
       if (!devAuth) {
         return fallback.pipe(Effect.withSpan("EnvironmentAuth.issueStartupPairingCredential"));
@@ -1214,6 +1271,9 @@ export const make = Effect.gen(function* () {
               subject: session.subject,
               method: session.method,
               scopes: session.scopes,
+              ...(session.runtimeModeCeiling
+                ? { runtimeModeCeiling: session.runtimeModeCeiling }
+                : {}),
               ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
             })),
           );
@@ -1310,7 +1370,13 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((grant) =>
         grant.method !== "one-time-token" && grant.method !== "reusable-dev-token"
           ? Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "not_a_pairing_code" }))
-          : mcpClientScopes(access).every((scope) => grant.scopes.includes(scope))
+          : mcpClientScopes(access).every((scope) => grant.scopes.includes(scope)) &&
+              // A code that pairs a device only up to a ceiling cannot approve an agent above it.
+              !(
+                grant.runtimeModeCeiling !== undefined &&
+                access !== "read-only" &&
+                exceedsRuntimeModeCeiling(access, grant.runtimeModeCeiling)
+              )
             ? Effect.void
             : Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "insufficient_scope" })),
       ),

@@ -43,7 +43,10 @@ export interface DiffCheckpointsInput {
   readonly toCheckpointRef: CheckpointRef;
   readonly fallbackFromToHead?: boolean;
   readonly ignoreWhitespace: boolean;
-  readonly format?: "patch" | "numstat";
+  /** `paths` lists every path either side touches, NUL-separated and without rename pairing. */
+  readonly format?: "patch" | "numstat" | "paths";
+  /** Repository-relative paths left out of a patch, as the review diff leaves out unreadable files. */
+  readonly excludePaths?: ReadonlyArray<string>;
 }
 
 export interface DeleteCheckpointRefsInput {

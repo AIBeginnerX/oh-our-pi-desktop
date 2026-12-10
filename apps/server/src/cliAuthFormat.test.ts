@@ -15,6 +15,7 @@ it("formats issued pairing credentials with the secret and optional pair URL", (
       credential: "secret-pairing-token",
       scopes: ["orchestration:read"],
       subject: "one-time-token",
+      fullAccess: false,
       createdAt: DateTime.makeUnsafe("2026-04-08T09:00:00.000Z"),
       expiresAt: DateTime.makeUnsafe("2026-04-08T10:00:00.000Z"),
     },

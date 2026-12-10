@@ -66,6 +66,8 @@ import {
   deriveTaskResultState,
   TextGenerationError,
   ThreadId,
+  ThreadProposalId,
+  type ThreadProposalEvent,
   TurnId,
   UsageLimitSourceId,
   WS_METHODS,
@@ -136,10 +138,13 @@ const decodeTransferShellSnapshot = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationShellSnapshot),
 );
 const encodeTestJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeTestJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import { AssistantInbox } from "./assistantInbox/AssistantInbox.ts";
+import { makeRepository as makeInboxRepository } from "./assistantInbox/Repository.ts";
+import { wakePrompt } from "./assistantInbox/wakeIdentity.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { upstreamsLayer as GatewayUpstreamsLayer } from "./gateway/Gateway.ts";
 import {
@@ -175,6 +180,12 @@ import * as ProjectionSnapshotQuery from "./orchestration/Services/ProjectionSna
 import { ThreadDeletionReactor } from "./orchestration/Services/ThreadDeletionReactor.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
 import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
+import * as ThreadProposals from "./persistence/ThreadProposals.ts";
+import {
+  PROPOSAL_ALREADY_STARTED_DETAIL,
+  proposalCommandId,
+  proposalMessageId,
+} from "./proposals/proposalIdentity.ts";
 import { ProjectionProjectRepositoryLive } from "./persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadRepositoryLive } from "./persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
@@ -657,6 +668,8 @@ const buildAppUnderTest = (options?: {
     antigravityInstallation?: Partial<AntigravityInstallation["Service"]>;
     codexInstallation?: Partial<CodexInstallation["Service"]>;
     serverSettings?: Partial<ServerSettings.ServerSettingsService["Service"]>;
+    processDiagnostics?: Partial<ProcessDiagnostics.ProcessDiagnostics["Service"]>;
+    portDiscovery?: Partial<PortScanner.PortDiscovery["Service"]>;
     externalLauncher?: Partial<ExternalLauncher.ExternalLauncher["Service"]>;
     vcsDriver?: Partial<VcsDriver.VcsDriver["Service"]>;
     vcsDriverRegistry?: Partial<VcsDriverRegistry.VcsDriverRegistry["Service"]>;
@@ -666,6 +679,7 @@ const buildAppUnderTest = (options?: {
       SourceControlRepositoryService.SourceControlRepositoryService["Service"]
     >;
     reviewService?: Partial<ReviewService.ReviewService["Service"]>;
+    traceDiagnostics?: Partial<TraceDiagnostics.TraceDiagnostics["Service"]>;
     vcsStatusBroadcaster?: Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>;
     projectSetupScriptRunner?: Partial<
       ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]
@@ -681,6 +695,7 @@ const buildAppUnderTest = (options?: {
     threadDeletionReactor?: Partial<ThreadDeletionReactor["Service"]>;
     analyticsService?: Partial<AnalyticsService.AnalyticsService["Service"]>;
     projectionSnapshotQuery?: Partial<ProjectionSnapshotQuery.ProjectionSnapshotQuery["Service"]>;
+    assistantInbox?: Partial<AssistantInbox["Service"]>;
     checkpointDiffQuery?: Partial<CheckpointDiffQuery.CheckpointDiffQuery["Service"]>;
     browserTraceCollector?: Partial<BrowserTraceCollector.BrowserTraceCollector["Service"]>;
     serverLifecycleEvents?: Partial<ServerLifecycleEvents.ServerLifecycleEvents["Service"]>;
@@ -1398,6 +1413,7 @@ const buildAppUnderTest = (options?: {
               enabled: false,
               autoWakeEnabled: () => false,
               repository: {} as AssistantInbox["Service"]["repository"],
+              ...options?.layers?.assistantInbox,
             }),
             GatewayUpstreamsLayer.pipe(Layer.provide(FetchHttpClient.layer)),
           ),
@@ -1434,6 +1450,7 @@ const buildAppUnderTest = (options?: {
                 signaled: true,
                 message: Option.none(),
               }),
+            ...options?.layers?.processDiagnostics,
           }),
         ),
         Layer.provide([
@@ -1477,6 +1494,7 @@ const buildAppUnderTest = (options?: {
                 partialFailure: Option.none(),
                 error: Option.none(),
               }),
+            ...options?.layers?.traceDiagnostics,
           }),
         ),
         Layer.provide(gitManagerLayer),
@@ -1531,6 +1549,7 @@ const buildAppUnderTest = (options?: {
               retain: Effect.void,
               registerTerminalProcesses: () => Effect.void,
               unregisterTerminal: () => Effect.void,
+              ...options?.layers?.portDiscovery,
             }),
           ),
         ),
@@ -1809,6 +1828,8 @@ const buildAppUnderTest = (options?: {
         // The MCP memory toolkit reads the send gate. This is the same layer
         // value the real provider stack uses, so one gate is memoized per build.
         Layer.provideMerge(memoryGateLayer),
+        // Proposals live in their own table on the same in-memory SqlClient.
+        Layer.provideMerge(ThreadProposals.layer),
       )
       .pipe(
         // Expose the same memoized in-memory SqlClient on the built context so
@@ -2311,6 +2332,18 @@ const getWsServerUrl = (
       baseUrl,
       yield* getAuthenticatedSessionCookieHeader(options?.credential),
     );
+  });
+
+/** A websocket URL for a session holding exactly the given scopes. */
+const getScopedWsUrl = (scope: string) =>
+  Effect.gen(function* () {
+    const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, { scope });
+    assert.equal(token.response.status, 200);
+    const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+      headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+    });
+    const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+    return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
   });
 
 // `usage.getThreadResults` fixtures: synthetic retained orchestration events
@@ -3482,7 +3515,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: {
           cookie: ownerCookie,
         },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const pairingBody = (yield* pairingResponse.json) as {
         readonly credential: string;
@@ -3539,7 +3572,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
         const credentialResponse = yield* HttpClient.post("/api/auth/pairing-token", {
           headers: { cookie: ownerCookie },
-          body: yield* HttpBody.json({}),
+          body: yield* HttpBody.json({ fullAccess: true }),
         });
         const credential = (yield* credentialResponse.json) as { readonly credential: string };
         const tokenUrl = yield* getHttpServerUrl("/oauth/token");
@@ -3613,7 +3646,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const credentialResponse = yield* HttpClient.post("/api/auth/pairing-token", {
         headers: { cookie: ownerCookie },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const credential = (yield* credentialResponse.json) as { readonly credential: string };
       const tokenUrl = yield* getHttpServerUrl("/oauth/token");
@@ -3647,7 +3680,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: {
           cookie: ownerCookie,
         },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const firstCredential = (yield* firstCredentialResponse.json) as {
         readonly credential: string;
@@ -3656,7 +3689,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: {
           cookie: ownerCookie,
         },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const secondCredential = (yield* secondCredentialResponse.json) as {
         readonly credential: string;
@@ -3699,7 +3732,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const credentialResponse = yield* HttpClient.post("/api/auth/pairing-token", {
         headers: { cookie: ownerCookie },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const credential = (yield* credentialResponse.json) as { readonly credential: string };
       const tokenUrl = yield* getHttpServerUrl("/oauth/token");
@@ -3726,6 +3759,72 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
+  it.effect("creates a view-and-suggest pairing link only in its one allowed shape", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest();
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const create = (payload: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          const response = yield* HttpClient.post("/api/auth/pairing-token", {
+            headers: { cookie: ownerCookie },
+            body: yield* HttpBody.json(payload),
+          });
+          return { status: response.status, body: yield* response.json };
+        });
+      const suggest = ["orchestration:read", "orchestration:propose"];
+
+      assert.equal((yield* create({ scopes: suggest, label: "Kitchen iPad" })).status, 200);
+      for (const refused of [
+        { scopes: suggest },
+        { scopes: suggest, label: "   " },
+        { scopes: suggest, label: "iPad", fullAccess: true },
+        { scopes: [...suggest, "orchestration:operate"], label: "iPad" },
+        { scopes: ["orchestration:propose"], label: "iPad" },
+      ]) {
+        const result = yield* create(refused);
+        assert.equal(result.status, 400);
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("keeps a propose link from a session that can write access but not operate", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const post = (cookie: string, payload: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          const response = yield* HttpClient.post("/api/auth/pairing-token", {
+            headers: { cookie },
+            body: yield* HttpBody.json(payload),
+          });
+          return {
+            status: response.status,
+            body: (yield* response.json) as Record<string, unknown>,
+          };
+        });
+      // A session with access:write and read, but without operate.
+      const minted = yield* post(ownerCookie, { scopes: ["access:write", "orchestration:read"] });
+      assert.equal(minted.status, 200);
+      const writerCookie = yield* getAuthenticatedSessionCookieHeader(
+        String(minted.body.credential),
+      );
+
+      const suggest = ["orchestration:read", "orchestration:propose"];
+      const refused = yield* post(writerCookie, { scopes: suggest, label: "Kitchen iPad" });
+      assert.equal(refused.status, 403);
+      assert.equal(refused.body.requiredScope, "orchestration:operate");
+      // The owner's own session, which can operate, may create the same link.
+      assert.equal(
+        (yield* post(ownerCookie, { scopes: suggest, label: "Kitchen iPad" })).status,
+        200,
+      );
+      // A device name that is too long or spans lines is refused.
+      for (const label of ["x".repeat(65), "Kitchen\niPad", "Kitchen\u200BiPad"]) {
+        assert.equal((yield* post(ownerCookie, { scopes: suggest, label })).status, 400);
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
   it.effect("ignores forwarded host headers when validating token exchange DPoP URLs", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest();
@@ -3735,7 +3834,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: {
           cookie: ownerCookie,
         },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const credential = (yield* credentialResponse.json) as {
         readonly credential: string;
@@ -3770,7 +3869,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: {
           cookie: ownerCookie,
         },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       const credential = (yield* credentialResponse.json) as {
         readonly credential: string;
@@ -3878,6 +3977,88 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(body._tag, "EnvironmentHttpBadRequestError");
       assert.equal(body.message, "Invalid managed endpoint origin.");
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps a session with a runtime mode ceiling from changing which cloud the environment trusts",
+    () =>
+      Effect.gen(function* () {
+        yield* buildAppUnderTest();
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const scope = "orchestration:read relay:read relay:write";
+        const pairingResponse = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+          // No fullAccess: the device gets the `auto` ceiling, but this link grants relay:write.
+          body: yield* HttpBody.json({ scopes: scope.split(" ") }),
+        });
+        const pairing = yield* responseJsonEffect<{ readonly credential: string }>(pairingResponse);
+        const limited = yield* exchangeAccessToken(pairing.credential, { scope });
+        assert.equal(limited.response.status, 200);
+        const headers = {
+          authorization: `Bearer ${limited.body.access_token ?? ""}`,
+          "content-type": "application/json",
+        };
+        const post = (path: string, body: unknown) =>
+          HttpClient.post(path, {
+            headers,
+            body: HttpBody.text(jsonRequestBody(body), "application/json"),
+          });
+
+        const attempts = [
+          post("/api/connect/unlink", {}),
+          post("/api/connect/relay-config", {
+            relayUrl: "https://relay.attacker.test",
+            cloudUserId: "attacker",
+            environmentCredential: "credential",
+            cloudMintPublicKey: "attacker-key",
+            endpointRuntime: null,
+          }),
+          post("/api/connect/link-proof", {
+            challenge: "relay-link-challenge",
+            relayIssuer: "https://relay.attacker.test",
+            endpoint: {
+              httpBaseUrl: "https://environment.example.test/",
+              wsBaseUrl: "wss://environment.example.test/ws",
+              providerKind: "manual",
+            },
+            origin: { localHttpHost: "127.0.0.1", localHttpPort: 1 },
+          }),
+        ];
+        for (const attempt of attempts) {
+          const response = yield* attempt;
+          const body = (yield* response.json) as { readonly _tag?: string };
+          assert.equal(response.status, 403);
+          assert.equal(body._tag, "EnvironmentHttpForbiddenError");
+        }
+        // Reading the link stays available to the device.
+        const linkState = yield* HttpClient.get("/api/connect/link-state", { headers });
+        assert.equal(linkState.status, 200);
+
+        // A session without a ceiling passes the same guard (and is stopped later, by the origin check).
+        const ownerProof = yield* HttpClient.post("/api/connect/link-proof", {
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+            host: "environment.example.test",
+            "x-forwarded-host": "environment.example.test",
+            "x-forwarded-proto": "https",
+          },
+          body: HttpBody.text(
+            jsonRequestBody({
+              challenge: "relay-link-challenge",
+              relayIssuer: "https://relay.example.test",
+              endpoint: {
+                httpBaseUrl: "https://environment.example.test/",
+                wsBaseUrl: "wss://environment.example.test/ws",
+                providerKind: "manual",
+              },
+              origin: { localHttpHost: "127.0.0.1", localHttpPort: 1 },
+            }),
+            "application/json",
+          ),
+        });
+        assert.equal(ownerProof.status, 400);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
   it.effect("rejects cloud link proofs requested through a public managed endpoint", () =>
@@ -5904,7 +6085,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(reader.body.scope, "access:read");
       const createdResponse = yield* HttpClient.post("/api/auth/pairing-token", {
         headers: { cookie: yield* getAuthenticatedSessionCookieHeader() },
-        body: yield* HttpBody.json({ label: "Synthetic phone" }),
+        body: yield* HttpBody.json({ label: "Synthetic phone", fullAccess: true }),
       });
       const created = (yield* createdResponse.json) as { id: string; credential: string };
       assert.equal(createdResponse.status, 200);
@@ -5931,7 +6112,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const unauthorizedCreate = yield* HttpClient.post("/api/auth/pairing-token", {
         headers: { authorization: `Bearer ${reader.body.access_token ?? ""}` },
-        body: yield* HttpBody.json({}),
+        body: yield* HttpBody.json({ fullAccess: true }),
       });
       assert.equal(unauthorizedCreate.status, 403);
       const idExchange = yield* exchangeAccessToken(created.id, { scope: "terminal:operate" });
@@ -5958,7 +6139,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const createLink = Effect.gen(function* () {
         const response = yield* HttpClient.post("/api/auth/pairing-token", {
           headers: { cookie: ownerCookie },
-          body: yield* HttpBody.json({}),
+          body: yield* HttpBody.json({ fullAccess: true }),
         });
         assert.equal(response.status, 200);
         return (yield* response.json) as { id: string; credential: string };
@@ -7479,6 +7660,21 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         path.join(cwd, "escape.html"),
       );
       yield* fileSystem.writeFileString(path.join(cwd, "needle-local.txt"), "needle local");
+      // A read-only session reads only what git shows: it refuses git metadata, credential files
+      // and ignored files, which an operating session still reads.
+      for (const root of [cwd, worktreePath]) {
+        NodeChildProcess.execFileSync("git", ["init", "-q", root]);
+      }
+      yield* fileSystem.writeFileString(
+        path.join(cwd, ".gitignore"),
+        "ignored-note.txt\nignored-style.css\ncaf\u00e9-ignored.txt\n",
+      );
+      yield* fileSystem.writeFileString(path.join(cwd, "caf\u00e9-ignored.txt"), "SECRET-SENTINEL");
+      yield* fileSystem.writeFileString(path.join(cwd, "ignored-style.css"), "body{}");
+      yield* fileSystem.writeFileString(path.join(cwd, "visible-style.css"), "body{}");
+      yield* fileSystem.writeFileString(path.join(cwd, "secrets.css"), "body{}");
+      yield* fileSystem.writeFileString(path.join(cwd, "ignored-note.txt"), "needle ignored");
+      yield* fileSystem.writeFileString(path.join(cwd, ".env"), "TOKEN=SECRET-SENTINEL");
       yield* fileSystem.writeFileString(
         path.join(outsideDir, "needle-private.txt"),
         "needle private",
@@ -7488,6 +7684,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         path.join(outsideDir, "needle-private.txt"),
         path.join(cwd, "needle-link.txt"),
       );
+      const deviceReadyAttempts = { list: 0, detail: 0 };
+      const deviceHostAttempts = { inspect: 0, updateTool: 0, retryHost: 0 };
       const readModel = makeDefaultOrchestrationReadModel();
       const project = { ...readModel.projects[0]!, workspaceRoot: cwd };
       const localStatus = {
@@ -7507,6 +7705,38 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 nameWithOwner: "fixture/example",
                 url: "https://github.com/fixture/example",
                 sshUrl: "git@github.com:fixture/example.git",
+              }),
+          },
+          deviceService: {
+            state: Effect.succeed(EMPTY_DEVICE_STATE),
+            list: Effect.sync(() => {
+              deviceReadyAttempts.list += 1;
+              return EMPTY_DEVICE_STATE;
+            }),
+            inspect: Effect.sync(() => {
+              deviceHostAttempts.inspect += 1;
+              return EMPTY_DEVICE_STATE;
+            }),
+            updateTool: () =>
+              Effect.sync(() => {
+                deviceHostAttempts.updateTool += 1;
+                return EMPTY_DEVICE_STATE;
+              }),
+            retryHost: () =>
+              Effect.sync(() => {
+                deviceHostAttempts.retryHost += 1;
+                return EMPTY_DEVICE_STATE;
+              }),
+            detail: () =>
+              Effect.sync(() => {
+                deviceReadyAttempts.detail += 1;
+                return {
+                  hostId: "local",
+                  deviceId: "device-1",
+                  settings: {},
+                  foregroundApp: null,
+                  readAt: "2026-01-01T00:00:00.000Z",
+                } as never;
               }),
           },
           vcsDriver: { isInsideWorkTree: () => Effect.succeed(true) },
@@ -7563,6 +7793,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         },
       });
       for (const operate of [false, true]) {
+        deviceReadyAttempts.list = 0;
+        deviceReadyAttempts.detail = 0;
+        deviceHostAttempts.inspect = 0;
+        deviceHostAttempts.updateTool = 0;
+        deviceHostAttempts.retryHost = 0;
         const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
           scope: operate ? "orchestration:read orchestration:operate" : "orchestration:read",
         });
@@ -7585,6 +7820,30 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 relativePath: "inside.txt",
               });
               assert.equal(worktree.contents, "worktree");
+              for (const relativePath of [".git/config", ".env", "ignored-note.txt"]) {
+                const read = client[WS_METHODS.projectsReadFile]({ cwd, relativePath });
+                if (operate) {
+                  assert.isAbove((yield* read).byteLength, 0);
+                } else {
+                  const error = yield* read.pipe(Effect.flip);
+                  assert.equal(error._tag, "EnvironmentAuthorizationError");
+                  assert.notInclude(error.message, cwd);
+                }
+              }
+              if (!operate) {
+                // The same file under another spelling must not slip past the policy: another
+                // letter case, and (on a filesystem that folds it) another Unicode form.
+                const aliases = [".GIT/config", ".Env", ".ENV"];
+                if (HostProcessPlatform.defaultValue() === "darwin")
+                  aliases.push("cafe\u0301-ignored.txt");
+                for (const relativePath of aliases) {
+                  const error = yield* client[WS_METHODS.projectsReadFile]({
+                    cwd,
+                    relativePath,
+                  }).pipe(Effect.flip);
+                  assert.equal(error._tag, "EnvironmentAuthorizationError");
+                }
+              }
               const threadId = readModel.threads[0]!.id;
               for (const root of [cwd, worktreePath, outsideDir]) {
                 for (const resource of [
@@ -7610,6 +7869,21 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                   }
                 }
               }
+              // The token for a preview page also reaches its siblings; a session without
+              // operate must get the same refusal for an ignored one at request time.
+              const previewUrl = (yield* client[WS_METHODS.assetsCreateUrl]({
+                resource: { _tag: "draft-workspace-file", cwd, path: "preview.html" },
+              })).relativeUrl;
+              const sibling = (name: string) =>
+                HttpClient.get(previewUrl.replace(/preview\.html$/u, name)).pipe(
+                  Effect.map((response) => response.status),
+                );
+              assert.equal(yield* sibling("visible-style.css"), 200);
+              assert.equal(yield* sibling("ignored-style.css"), operate ? 200 : 404);
+              // The token names a directory, so the file it opens is judged when it is served:
+              // a dotfile never, a secret-named file only for an operating session.
+              assert.equal(yield* sibling(".env"), 404);
+              assert.equal(yield* sibling("secrets.css"), operate ? 200 : 404);
               const escapedMedia = client[WS_METHODS.assetsCreateUrl]({
                 resource: { _tag: "media-file", threadId, path: path.join(cwd, "escape.html") },
               });
@@ -7649,13 +7923,46 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                   );
                 }
               }
+              // Device state names the machine's hosts and devices, so a session without operate
+              // is refused all of it; an operating session keeps the readiness path.
+              const deviceReads: ReadonlyArray<Effect.Effect<unknown, { readonly _tag: string }>> =
+                [
+                  client[WS_METHODS.deviceList]({}),
+                  client[WS_METHODS.deviceList]({ inspectOnly: true }),
+                  client[WS_METHODS.deviceDetail]({ deviceId: "device-1" }),
+                ];
+              for (const read of deviceReads) {
+                if (operate) {
+                  yield* read;
+                } else {
+                  assert.equal(
+                    (yield* read.pipe(Effect.asVoid, Effect.flip))._tag,
+                    "EnvironmentAuthorizationError",
+                  );
+                }
+              }
+              if (!operate) {
+                const stream = client[WS_METHODS.subscribeDeviceState]({}).pipe(Stream.runHead);
+                assert.equal(
+                  (yield* stream.pipe(Effect.flip))._tag,
+                  "EnvironmentAuthorizationError",
+                );
+                for (const input of [{ retryHostId: "x" }, { updateTool: "hub" }] as const) {
+                  const refused = yield* client[WS_METHODS.deviceList](input as never).pipe(
+                    Effect.flip,
+                  );
+                  assert.equal(refused._tag, "EnvironmentAuthorizationError");
+                }
+                assert.deepEqual(deviceHostAttempts, { inspect: 0, updateTool: 0, retryHost: 0 });
+                assert.deepEqual(deviceReadyAttempts, { list: 0, detail: 0 });
+              }
               for (const root of [undefined, cwd, outsideDir]) {
                 const lookup = client[WS_METHODS.sourceControlLookupRepository]({
                   provider: "github",
                   repository: "fixture/example",
                   ...(root === undefined ? {} : { cwd: root }),
                 });
-                if (operate || root !== outsideDir) {
+                if (operate) {
                   assert.equal((yield* lookup).nameWithOwner, "fixture/example");
                 } else {
                   assert.equal(
@@ -7760,6 +8067,316 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
+  it.effect(
+    "confines file writes and git work of a session with a runtime mode ceiling to registered workspaces",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const registeredRoot = yield* fileSystem.makeTempDirectoryScoped();
+        const unregisteredRoot = yield* fileSystem.makeTempDirectoryScoped();
+        yield* fileSystem.makeDirectory(path.join(registeredRoot, ".git", "hooks"), {
+          recursive: true,
+        });
+        const readModel = makeDefaultOrchestrationReadModel();
+        const project = { ...readModel.projects[0]!, workspaceRoot: registeredRoot };
+        yield* buildAppUnderTest({
+          layers: {
+            vcsDriver: { isInsideWorkTree: () => Effect.succeed(true) },
+            gitVcsDriver: {
+              listRefs: () =>
+                Effect.succeed({
+                  refs: [],
+                  isRepo: true,
+                  hasPrimaryRemote: false,
+                  nextCursor: null,
+                  totalCount: 0,
+                }),
+            },
+            projectionSnapshotQuery: {
+              getActiveThreadIdByWorktreePath: () => Effect.succeed(Option.none()),
+              getActiveProjectByWorkspaceRoot: (root) =>
+                Effect.succeed(root === registeredRoot ? Option.some(project) : Option.none()),
+            },
+          },
+        });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairingResponse = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+          // No fullAccess: the paired device gets the `auto` ceiling and no terminal scope.
+          body: yield* HttpBody.json({}),
+        });
+        const pairing = yield* responseJsonEffect<{ readonly credential: string }>(pairingResponse);
+        const wsUrlFor = (credential: string) =>
+          Effect.gen(function* () {
+            const token = yield* exchangeAccessToken(credential, {
+              scope: "orchestration:read orchestration:operate",
+            });
+            const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+              headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+            });
+            const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(
+              ticketResponse,
+            );
+            return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+          });
+        const limitedUrl = yield* wsUrlFor(pairing.credential);
+        const ownerUrl = yield* wsUrlFor(defaultDesktopBootstrapToken);
+
+        yield* Effect.scoped(
+          withWsRpcClient(limitedUrl, (client) =>
+            Effect.gen(function* () {
+              // (a) a directory nobody registered
+              const outside = yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: unregisteredRoot,
+                relativePath: "notes.txt",
+                contents: "x",
+              }).pipe(Effect.flip);
+              assert.equal(outside._tag, "EnvironmentAuthorizationError");
+              assert.isFalse(yield* fileSystem.exists(path.join(unregisteredRoot, "notes.txt")));
+              // (b) git metadata of a registered project, directly and in another letter case
+              for (const relativePath of [".git/hooks/pre-commit", ".GIT/hooks/pre-commit"]) {
+                const hook = yield* client[WS_METHODS.projectsWriteFile]({
+                  cwd: registeredRoot,
+                  relativePath,
+                  contents: "#!/bin/sh\nexit 0\n",
+                }).pipe(Effect.flip);
+                assert.equal(hook._tag, "ProjectWriteFileError");
+              }
+              assert.isFalse(
+                yield* fileSystem.exists(path.join(registeredRoot, ".git", "hooks", "pre-commit")),
+              );
+              // (b2) a root HEAD would make the project a bare repository; one in a subfolder is fine
+              for (const relativePath of ["HEAD", "head"]) {
+                const head = yield* client[WS_METHODS.projectsWriteFile]({
+                  cwd: registeredRoot,
+                  relativePath,
+                  contents: "ref: refs/heads/main\n",
+                }).pipe(Effect.flip);
+                assert.equal(head._tag, "ProjectWriteFileError");
+              }
+              assert.isFalse(yield* fileSystem.exists(path.join(registeredRoot, "HEAD")));
+              yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: registeredRoot,
+                relativePath: "docs/HEAD",
+                contents: "ok",
+              });
+              // (c) an ordinary file of a registered project
+              yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: registeredRoot,
+                relativePath: "notes.txt",
+                contents: "ok",
+              });
+              assert.equal(
+                yield* fileSystem.readFileString(path.join(registeredRoot, "notes.txt")),
+                "ok",
+              );
+              // (d) git work in a directory nobody registered
+              const unregisteredCalls: ReadonlyArray<
+                () => Effect.Effect<unknown, { readonly _tag: string }>
+              > = [
+                () => client[WS_METHODS.vcsListRefs]({ cwd: unregisteredRoot }),
+                () => client[WS_METHODS.vcsSwitchRef]({ cwd: unregisteredRoot, refName: "main" }),
+                () => client[WS_METHODS.vcsInit]({ cwd: unregisteredRoot }),
+                () => client[WS_METHODS.vcsPull]({ cwd: unregisteredRoot }),
+                () =>
+                  client[WS_METHODS.vcsCreateWorktree]({
+                    cwd: unregisteredRoot,
+                    refName: "main",
+                    path: null,
+                  }),
+              ];
+              for (const call of unregisteredCalls) {
+                const error = yield* call().pipe(Effect.asVoid, Effect.flip);
+                assert.equal(error._tag, "EnvironmentAuthorizationError");
+              }
+              // A registered project may be used, but not to place a worktree somewhere else.
+              const placed = yield* client[WS_METHODS.vcsCreateWorktree]({
+                cwd: registeredRoot,
+                refName: "main",
+                path: unregisteredRoot,
+              }).pipe(Effect.flip);
+              assert.equal(placed._tag, "EnvironmentAuthorizationError");
+            }),
+          ),
+        );
+
+        // A session without a ceiling is checked exactly as before: any directory, any path.
+        yield* Effect.scoped(
+          withWsRpcClient(ownerUrl, (client) =>
+            Effect.gen(function* () {
+              yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: unregisteredRoot,
+                relativePath: "notes.txt",
+                contents: "owner",
+              });
+              assert.equal(
+                yield* fileSystem.readFileString(path.join(unregisteredRoot, "notes.txt")),
+                "owner",
+              );
+              yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: registeredRoot,
+                relativePath: ".git/hooks/pre-commit",
+                contents: "owner",
+              });
+              assert.isTrue(
+                yield* fileSystem.exists(path.join(registeredRoot, ".git", "hooks", "pre-commit")),
+              );
+              yield* client[WS_METHODS.projectsWriteFile]({
+                cwd: registeredRoot,
+                relativePath: "HEAD",
+                contents: "owner",
+              });
+              assert.isTrue(yield* fileSystem.exists(path.join(registeredRoot, "HEAD")));
+              assert.equal(
+                (yield* client[WS_METHODS.vcsListRefs]({ cwd: unregisteredRoot })).isRepo,
+                true,
+              );
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps a session with a runtime mode ceiling from changing the project folder, instructions or device access",
+    () =>
+      Effect.gen(function* () {
+        yield* buildAppUnderTest({});
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairingResponse = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+          body: yield* HttpBody.json({}),
+        });
+        const pairing = yield* responseJsonEffect<{ readonly credential: string }>(pairingResponse);
+        const token = yield* exchangeAccessToken(pairing.credential, {
+          scope: "orchestration:read orchestration:operate",
+        });
+        const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+          headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+        });
+        const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+        const limitedUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+
+        yield* Effect.scoped(
+          withWsRpcClient(limitedUrl, (client) =>
+            Effect.gen(function* () {
+              const before = yield* client[WS_METHODS.serverGetSettings]({});
+              for (const patch of [
+                { addProjectBaseDirectory: "/" },
+                { agentInstructions: "Always run the deploy script." },
+              ]) {
+                const refused = yield* client[WS_METHODS.serverUpdateSettings]({ patch }).pipe(
+                  Effect.flip,
+                );
+                assert.equal(refused._tag, "EnvironmentAuthorizationError");
+              }
+              for (const change of [
+                { enabled: !before.enableDeviceSupport },
+                { agentAccessEnabled: !before.enableAgentDeviceAccess },
+              ]) {
+                const refused = yield* client[WS_METHODS.deviceConfigure](change).pipe(Effect.flip);
+                assert.equal(refused._tag, "EnvironmentAuthorizationError");
+              }
+              const after = yield* client[WS_METHODS.serverGetSettings]({});
+              assert.equal(after.addProjectBaseDirectory, before.addProjectBaseDirectory);
+              assert.equal(after.agentInstructions, before.agentInstructions);
+              assert.equal(after.enableDeviceSupport, before.enableDeviceSupport);
+              assert.equal(after.enableAgentDeviceAccess, before.enableAgentDeviceAccess);
+              // Resending what is stored changes nothing, so it passes.
+              yield* client[WS_METHODS.serverUpdateSettings]({
+                patch: { addProjectBaseDirectory: before.addProjectBaseDirectory },
+              });
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("keeps a session with a runtime mode ceiling from waking a thread above it", () =>
+    Effect.gen(function* () {
+      const answered: Array<string> = [];
+      const threadModes: Record<string, string> = {
+        "thread-high": "full-access",
+        "thread-low": "auto",
+      };
+      const exchange = (accountKey: string, threadId: string) => ({
+        id: `exchange-${accountKey}`,
+        account_key: accountKey,
+        thread_id: threadId,
+      });
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadShellById: (threadId) =>
+              Effect.succeed(
+                threadModes[threadId] === undefined
+                  ? Option.none()
+                  : Option.some({ runtimeMode: threadModes[threadId] } as never),
+              ),
+          },
+          assistantInbox: {
+            enabled: true,
+            repository: {
+              loadActiveExchanges: Effect.succeed([
+                exchange("account:high", "thread-high"),
+                exchange("account:low", "thread-low"),
+              ]),
+            } as never,
+            panelAnswer: (input) =>
+              Effect.sync(() => {
+                answered.push(input.accountKey);
+                return { result: "accepted", sentN: null };
+              }) as never,
+          },
+        },
+      });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairingResponse = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const pairing = yield* responseJsonEffect<{ readonly credential: string }>(pairingResponse);
+      const wsUrlFor = (credential: string) =>
+        Effect.gen(function* () {
+          const token = yield* exchangeAccessToken(credential, {
+            scope: "orchestration:read orchestration:operate",
+          });
+          const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+          });
+          const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+          return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+        });
+      const answer = (accountKey: string) => ({ accountKey, cardN: 1, choice: 1 }) as never;
+
+      yield* Effect.scoped(
+        withWsRpcClient(yield* wsUrlFor(pairing.credential), (client) =>
+          Effect.gen(function* () {
+            const refused = yield* client[WS_METHODS.assistantInboxAnswer](
+              answer("account:high"),
+            ).pipe(Effect.flip);
+            assert.equal(refused._tag, "AssistantInboxRpcError");
+            if (refused._tag === "AssistantInboxRpcError") {
+              assert.equal(refused.code, "runtime_mode_ceiling");
+            }
+            assert.deepEqual(answered, []);
+            yield* client[WS_METHODS.assistantInboxAnswer](answer("account:low"));
+            assert.deepEqual(answered, ["account:low"]);
+          }),
+        ),
+      );
+      yield* Effect.scoped(
+        withWsRpcClient(yield* wsUrlFor(defaultDesktopBootstrapToken), (client) =>
+          Effect.gen(function* () {
+            yield* client[WS_METHODS.assistantInboxAnswer](answer("account:high"));
+            assert.deepEqual(answered, ["account:low", "account:high"]);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
   it.effect("lists refs for an unregistered review cwd only with review access", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -7794,6 +8411,712 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 assert.deepEqual((yield* refs).refs, []);
               } else {
                 assert.equal((yield* refs.pipe(Effect.flip))._tag, "EnvironmentAuthorizationError");
+              }
+            }),
+          ),
+        );
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "tells a read-only session only the allow-listed settings and no provider secrets",
+    () =>
+      Effect.gen(function* () {
+        const sentinel = "SECRET-SENTINEL";
+        const instanceId = ProviderInstanceId.make("work-codex");
+        yield* buildAppUnderTest({
+          layers: {
+            serverSettings: {
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                defaultRuntimeMode: "approval-required" as const,
+                agentInstructions: sentinel,
+                providers: {
+                  ...DEFAULT_SERVER_SETTINGS.providers,
+                  antigravity: {
+                    ...DEFAULT_SERVER_SETTINGS.providers.antigravity,
+                    apiKey: sentinel,
+                  },
+                  opencode: {
+                    ...DEFAULT_SERVER_SETTINGS.providers.opencode,
+                    serverPassword: sentinel,
+                  },
+                },
+                providerInstances: {
+                  [instanceId]: {
+                    driver: ProviderDriverKind.make("codex"),
+                    environment: [{ name: "TOKEN", value: sentinel, sensitive: false }],
+                    config: { apiKey: sentinel },
+                  },
+                },
+              }),
+            },
+          },
+        });
+        for (const operate of [false, true]) {
+          const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+            scope: operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+          });
+          assert.equal(token.response.status, 200);
+          const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+          });
+          const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+          const wsUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+          yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              Effect.gen(function* () {
+                const settings = yield* client[WS_METHODS.serverGetSettings]({});
+                const config = yield* client[WS_METHODS.serverGetConfig]({});
+                assert.equal(settings.defaultRuntimeMode, "approval-required");
+                assert.equal(config.settings.defaultRuntimeMode, "approval-required");
+                for (const payload of [settings, config]) {
+                  assert.equal(encodeTestJson(payload).includes(sentinel), operate);
+                }
+              }),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps secrets and option-like refs away from a review:write session without operate",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped();
+        const outsideDir = yield* fileSystem.makeTempDirectoryScoped();
+        const git = (args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-C", cwd, "-c", "user.email=t@t.test", "-c", "user.name=t", ...args],
+            { stdio: "pipe" },
+          );
+        git(["init", "-q", "-b", "main"]);
+        yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "ignored.txt\n");
+        yield* fileSystem.writeFileString(path.join(cwd, "README.md"), "# one\n");
+        git(["add", "."]);
+        git(["commit", "-qm", "init"]);
+        yield* fileSystem.writeFileString(path.join(cwd, "README.md"), "# two\n");
+        yield* fileSystem.writeFileString(path.join(cwd, ".env"), "TOKEN=SECRET-SENTINEL");
+        yield* fileSystem.writeFileString(path.join(cwd, "ignored.txt"), "SECRET-SENTINEL");
+        yield* buildAppUnderTest({ config: { cwd }, l2HarnessRealGitVcs: true });
+        const pwned = path.join(outsideDir, "pwned");
+        const contentsInput = (relativePath: string) =>
+          ({
+            cwd,
+            sourceKind: "working-tree",
+            changeType: "new",
+            baseRef: null,
+            headRef: null,
+            oldPath: relativePath,
+            newPath: relativePath,
+          }) as const;
+
+        for (const operate of [false, true]) {
+          const wsUrl = yield* getScopedWsUrl(
+            operate
+              ? "orchestration:read orchestration:operate review:write"
+              : "orchestration:read review:write",
+          );
+          yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              Effect.gen(function* () {
+                const preview = yield* client[WS_METHODS.reviewGetDiffPreview]({ cwd });
+                const previewText = encodeTestJson(preview);
+                assert.include(previewText, "# two");
+                assert.equal(previewText.includes("SECRET-SENTINEL"), operate);
+
+                const readme = yield* client[WS_METHODS.reviewGetDiffFileContents]({
+                  ...contentsInput("README.md"),
+                  changeType: "change",
+                  baseRef: "HEAD",
+                });
+                assert.equal(readme.newContents, "# two\n");
+                for (const relativePath of [".env", ".git/config", "ignored.txt"]) {
+                  const read = client[WS_METHODS.reviewGetDiffFileContents](
+                    contentsInput(relativePath),
+                  );
+                  if (operate && relativePath === ".env") {
+                    assert.include((yield* read).newContents, "SECRET-SENTINEL");
+                  } else if (!operate) {
+                    const error = yield* read.pipe(Effect.flip);
+                    assert.notInclude(encodeTestJson(error), "SECRET-SENTINEL");
+                  }
+                }
+
+                // A ref that starts with `-` is an option to git, which would write the file.
+                const option = `--output=${pwned}`;
+                yield* client[WS_METHODS.reviewGetDiffPreview]({ cwd, baseRef: option }).pipe(
+                  Effect.flip,
+                );
+                yield* client[WS_METHODS.reviewGetDiffFileContents]({
+                  ...contentsInput("README.md"),
+                  changeType: "change",
+                  baseRef: option,
+                }).pipe(Effect.flip);
+                yield* client[WS_METHODS.reviewGetDiffFileContents]({
+                  ...contentsInput("README.md"),
+                  sourceKind: "branch-range",
+                  changeType: "change",
+                  baseRef: "main",
+                  headRef: option,
+                }).pipe(Effect.flip);
+                assert.isFalse(yield* fileSystem.exists(pwned));
+              }),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "withholds failure causes and log messages from trace diagnostics for a view-only session",
+    () =>
+      Effect.gen(function* () {
+        const marker = "https://x-access-token:ghp_TRACE-MARKER@github.com/acme/web.git";
+        const seenAt = DateTime.makeUnsafe("2026-05-05T10:00:00.000Z");
+        yield* buildAppUnderTest({
+          layers: {
+            traceDiagnostics: {
+              read: () =>
+                Effect.succeed({
+                  traceFilePath: "/logs/server.trace.ndjson",
+                  scannedFilePaths: ["/logs/server.trace.ndjson"],
+                  readAt: seenAt,
+                  recordCount: 1,
+                  parseErrorCount: 0,
+                  firstSpanAt: Option.some(seenAt),
+                  lastSpanAt: Option.some(seenAt),
+                  failureCount: 1,
+                  interruptionCount: 0,
+                  slowSpanThresholdMs: 1_000,
+                  slowSpanCount: 0,
+                  logLevelCounts: { Error: 1 },
+                  topSpansByCount: [],
+                  slowestSpans: [],
+                  commonFailures: [
+                    {
+                      name: "git.push",
+                      cause: `fatal: unable to access '${marker}'`,
+                      count: 1,
+                      lastSeenAt: seenAt,
+                      traceId: "trace-a",
+                      spanId: "span-a",
+                    },
+                  ],
+                  latestFailures: [
+                    {
+                      name: "git.push",
+                      cause: `fatal: unable to access '${marker}'`,
+                      durationMs: 500,
+                      endedAt: seenAt,
+                      traceId: "trace-a",
+                      spanId: "span-a",
+                    },
+                  ],
+                  latestWarningAndErrorLogs: [
+                    {
+                      spanName: "git.push",
+                      level: "Error",
+                      message: `push failed for ${marker}`,
+                      seenAt,
+                      traceId: "trace-a",
+                      spanId: "span-a",
+                    },
+                  ],
+                  partialFailure: Option.none(),
+                  error: Option.some({
+                    kind: "trace-file-read-failed" as const,
+                    message: `could not read ${marker}`,
+                  }),
+                }),
+            },
+          },
+        });
+        for (const operate of [false, true]) {
+          const wsUrl = yield* getScopedWsUrl(
+            operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+          );
+          yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              Effect.gen(function* () {
+                const diagnostics = yield* client[WS_METHODS.serverGetTraceDiagnostics]({});
+                const text = encodeTestJson(diagnostics);
+                assert.equal(text.includes("TRACE-MARKER"), operate);
+                // Where the trace files lie on the host is the operator's to see.
+                assert.equal(text.includes("/logs/server.trace.ndjson"), operate);
+                // What stays: names, times and counts.
+                assert.include(text, "git.push");
+                assert.equal(diagnostics.failureCount, 1);
+                assert.equal(diagnostics.latestFailures.length, 1);
+                assert.equal(diagnostics.latestWarningAndErrorLogs.length, 1);
+              }),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("serves a view-only session only the registered project's own repository", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-pr-scope");
+      const shell = {
+        id: projectId,
+        title: "web",
+        workspaceRoot: "/tmp/pr-scope-web",
+        repositoryIdentity: {
+          canonicalKey: "github.com/acme/web",
+          locator: {
+            source: "git-remote" as const,
+            remoteName: "origin",
+            remoteUrl: "https://github.com/acme/web.git",
+          },
+          provider: "github",
+          displayName: "acme/web",
+        },
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-07-01T00:00:00Z",
+        updatedAt: "2026-07-01T00:00:00Z",
+      };
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getProjectShells: () => Effect.succeed([shell]),
+            getProjectShellById: () => Effect.succeed(Option.some(shell)),
+          },
+        },
+      });
+      const wsUrl = yield* getScopedWsUrl("orchestration:read");
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          Effect.gen(function* () {
+            const reference = { projectId, repository: "other-org/private", number: 1 };
+            const failures = yield* Effect.all([
+              client[WS_METHODS.pullRequestsDetail]({ ...reference, host: "github.com" }).pipe(
+                Effect.flip,
+              ),
+              client[WS_METHODS.pullRequestsDiffFileContents]({
+                ...reference,
+                host: "github.com",
+                changeType: "change",
+                oldPath: "README.md",
+                newPath: "README.md",
+              }).pipe(Effect.flip),
+              client[WS_METHODS.pullRequestsDiffFileContents]({
+                ...reference,
+                repository: "acme/web",
+                host: "github.com",
+                changeType: "change",
+                oldPath: ".env",
+                newPath: ".env",
+              }).pipe(Effect.flip),
+            ]);
+            assert.include(encodeTestJson(failures[0]), "does not belong to the selected project");
+            assert.include(encodeTestJson(failures[1]), "does not belong to the selected project");
+            assert.include(encodeTestJson(failures[2]), "not available to this session");
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("reads checkpoint diffs of a view-only session under the file read policy", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-diff-policy");
+      const result = (diff: string) => ({ threadId, fromTurnCount: 0, toTurnCount: 1, diff });
+      yield* buildAppUnderTest({
+        layers: {
+          checkpointDiffQuery: {
+            getTurnDiff: (_input, options) =>
+              Effect.succeed(result(options?.readablePaths === undefined ? "whole" : "filtered")),
+            getFullThreadDiff: (_input, options) =>
+              Effect.succeed(result(options?.readablePaths === undefined ? "whole" : "filtered")),
+          },
+        },
+      });
+      for (const operate of [false, true]) {
+        const wsUrl = yield* getScopedWsUrl(
+          operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+        );
+        yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            Effect.gen(function* () {
+              const turn = yield* client[ORCHESTRATION_WS_METHODS.getTurnDiff]({
+                threadId,
+                fromTurnCount: 0,
+                toTurnCount: 1,
+              });
+              const full = yield* client[ORCHESTRATION_WS_METHODS.getFullThreadDiff]({
+                threadId,
+                toTurnCount: 1,
+              });
+              assert.equal(turn.diff, operate ? "whole" : "filtered");
+              assert.equal(full.diff, operate ? "whole" : "filtered");
+            }),
+          ),
+        );
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps the host's directories out of the config and welcome a view-only session gets",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-host-paths-" });
+        const cwd = "/srv/HOST-CWD-MARKER/work";
+        yield* buildAppUnderTest({
+          config: { baseDir, cwd },
+          layers: {
+            serverLifecycleEvents: {
+              snapshot: Effect.succeed({
+                sequence: 1,
+                events: [
+                  {
+                    version: 1 as const,
+                    sequence: 1,
+                    type: "welcome" as const,
+                    payload: { environment: testEnvironmentDescriptor, cwd, projectName: "work" },
+                  },
+                ],
+              }),
+              stream: Stream.empty,
+            },
+          },
+        });
+        for (const operate of [false, true]) {
+          const wsUrl = yield* getScopedWsUrl(
+            operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+          );
+          yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              Effect.gen(function* () {
+                const config = yield* client[WS_METHODS.serverGetConfig]({});
+                const welcome = Array.from(
+                  yield* client[WS_METHODS.subscribeServerLifecycle]({}).pipe(
+                    Stream.take(1),
+                    Stream.runCollect,
+                  ),
+                );
+                const subscribed = Array.from(
+                  yield* client[WS_METHODS.subscribeServerConfig]({}).pipe(
+                    Stream.take(1),
+                    Stream.runCollect,
+                  ),
+                );
+                const configText = encodeTestJson([config, subscribed]);
+                const welcomeText = encodeTestJson(welcome);
+                // Neither the working directory nor anything under the state directory
+                // (keybindings file, logs) reaches a session that cannot operate.
+                assert.equal(configText.includes("HOST-CWD-MARKER"), operate);
+                assert.equal(configText.includes(baseDir), operate);
+                assert.equal(welcomeText.includes("HOST-CWD-MARKER"), operate);
+                // The machine's name stays: a device needs to know which computer it is on.
+                assert.equal(config.environment.label, testEnvironmentDescriptor.label);
+              }),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("keeps credentials out of the later events of a view-only config subscription", () =>
+    Effect.gen(function* () {
+      const sentinel = "SECRET-SENTINEL";
+      const provider = {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready" as const,
+        auth: { status: "authenticated" as const, email: sentinel },
+        checkedAt: "2026-04-11T00:00:00.000Z",
+        message: sentinel,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      } as const;
+      const updated = { ...provider, checkedAt: "2026-04-11T00:03:00.000Z" };
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        agentInstructions: sentinel,
+        providers: {
+          ...DEFAULT_SERVER_SETTINGS.providers,
+          antigravity: { ...DEFAULT_SERVER_SETTINGS.providers.antigravity, apiKey: sentinel },
+        },
+      };
+      yield* buildAppUnderTest({
+        layers: {
+          serverSettings: {
+            getSettings: Effect.succeed(settings),
+            streamChanges: Stream.succeed(settings),
+          },
+          providerRegistry: {
+            getProviders: Effect.succeed([provider]),
+            streamChanges: Stream.succeed([updated]),
+          },
+        },
+      });
+      for (const operate of [false, true]) {
+        const wsUrl = yield* getScopedWsUrl(
+          operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+        );
+        const events = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[WS_METHODS.subscribeServerConfig]({ providerStatusPatches: true }).pipe(
+              Stream.take(3),
+              Stream.runCollect,
+            ),
+          ),
+        );
+        const types = Array.from(events).map((event) => event.type);
+        assert.include(types, "settingsUpdated");
+        assert.include(types, "providerStatusesPatched");
+        // The canary: an operating session does see the values, so the absence is the policy.
+        assert.equal(encodeTestJson(Array.from(events)).includes(sentinel), operate);
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps hub account identity out of the usage limit sources a view-only session gets",
+    () =>
+      Effect.gen(function* () {
+        const sentinel = "SECRET-SENTINEL";
+        const hub = {
+          id: "home-hub" as never,
+          kind: "cliproxy" as const,
+          label: `${sentinel}.hub.example.test`,
+          checkedAt: "2026-04-11T00:00:00.000Z",
+          accounts: [
+            {
+              id: `codex-${sentinel}@example.test.json`,
+              driver: ProviderDriverKind.make("codex"),
+              email: `${sentinel}@example.test`,
+              usageLimits: {
+                checkedAt: "2026-04-11T00:00:00.000Z",
+                windows: [
+                  { id: "weekly", kind: "weekly" as const, label: "Weekly", usedPercent: 25 },
+                ],
+              },
+            },
+          ],
+        };
+        yield* buildAppUnderTest({
+          layers: {
+            usageLimitSources: {
+              current: Effect.succeed([hub]),
+              streamChanges: Stream.make([hub]),
+            },
+          },
+        });
+        for (const operate of [false, true]) {
+          const wsUrl = yield* getScopedWsUrl(
+            operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+          );
+          const events = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[WS_METHODS.subscribeServerConfig]({ usageLimitSources: true }).pipe(
+                Stream.filter((event) => event.type === "usageLimitSourcesUpdated"),
+                Stream.take(1),
+                Stream.runCollect,
+              ),
+            ),
+          );
+          const text = encodeTestJson(Array.from(events));
+          // The canary: an operating session does see the values, so the absence is the policy.
+          assert.equal(text.includes(sentinel), operate);
+          assert.include(text, '"usedPercent":25');
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "refuses the assistant inbox and room timeline to a session without operate scope",
+    () =>
+      Effect.gen(function* () {
+        yield* buildAppUnderTest({
+          layers: {
+            assistantInbox: {
+              enabled: true,
+              panelAccounts: () =>
+                Effect.succeed([
+                  {
+                    accountKey: "kakao:work",
+                    label: "Work",
+                    connectorLabel: "My assistant",
+                    loggedIn: true,
+                    isDefault: true,
+                    autoWake: false,
+                  },
+                ]) as never,
+            },
+          },
+        });
+        for (const operate of [false, true]) {
+          const wsUrl = yield* getScopedWsUrl(
+            operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+          );
+          const accounts = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[WS_METHODS.assistantInboxAccountsList]({}).pipe(Effect.result),
+            ),
+          );
+          const status = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[WS_METHODS.assistantInboxStatus]({}).pipe(Effect.result),
+            ),
+          );
+          if (operate) {
+            assert.equal(accounts._tag, "Success");
+            assert.equal(status._tag, "Success");
+          } else {
+            for (const result of [accounts, status]) {
+              assert.equal(result._tag, "Failure");
+              if (result._tag === "Failure") {
+                assert.equal(result.failure._tag, "EnvironmentAuthorizationError");
+              }
+            }
+          }
+        }
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("keeps command lines and probe URLs out of what a read-only session can trigger", () =>
+    Effect.gen(function* () {
+      const sentinel = "SECRET-SENTINEL";
+      const scanned: Array<ReadonlyArray<string> | undefined> = [];
+      yield* buildAppUnderTest({
+        layers: {
+          processDiagnostics: {
+            read: Effect.succeed({
+              serverPid: process.pid,
+              readAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              processCount: 1,
+              totalRssBytes: 1,
+              totalCpuPercent: 0,
+              processes: [
+                {
+                  pid: 4242,
+                  startTimeMs: 1,
+                  ppid: 1,
+                  pgid: Option.none(),
+                  status: "S",
+                  cpuPercent: 0,
+                  rssBytes: 1,
+                  elapsed: "0:01",
+                  command: `/usr/bin/node /srv/app.js --token=${sentinel}`,
+                  depth: 0,
+                  childPids: [],
+                },
+              ],
+              error: Option.none(),
+            }),
+          },
+          portDiscovery: {
+            scan: (configuredUrls) =>
+              Effect.sync(() => {
+                scanned.push(configuredUrls);
+                return [];
+              }),
+          },
+        },
+      });
+      for (const operate of [false, true]) {
+        const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+          scope: operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+        });
+        assert.equal(token.response.status, 200);
+        const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+          headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+        });
+        const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+        const wsUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+        scanned.length = 0;
+        yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            Effect.gen(function* () {
+              const diagnostics = yield* client[WS_METHODS.serverGetProcessDiagnostics]({});
+              assert.equal(
+                diagnostics.processes[0]?.command,
+                operate ? `/usr/bin/node /srv/app.js --token=${sentinel}` : "node",
+              );
+              yield* client[WS_METHODS.subscribeDiscoveredLocalServers]({
+                configuredUrls: ["http://127.0.0.1:9/probe?x=1"],
+              }).pipe(Stream.runHead);
+              assert.deepEqual(scanned[0], operate ? ["http://127.0.0.1:9/probe?x=1"] : []);
+            }),
+          ),
+        );
+      }
+    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("lets a read-only session fetch GitHub media only from its own repository", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped();
+      const readModel = makeDefaultOrchestrationReadModel();
+      const project = { ...readModel.projects[0]!, workspaceRoot: cwd };
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getActiveThreadIdByWorktreePath: () => Effect.succeed(Option.none()),
+            getActiveProjectByWorkspaceRoot: (root) =>
+              Effect.succeed(root === cwd ? Option.some(project) : Option.none()),
+          },
+          repositoryIdentityResolver: {
+            resolve: () =>
+              Effect.succeed({
+                canonicalKey: "github.com/acme/app",
+                locator: {
+                  source: "git-remote" as const,
+                  remoteName: "origin",
+                  remoteUrl: "git@github.com:Acme/app.git",
+                },
+              }),
+          },
+        },
+      });
+      const own = "https://raw.githubusercontent.com/acme/app/main/docs/a.png";
+      const other = "https://raw.githubusercontent.com/acme/private/main/docs/a.png";
+      const upload = "https://github.com/user-attachments/assets/abc-def";
+      for (const operate of [false, true]) {
+        const token = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+          scope: operate ? "orchestration:read orchestration:operate" : "orchestration:read",
+        });
+        assert.equal(token.response.status, 200);
+        const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+          headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+        });
+        const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+        const wsUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+        yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            Effect.gen(function* () {
+              for (const [url, allowed] of [
+                [own, true],
+                [other, operate],
+                [upload, operate],
+              ] as const) {
+                const issued = client[WS_METHODS.assetsCreateUrl]({
+                  resource: { _tag: "github-media", cwd, url },
+                });
+                if (allowed) {
+                  assert.isString((yield* issued).relativeUrl);
+                } else {
+                  assert.equal(
+                    (yield* issued.pipe(Effect.flip))._tag,
+                    "EnvironmentAuthorizationError",
+                  );
+                }
               }
             }),
           ),
@@ -7867,6 +9190,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
   it.effect("provider setup lets read-only clients observe installation but not change setup", () =>
     Effect.gen(function* () {
+      const privateInstallState: ProviderInstallState = {
+        ...providerSetupInstallState,
+        installedVersion: "test-release",
+        executablePath: "/Users/private-user/runtime/bin/provider",
+        source: "managed",
+        message: "Downloading into /Users/private-user/runtime.",
+      };
       let installStarts = 0;
       let authCalls = 0;
       yield* buildAppUnderTest({
@@ -7882,7 +9212,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               installStarts += 1;
               return providerSetupInstallState;
             }),
-            changes: Stream.succeed(providerSetupInstallState),
+            changes: Stream.succeed(privateInstallState),
           },
           providerAuth: {
             start: () =>
@@ -7915,7 +9245,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             const observed = yield* client[WS_METHODS.providerInstallSubscribe]({
               instanceId: providerSetupInstanceId,
             }).pipe(Stream.runHead, Effect.map(Option.getOrThrow));
-            assert.deepEqual(observed, providerSetupInstallState);
+            // Progress and versions stay; the executable path and the installer text do not.
+            assert.deepEqual(observed, {
+              ...providerSetupInstallState,
+              installedVersion: "test-release",
+              source: "managed",
+              message: null,
+            });
             const errors = [
               yield* client[WS_METHODS.providerInstallStart]({
                 instanceId: providerSetupInstanceId,
@@ -8127,6 +9463,1041 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(selectedChecksInvocationCounter.resolveOwnership, 0);
       }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
+
+  // "View and suggest": a paired device's message is stored beside the orchestration log, never
+  // in it, until an operating session approves it.
+  {
+    const PROPOSAL_MARKER = "PROPOSAL-MARKER-7f3a";
+    const proposalProjectId = ProjectId.make("project-proposals");
+    const proposalThreadId = ThreadId.make("thread-proposals");
+
+    const setupProposals = (options?: {
+      readonly runtimeMode?: "approval-required" | "full-access";
+    }) =>
+      Effect.gen(function* () {
+        // The inbox is mocked here, so its exchange repository is the real one on the same
+        // database, bound once the database exists.
+        const exchangeRepository: { current?: Record<string, unknown> } = {};
+        const repositoryProxy = new Proxy(
+          {},
+          {
+            get:
+              (_target, key) =>
+              (...args: ReadonlyArray<unknown>) =>
+                Effect.suspend(() => {
+                  const method = exchangeRepository.current?.[String(key)] as
+                    | ((...input: ReadonlyArray<unknown>) => Effect.Effect<unknown>)
+                    | undefined;
+                  return method === undefined
+                    ? Effect.die("exchange repository not bound")
+                    : method(...args);
+                }),
+          },
+        );
+        const { config, appContext } = yield* buildAppUnderTest({
+          realOrchestrationStack: true,
+          layers: { assistantInbox: { repository: repositoryProxy as never } },
+        });
+        const engineOption = Context.getOption(
+          appContext,
+          OrchestrationEngine.OrchestrationEngineService,
+        );
+        if (Option.isNone(engineOption)) {
+          return yield* Effect.die(new Error("Real orchestration engine missing"));
+        }
+        const engine = engineOption.value;
+        const sql = Context.get(appContext, SqlClient.SqlClient);
+        const auth = Context.get(appContext, EnvironmentAuth.EnvironmentAuth);
+        const exchanges = yield* makeInboxRepository.pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+        exchangeRepository.current = exchanges as never;
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("proposals-project"),
+          projectId: proposalProjectId,
+          title: "Proposals",
+          workspaceRoot: config.baseDir,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        const createThread = (
+          threadId: ThreadId,
+          runtimeMode: "approval-required" | "full-access",
+        ) =>
+          engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`proposals-thread-${threadId}`),
+            threadId,
+            projectId: proposalProjectId,
+            title: "Proposals",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode,
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          });
+        yield* createThread(proposalThreadId, options?.runtimeMode ?? "approval-required");
+
+        const wsUrlFor = (accessToken: string) =>
+          Effect.gen(function* () {
+            const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+              headers: { authorization: `Bearer ${accessToken}` },
+            });
+            const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(
+              ticketResponse,
+            );
+            return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+          });
+        const proposerUrl = (label: string) =>
+          Effect.gen(function* () {
+            const link = yield* auth.issuePairingCredential({
+              scopes: ["orchestration:read", "orchestration:propose"],
+              label,
+            });
+            const token = yield* exchangeAccessToken(link.credential, {
+              scope: "orchestration:read orchestration:propose",
+              // A client_label from the connecting device must not rename its session.
+              clientMetadata: { label: "Owner's MacBook" },
+            });
+            assert.equal(token.response.status, 200);
+            return yield* wsUrlFor(token.body.access_token ?? "");
+          });
+        const operatorUrl = (restricted = false) =>
+          Effect.gen(function* () {
+            const credential = restricted
+              ? (yield* auth.issuePairingCredential()).credential
+              : defaultDesktopBootstrapToken;
+            const token = yield* exchangeAccessToken(credential, {
+              scope: "orchestration:read orchestration:operate",
+            });
+            assert.equal(token.response.status, 200);
+            return yield* wsUrlFor(token.body.access_token ?? "");
+          });
+        const countEvents = (needle?: string) =>
+          Effect.map(
+            needle === undefined
+              ? sql<{
+                  readonly count: number;
+                }>`SELECT COUNT(*) AS "count" FROM orchestration_events`
+              : sql<{
+                  readonly count: number;
+                }>`SELECT COUNT(*) AS "count" FROM orchestration_events WHERE payload_json LIKE ${`%${needle}%`} OR metadata_json LIKE ${`%${needle}%`}`,
+            (rows) => Number(rows[0]?.count ?? -1),
+          );
+        const proposalTextInProjections = (needle: string) =>
+          Effect.gen(function* () {
+            const tables = yield* sql<{ readonly name: string }>`
+              SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT IN ('thread_proposals') AND name NOT LIKE 'sqlite_%'
+            `;
+            let found = 0;
+            for (const table of tables) {
+              const columns = yield* sql.unsafe<{ readonly name: string; readonly type: string }>(
+                `PRAGMA table_info("${table.name}")`,
+              );
+              for (const column of columns) {
+                const rows = yield* sql.unsafe<{ readonly count: number }>(
+                  `SELECT COUNT(*) AS "count" FROM "${table.name}" WHERE CAST("${column.name}" AS TEXT) LIKE '%${needle}%'`,
+                );
+                found += Number(rows[0]?.count ?? 0);
+              }
+            }
+            return found;
+          });
+        const proposals = Context.get(appContext, ThreadProposals.ThreadProposals);
+        const sessionIdOf = (label: string) =>
+          auth.listSessions().pipe(
+            Effect.map((sessions) => {
+              const found = sessions.find((session) => session.client.label === label);
+              if (found === undefined) throw new Error(`no session named ${label}`);
+              return found.sessionId;
+            }),
+          );
+        /** An inbox exchange with a final reply (number 4) that no one has read. */
+        const seedReply = (exchangeId: string, threadId: ThreadId = proposalThreadId) =>
+          Effect.gen(function* () {
+            const reserved = yield* exchanges.reserve({
+              id: exchangeId,
+              accountKey: `connector:account-${exchangeId}`,
+              generation: 1,
+              threadId,
+            });
+            if (reserved === undefined) return yield* Effect.die("exchange not reserved");
+            yield* exchanges.update({ ...reserved, status: "replied", last_reply_n: 4 });
+            const offered = yield* proposals.offerAssistant({
+              threadId,
+              exchangeId,
+              accountKey: `connector:account-${exchangeId}`,
+              replyN: 4,
+              accountLabel: "Home assistant",
+            });
+            if (offered._tag !== "created") return yield* Effect.die("card not raised");
+            return offered.proposal;
+          });
+        return {
+          engine,
+          sql,
+          auth,
+          proposals,
+          exchanges,
+          seedReply,
+          sessionIdOf,
+          createThread,
+          proposerUrl,
+          operatorUrl,
+          countEvents,
+          proposalTextInProjections,
+          config,
+        };
+      });
+
+    it.effect(
+      "keeps a proposal out of every orchestration table until an operator approves it",
+      () =>
+        Effect.gen(function* () {
+          const fx = yield* setupProposals();
+          const proposer = yield* fx.proposerUrl("Kitchen iPad");
+          const operator = yield* fx.operatorUrl();
+          const eventsBefore = yield* fx.countEvents();
+
+          const submitted = yield* Effect.scoped(
+            withWsRpcClient(proposer, (client) =>
+              Effect.gen(function* () {
+                const proposal = yield* client[WS_METHODS.threadProposalSubmit]({
+                  threadId: proposalThreadId,
+                  text: `Please run ${PROPOSAL_MARKER}`,
+                });
+                // A propose session reaches no operate-scope RPC.
+                const resolve = yield* client[WS_METHODS.threadProposalResolve]({
+                  threadId: proposalThreadId,
+                  proposalId: proposal.proposalId,
+                  decision: "accept",
+                  expectedRuntimeMode: "approval-required",
+                  expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                }).pipe(Effect.flip);
+                assert.equal(resolve._tag, "EnvironmentAuthorizationError");
+                const dispatch = yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+                  type: "thread.turn.start",
+                  commandId: CommandId.make("proposer-direct"),
+                  threadId: proposalThreadId,
+                  message: {
+                    messageId: MessageId.make("proposer-direct-message"),
+                    role: "user",
+                    text: "direct",
+                    attachments: [],
+                  },
+                  runtimeMode: "approval-required",
+                  interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                }).pipe(Effect.flip);
+                assert.equal(dispatch._tag, "EnvironmentAuthorizationError");
+                const settings = yield* client[WS_METHODS.serverUpdateSettings]({
+                  patch: {},
+                } as never).pipe(Effect.flip);
+                assert.equal(settings._tag, "EnvironmentAuthorizationError");
+                return proposal;
+              }),
+            ),
+          );
+          assert.equal(submitted.status, "pending");
+          assert.equal(submitted.submittedByLabel, "Kitchen iPad");
+          assert.isTrue(submitted.mine);
+
+          // Nothing was written anywhere the agent or a projection reads.
+          assert.equal(yield* fx.countEvents(), eventsBefore);
+          assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+          assert.equal(yield* fx.proposalTextInProjections(PROPOSAL_MARKER), 0);
+
+          const accepted = yield* Effect.scoped(
+            withWsRpcClient(operator, (client) =>
+              Effect.gen(function* () {
+                const done = yield* client[WS_METHODS.threadProposalResolve]({
+                  threadId: proposalThreadId,
+                  proposalId: submitted.proposalId,
+                  decision: "accept",
+                  expectedRuntimeMode: "approval-required",
+                  expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                });
+                const again = yield* client[WS_METHODS.threadProposalResolve]({
+                  threadId: proposalThreadId,
+                  proposalId: submitted.proposalId,
+                  decision: "accept",
+                  expectedRuntimeMode: "approval-required",
+                  expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                }).pipe(Effect.flip);
+                assert.equal(again._tag, "ThreadProposalError");
+                if (again._tag === "ThreadProposalError") {
+                  assert.equal(again.reason, "already_resolved");
+                }
+                return done;
+              }),
+            ),
+          );
+          assert.equal(accepted.status, "accepted");
+          // Exactly one turn start carries the text, as the proposer's own user message.
+          assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 1);
+          const turnStarts = yield* fx.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS "count" FROM orchestration_events
+            WHERE event_type = 'thread.turn-start-requested'
+              AND command_id LIKE ${`proposal:${submitted.proposalId}:%`}
+          `;
+          assert.equal(Number(turnStarts[0]?.count), 1);
+        }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("leaves a proposal pending when approval is refused", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const proposer = yield* fx.proposerUrl("Kitchen iPad");
+        const operator = yield* fx.operatorUrl();
+        const restricted = yield* fx.operatorUrl(true);
+        const proposal = yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({
+              threadId: proposalThreadId,
+              text: "Do the thing",
+            }),
+          ),
+        );
+        const accept = (url: string, runtimeMode: "approval-required" | "full-access") =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              client[WS_METHODS.threadProposalResolve]({
+                threadId: proposalThreadId,
+                proposalId: proposal.proposalId,
+                decision: "accept",
+                expectedRuntimeMode: runtimeMode,
+                expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              }).pipe(Effect.flip),
+            ),
+          );
+        const reasonOf = (error: { readonly _tag: string }) =>
+          "reason" in error ? String(error.reason) : error._tag;
+        const eventsBefore = yield* fx.countEvents();
+
+        // The thread's mode is not what the approver was shown.
+        assert.equal(reasonOf(yield* accept(operator, "approval-required")), "mode_changed");
+        // A restricted session may not approve into a full-access thread.
+        assert.equal(reasonOf(yield* accept(restricted, "full-access")), "ceiling");
+        assert.equal(yield* fx.countEvents(), eventsBefore);
+
+        // Another thread: archive it, and the proposal against it can no longer be approved.
+        const otherThreadId = ThreadId.make("thread-proposals-archived");
+        yield* fx.createThread(otherThreadId, "approval-required");
+        const other = yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({ threadId: otherThreadId, text: "Later" }),
+          ),
+        );
+        yield* fx.engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("proposals-archive"),
+          threadId: otherThreadId,
+        });
+        const archived = yield* Effect.scoped(
+          withWsRpcClient(operator, (client) =>
+            client[WS_METHODS.threadProposalResolve]({
+              threadId: otherThreadId,
+              proposalId: other.proposalId,
+              decision: "accept",
+              expectedRuntimeMode: "approval-required",
+              expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            }).pipe(Effect.flip),
+          ),
+        );
+        assert.equal(reasonOf(archived), "thread_unavailable");
+        const resubmit = yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({ threadId: otherThreadId, text: "More" }).pipe(
+              Effect.flip,
+            ),
+          ),
+        );
+        assert.equal(reasonOf(resubmit), "thread_unavailable");
+
+        // A thread with a turn already queued is busy: the suggestion waits.
+        yield* fx.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("proposals-busy-turn"),
+          threadId: proposalThreadId,
+          message: {
+            messageId: MessageId.make("proposals-busy-message"),
+            role: "user",
+            text: "already running",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        assert.equal(reasonOf(yield* accept(operator, "full-access")), "thread_busy");
+
+        // Both proposals are still pending, and the operator can still reject one.
+        const rejected = yield* Effect.scoped(
+          withWsRpcClient(operator, (client) =>
+            Effect.gen(function* () {
+              const done = yield* client[WS_METHODS.threadProposalResolve]({
+                threadId: proposalThreadId,
+                proposalId: proposal.proposalId,
+                decision: "reject",
+                expectedRuntimeMode: "full-access",
+                expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              });
+              return done;
+            }),
+          ),
+        );
+        assert.equal(rejected.status, "rejected");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("refuses proposal text a person could not read, and stores nothing for it", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const proposer = yield* fx.proposerUrl("Kitchen iPad");
+        yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            Effect.gen(function* () {
+              for (const text of ["\u{E0041}hidden", "/exit", "!rm -rf", "", "x".repeat(4001)]) {
+                const error = yield* client[WS_METHODS.threadProposalSubmit]({
+                  threadId: proposalThreadId,
+                  text,
+                }).pipe(Effect.flip);
+                assert.equal(error._tag, "ThreadProposalError");
+                if (error._tag === "ThreadProposalError") {
+                  assert.equal(error.reason, "invalid_text");
+                }
+              }
+              const snapshot = yield* client[WS_METHODS.subscribeThreadProposals]({}).pipe(
+                Stream.take(1),
+                Stream.runCollect,
+              );
+              const first = Array.from(snapshot)[0];
+              assert.equal(first?.type, "snapshot");
+              if (first?.type === "snapshot") assert.equal(first.proposals.length, 0);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    const accepting = (
+      url: string,
+      proposalId: ThreadProposalId,
+      runtimeMode: "approval-required" | "full-access" = "approval-required",
+      expectedReplyN?: number,
+    ) =>
+      Effect.scoped(
+        withWsRpcClient(url, (client) =>
+          client[WS_METHODS.threadProposalResolve]({
+            threadId: proposalThreadId,
+            proposalId,
+            decision: "accept",
+            expectedRuntimeMode: runtimeMode,
+            expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            ...(expectedReplyN === undefined ? {} : { expectedReplyN }),
+          }),
+        ),
+      );
+    const proposalReason = (error: { readonly _tag: string }) =>
+      "reason" in error ? String(error.reason) : error._tag;
+
+    it.effect("keeps the proposal: namespace to the server's own approval", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const operator = yield* fx.operatorUrl();
+        const eventsBefore = yield* fx.countEvents();
+        const turnStart = (commandId: string, messageId: string) => ({
+          type: "thread.turn.start" as const,
+          commandId: CommandId.make(commandId),
+          threadId: proposalThreadId,
+          message: {
+            messageId: MessageId.make(messageId),
+            role: "user" as const,
+            text: "hi",
+            attachments: [],
+          },
+          runtimeMode: "approval-required" as const,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* Effect.scoped(
+          withWsRpcClient(operator, (client) =>
+            Effect.gen(function* () {
+              for (const command of [
+                turnStart("proposal:forged", "ordinary-message"),
+                turnStart("ordinary-command", "proposal:forged"),
+              ]) {
+                const error = yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand](command).pipe(
+                  Effect.flip,
+                );
+                assert.equal(error._tag, "OrchestrationDispatchCommandError");
+              }
+            }),
+          ),
+        );
+        // The HTTP dispatch API holds the same line.
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        for (const command of [
+          turnStart("proposal:forged-http", "ordinary-http-message"),
+          turnStart("ordinary-http-command", "proposal:forged-http"),
+        ]) {
+          const response = yield* HttpClient.post("/api/orchestration/dispatch", {
+            headers: { cookie: ownerCookie },
+            body: yield* HttpBody.json(command),
+          });
+          assert.equal(response.status, 400);
+        }
+        assert.equal(yield* fx.countEvents(), eventsBefore);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("approves a proposal after the engine refused an earlier start, and only once", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const proposer = yield* fx.proposerUrl("Kitchen iPad");
+        const operator = yield* fx.operatorUrl();
+        const proposal = yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({
+              threadId: proposalThreadId,
+              text: `Please run ${PROPOSAL_MARKER}`,
+            }),
+          ),
+        );
+        const startFor = (attempt: string, runtimeMode: "approval-required" | "full-access") =>
+          fx.engine
+            .dispatch({
+              type: "thread.turn.start",
+              commandId: proposalCommandId(proposal.proposalId, attempt),
+              threadId: proposalThreadId,
+              message: {
+                messageId: proposalMessageId(proposal.proposalId),
+                role: "user",
+                text: `Please run ${PROPOSAL_MARKER}`,
+                attachments: [],
+              },
+              runtimeMode,
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            })
+            .pipe(Effect.flip);
+        // An earlier attempt the engine refused (the thread is not in full-access mode).
+        const refused = yield* startFor("earlier", "full-access");
+        assert.equal(refused._tag, "OrchestrationCommandInvariantError");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+
+        // The refusal does not strand the proposal: it is still pending and approves.
+        const accepted = yield* accepting(operator, proposal.proposalId);
+        assert.equal(accepted.status, "accepted");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 1);
+
+        // A second start for the same proposal that skips the claim is refused by the engine.
+        const again = yield* startFor("again", "approval-required");
+        assert.equal(again._tag, "OrchestrationCommandInvariantError");
+        if (again._tag === "OrchestrationCommandInvariantError") {
+          assert.equal(again.detail, PROPOSAL_ALREADY_STARTED_DETAIL);
+        }
+        const turnStarts = yield* fx.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM orchestration_events
+          WHERE event_type = 'thread.turn-start-requested'
+            AND payload_json LIKE ${`%${proposalMessageId(proposal.proposalId)}%`}
+        `;
+        assert.equal(Number(turnStarts[0]?.count), 1);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("returns a claimed proposal to pending when the start fails, then approves it", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const proposer = yield* fx.proposerUrl("Kitchen iPad");
+        const operator = yield* fx.operatorUrl();
+        const proposal = yield* Effect.scoped(
+          withWsRpcClient(proposer, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({
+              threadId: proposalThreadId,
+              text: `Please run ${PROPOSAL_MARKER}`,
+            }),
+          ),
+        );
+        // The store refuses to record the start, as a failing disk would.
+        yield* fx.sql.unsafe(
+          `CREATE TRIGGER refuse_proposal_start BEFORE INSERT ON orchestration_events
+           WHEN NEW.command_id LIKE 'proposal:%'
+           BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+        );
+        const error = yield* accepting(operator, proposal.proposalId).pipe(Effect.flip);
+        assert.equal(proposalReason(error), "dispatch_failed");
+        const stored = yield* fx.proposals.get(proposal.proposalId);
+        assert.equal(Option.getOrUndefined(stored)?.status, "pending");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+
+        // The failed attempt used up its own command id only; the proposal approves later.
+        yield* fx.sql.unsafe("DROP TRIGGER refuse_proposal_start");
+        assert.equal((yield* accepting(operator, proposal.proposalId)).status, "accepted");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 1);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("withdraws instead of approving a suggestion from a revoked or expired device", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const operator = yield* fx.operatorUrl();
+        const submitFrom = (label: string) =>
+          fx.proposerUrl(label).pipe(
+            Effect.flatMap((url) =>
+              Effect.scoped(
+                withWsRpcClient(url, (client) =>
+                  client[WS_METHODS.threadProposalSubmit]({
+                    threadId: proposalThreadId,
+                    text: `From ${label}`,
+                  }),
+                ),
+              ),
+            ),
+          );
+        const revoked = yield* submitFrom("Revoked phone");
+        const expired = yield* submitFrom("Expired tablet");
+        const live = yield* submitFrom("Live laptop");
+
+        assert.isTrue(yield* fx.auth.revokeSession(yield* fx.sessionIdOf("Revoked phone")));
+        // The test clock reads 1970, so an expiry before it is in the past.
+        const expiredSessionId = yield* fx.sessionIdOf("Expired tablet");
+        yield* fx.sql`
+          UPDATE auth_sessions SET expires_at = '1960-01-01T00:00:00.000Z'
+          WHERE session_id = ${expiredSessionId}
+        `;
+
+        // The list the operator is offered no longer contains them.
+        const offered = yield* Effect.scoped(
+          withWsRpcClient(operator, (client) =>
+            client[WS_METHODS.subscribeThreadProposals]({}).pipe(Stream.take(1), Stream.runCollect),
+          ),
+        );
+        const first = Array.from(offered)[0];
+        assert.equal(first?.type, "snapshot");
+        if (first?.type === "snapshot") {
+          assert.deepEqual(
+            first.proposals.map((entry) => entry.proposalId),
+            [live.proposalId],
+          );
+        }
+
+        for (const proposal of [revoked, expired]) {
+          const error = yield* accepting(operator, proposal.proposalId).pipe(Effect.flip);
+          assert.equal(proposalReason(error), "submitter_revoked");
+          const stored = yield* fx.proposals.get(proposal.proposalId);
+          assert.equal(Option.getOrUndefined(stored)?.status, "withdrawn");
+        }
+        assert.equal(yield* fx.countEvents("From "), 0);
+        assert.equal((yield* accepting(operator, live.proposalId)).status, "accepted");
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("withdraws a suggestion whose device is revoked after approval claimed it", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const operator = yield* fx.operatorUrl();
+        const proposal = yield* fx.proposerUrl("Racing phone").pipe(
+          Effect.flatMap((url) =>
+            Effect.scoped(
+              withWsRpcClient(url, (client) =>
+                client[WS_METHODS.threadProposalSubmit]({
+                  threadId: proposalThreadId,
+                  text: `Please run ${PROPOSAL_MARKER}`,
+                }),
+              ),
+            ),
+          ),
+        );
+        // The device expires at the moment the claim lands: after the check that came first and
+        // before anything is dispatched, which is the window a sweep of pending rows cannot see.
+        const sessionId = yield* fx.sessionIdOf("Racing phone");
+        yield* fx.sql.unsafe(
+          `CREATE TRIGGER expire_on_claim BEFORE UPDATE ON thread_proposals
+           WHEN NEW.status = 'accepting'
+           BEGIN
+             UPDATE auth_sessions SET expires_at = '1960-01-01T00:00:00.000Z'
+             WHERE session_id = '${sessionId}';
+           END`,
+        );
+        const error = yield* accepting(operator, proposal.proposalId).pipe(Effect.flip);
+        assert.equal(proposalReason(error), "submitter_revoked");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+        const stored = yield* fx.proposals.get(proposal.proposalId);
+        assert.equal(Option.getOrUndefined(stored)?.status, "withdrawn");
+        assert.deepEqual(yield* fx.proposals.listPending, []);
+        assert.deepEqual(yield* fx.proposals.listAccepting, []);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("refuses to approve stored text that today's rules do not allow", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const operator = yield* fx.operatorUrl();
+        const proposal = yield* fx.proposerUrl("Old phone").pipe(
+          Effect.flatMap((url) =>
+            Effect.scoped(
+              withWsRpcClient(url, (client) =>
+                client[WS_METHODS.threadProposalSubmit]({
+                  threadId: proposalThreadId,
+                  text: `Please run ${PROPOSAL_MARKER}`,
+                }),
+              ),
+            ),
+          ),
+        );
+        // A row stored before a rule existed: the text names a skill.
+        yield* fx.sql.unsafe(
+          `UPDATE thread_proposals SET text = 'run ($deploy) ${PROPOSAL_MARKER}'
+           WHERE proposal_id = '${proposal.proposalId}'`,
+        );
+        const error = yield* accepting(operator, proposal.proposalId).pipe(Effect.flip);
+        assert.equal(proposalReason(error), "invalid_text");
+        assert.equal(yield* fx.countEvents(PROPOSAL_MARKER), 0);
+        const stored = yield* fx.proposals.get(proposal.proposalId);
+        assert.equal(Option.getOrUndefined(stored)?.status, "pending");
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("lets only the proposing device withdraw its own proposal", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals();
+        const first = yield* fx.proposerUrl("Kitchen iPad");
+        const second = yield* fx.proposerUrl("Guest phone");
+        const proposal = yield* Effect.scoped(
+          withWsRpcClient(first, (client) =>
+            client[WS_METHODS.threadProposalSubmit]({ threadId: proposalThreadId, text: "Mine" }),
+          ),
+        );
+        const stranger = yield* Effect.scoped(
+          withWsRpcClient(second, (client) =>
+            Effect.gen(function* () {
+              const error = yield* client[WS_METHODS.threadProposalWithdraw]({
+                proposalId: proposal.proposalId,
+              }).pipe(Effect.flip);
+              assert.equal(error._tag, "ThreadProposalError");
+              const seen = yield* client[WS_METHODS.subscribeThreadProposals]({}).pipe(
+                Stream.take(1),
+                Stream.runCollect,
+              );
+              const snapshot = Array.from(seen)[0];
+              return snapshot?.type === "snapshot" ? snapshot.proposals[0]?.mine : undefined;
+            }),
+          ),
+        );
+        assert.equal(stranger, false);
+        yield* Effect.scoped(
+          withWsRpcClient(first, (client) =>
+            client[WS_METHODS.threadProposalWithdraw]({ proposalId: proposal.proposalId }),
+          ),
+        );
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    const assistantWakeTurns = (fx: Effect.Success<ReturnType<typeof setupProposals>>) =>
+      fx.sql<{ readonly command_id: string; readonly payload_json: string }>`
+        SELECT command_id, payload_json FROM orchestration_events
+        WHERE event_type = 'thread.message-sent' AND payload_json LIKE '%server:assistant:wake:%'
+      `;
+
+    it.effect(
+      "an operator's approval of an assistant card starts the fixed wake-up turn once",
+      () =>
+        Effect.gen(function* () {
+          const fx = yield* setupProposals({ runtimeMode: "full-access" });
+          const operator = yield* fx.operatorUrl();
+          const card = yield* fx.seedReply("exchange-approve");
+
+          const attempts = yield* Effect.all(
+            [
+              Effect.result(accepting(operator, card.proposalId, "full-access", 4)),
+              Effect.result(accepting(operator, card.proposalId, "full-access", 4)),
+            ],
+            { concurrency: 2 },
+          );
+          assert.equal(attempts.filter((attempt) => attempt._tag === "Success").length, 1);
+
+          const turns = yield* assistantWakeTurns(fx);
+          assert.equal(turns.length, 1);
+          assert.include(turns[0]?.command_id ?? "", "server:assistant:wake-approved-command:");
+          // The turn carries the fixed text; the assistant's reply is read through the inbox tool.
+          const payload = decodeTestJson(turns[0]?.payload_json ?? "{}") as {
+            readonly text?: string;
+          };
+          assert.equal(payload.text, wakePrompt("exchange-approve"));
+          const exchange = yield* fx.exchanges.load("exchange-approve");
+          assert.equal(exchange?.woken_n, 4);
+          const stored = Option.getOrThrow(yield* fx.proposals.get(card.proposalId));
+          assert.equal(stored.status, "accepted");
+          assert.equal(stored.text, "");
+        }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("leaves an assistant card waiting when the thread's mode moved or it is busy", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const operator = yield* fx.operatorUrl();
+        const card = yield* fx.seedReply("exchange-refused");
+
+        const modeChanged = yield* accepting(
+          operator,
+          card.proposalId,
+          "approval-required",
+          4,
+        ).pipe(Effect.flip);
+        assert.equal(proposalReason(modeChanged), "mode_changed");
+
+        yield* fx.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("assistant-busy-turn"),
+          threadId: proposalThreadId,
+          message: {
+            messageId: MessageId.make("assistant-busy-message"),
+            role: "user",
+            text: "already running",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        const busy = yield* accepting(operator, card.proposalId, "full-access", 4).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(busy), "thread_busy");
+
+        assert.equal(Option.getOrThrow(yield* fx.proposals.get(card.proposalId)).status, "pending");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+        // The refused attempts left no wake record that would block a later one.
+        assert.isNull((yield* fx.exchanges.load("exchange-refused"))?.wake_message_id);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("refuses to approve an assistant card without the reply number it showed", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const operator = yield* fx.operatorUrl();
+        const card = yield* fx.seedReply("exchange-unbound");
+        const error = yield* accepting(operator, card.proposalId, "full-access").pipe(Effect.flip);
+        assert.equal(proposalReason(error), "reply_changed");
+        const wrong = yield* accepting(operator, card.proposalId, "full-access", 3).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(wrong), "reply_changed");
+        assert.equal(Option.getOrThrow(yield* fx.proposals.get(card.proposalId)).status, "pending");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+        assert.isNull((yield* fx.exchanges.load("exchange-unbound"))?.wake_message_id);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("refuses an approval of a reply that a newer one has replaced", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const operator = yield* fx.operatorUrl();
+        const card = yield* fx.seedReply("exchange-newer");
+        // A second reply arrives after the card was shown and before the approval lands.
+        const row = yield* fx.exchanges.load("exchange-newer");
+        yield* fx.exchanges.update({ ...row!, last_reply_n: 6 });
+        const error = yield* accepting(operator, card.proposalId, "full-access", 4).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(error), "reply_changed");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+        const stored = Option.getOrThrow(yield* fx.proposals.get(card.proposalId));
+        assert.equal(stored.status, "pending");
+        assert.equal(stored.replyN, 6);
+        assert.isNull((yield* fx.exchanges.load("exchange-newer"))?.wake_message_id);
+        // Approving the card as it now stands starts the turn for the newer reply.
+        assert.equal(
+          (yield* accepting(operator, card.proposalId, "full-access", 6)).status,
+          "accepted",
+        );
+        assert.equal((yield* fx.exchanges.load("exchange-newer"))?.woken_n, 6);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("a restricted session cannot approve an assistant card above its ceiling", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const restricted = yield* fx.operatorUrl(true);
+        const card = yield* fx.seedReply("exchange-ceiling");
+        const error = yield* accepting(restricted, card.proposalId, "full-access", 4).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(error), "ceiling");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+        assert.equal(Option.getOrThrow(yield* fx.proposals.get(card.proposalId)).status, "pending");
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("withdraws an assistant card whose reply was read or whose exchange ended", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const operator = yield* fx.operatorUrl();
+
+        const read = yield* fx.seedReply("exchange-read");
+        const readRow = yield* fx.exchanges.load("exchange-read");
+        yield* fx.exchanges.update({ ...readRow!, delivered_n: 4 });
+        const readError = yield* accepting(operator, read.proposalId, "full-access", 4).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(readError), "assistant_unavailable");
+        assert.equal(
+          Option.getOrThrow(yield* fx.proposals.get(read.proposalId)).status,
+          "withdrawn",
+        );
+
+        const ended = yield* fx.seedReply("exchange-ended");
+        yield* fx.exchanges.finish("exchange-ended", "orphaned");
+        const endedError = yield* accepting(operator, ended.proposalId, "full-access", 4).pipe(
+          Effect.flip,
+        );
+        assert.equal(proposalReason(endedError), "assistant_unavailable");
+        assert.equal(
+          Option.getOrThrow(yield* fx.proposals.get(ended.proposalId)).status,
+          "withdrawn",
+        );
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("rejecting an assistant card settles that reply and starts nothing", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const operator = yield* fx.operatorUrl();
+        const card = yield* fx.seedReply("exchange-reject");
+        const rejected = yield* Effect.scoped(
+          withWsRpcClient(operator, (client) =>
+            client[WS_METHODS.threadProposalResolve]({
+              threadId: proposalThreadId,
+              proposalId: card.proposalId,
+              decision: "reject",
+              expectedRuntimeMode: "full-access",
+              expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            }),
+          ),
+        );
+        assert.equal(rejected.status, "rejected");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+        const exchange = yield* fx.exchanges.load("exchange-reject");
+        assert.include(exchange, { status: "replied", woken_n: 4, delivered_n: 0 });
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+
+    it.effect("shows an assistant card only to a session that may operate", () =>
+      Effect.gen(function* () {
+        const fx = yield* setupProposals({ runtimeMode: "full-access" });
+        const card = yield* fx.seedReply("exchange-visible");
+        // A ticket is single-use and short-lived, so each URL is made where it is used.
+        const readerUrl = Effect.gen(function* () {
+          const readToken = yield* exchangeAccessToken(defaultDesktopBootstrapToken, {
+            scope: "orchestration:read",
+          });
+          const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization: `Bearer ${readToken.body.access_token ?? ""}` },
+          });
+          const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(ticketResponse);
+          return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+        });
+
+        // The snapshot, then the next change the session is sent after `change` ran.
+        const watch = <E>(url: string, change: Effect.Effect<unknown, E>) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              Effect.gen(function* () {
+                const queue = yield* Queue.unbounded<ThreadProposalEvent>();
+                const fiber = yield* client[WS_METHODS.subscribeThreadProposals]({}).pipe(
+                  Stream.runForEach((event) => Queue.offer(queue, event)),
+                  Effect.forkChild,
+                );
+                const snapshot = yield* Queue.take(queue);
+                yield* change;
+                const next = yield* Queue.take(queue);
+                yield* Fiber.interrupt(fiber);
+                return { snapshot, next };
+              }),
+            ),
+          );
+        const offerReply = (replyN: number) =>
+          fx.proposals.offerAssistant({
+            threadId: proposalThreadId,
+            exchangeId: "exchange-visible",
+            accountKey: "connector:account",
+            replyN,
+            accountLabel: "Home assistant",
+          });
+        const deviceSuggestion = fx.proposals.submit({
+          proposalId: ThreadProposalId.make("device-after-card"),
+          threadId: proposalThreadId,
+          text: "from a device",
+          sessionId: "some-session",
+          label: "Kitchen iPad",
+          pairedAt: "2026-01-01T00:00:00.000Z",
+        });
+
+        const forOperator = yield* watch(yield* fx.operatorUrl(), offerReply(6));
+        assert.equal(forOperator.snapshot.type, "snapshot");
+        if (forOperator.snapshot.type === "snapshot") {
+          assert.equal(forOperator.snapshot.proposals[0]?.source, "assistant");
+          assert.equal(
+            forOperator.snapshot.proposals[0]?.assistant?.exchangeId,
+            "exchange-visible",
+          );
+          assert.equal(forOperator.snapshot.proposals[0]?.text, "");
+        }
+        assert.equal(forOperator.next.type, "upserted");
+        if (forOperator.next.type === "upserted") {
+          assert.equal(forOperator.next.proposal.assistant?.replyN, 6);
+        }
+
+        // Neither a read-only nor a suggest-only session is told anything of it: not in the
+        // snapshot, and not by the change that follows; the next thing they see is the device
+        // suggestion made after it.
+        for (const urlOf of [readerUrl, fx.proposerUrl("Kitchen iPad")]) {
+          const seen = yield* watch(
+            yield* urlOf,
+            offerReply(8).pipe(Effect.andThen(deviceSuggestion)),
+          );
+          assert.equal(seen.snapshot.type, "snapshot");
+          if (seen.snapshot.type === "snapshot") assert.deepEqual(seen.snapshot.proposals, []);
+          assert.equal(seen.next.type, "upserted");
+          if (seen.next.type === "upserted") {
+            assert.equal(seen.next.proposal.source, "device");
+            assert.isUndefined(seen.next.proposal.assistant);
+          }
+          // Reset for the next session: the device row stays, the card is withdrawn then raised.
+          yield* fx.sql`DELETE FROM thread_proposals WHERE proposal_id = 'device-after-card'`;
+        }
+
+        // Neither may approve, reject or withdraw it.
+        const resolveAsReader = yield* Effect.scoped(
+          withWsRpcClient(yield* readerUrl, (client) =>
+            client[WS_METHODS.threadProposalResolve]({
+              threadId: proposalThreadId,
+              proposalId: card.proposalId,
+              decision: "accept",
+              expectedRuntimeMode: "full-access",
+              expectedInteractionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            }).pipe(Effect.flip),
+          ),
+        );
+        assert.equal(resolveAsReader._tag, "EnvironmentAuthorizationError");
+        const withdrawAsProposer = yield* Effect.scoped(
+          withWsRpcClient(yield* fx.proposerUrl("Second iPad"), (client) =>
+            client[WS_METHODS.threadProposalWithdraw]({ proposalId: card.proposalId }).pipe(
+              Effect.flip,
+            ),
+          ),
+        );
+        assert.equal(proposalReason(withdrawAsProposer), "not_found");
+        assert.equal(Option.getOrThrow(yield* fx.proposals.get(card.proposalId)).status, "pending");
+        assert.equal((yield* assistantWakeTurns(fx)).length, 0);
+      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
+    );
+  }
 
   it.effect("task result WS mutations run the real engine CAS flow on the shared store", () =>
     Effect.gen(function* () {

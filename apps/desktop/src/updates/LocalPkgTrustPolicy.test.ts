@@ -98,3 +98,58 @@ describe("LocalPkgTrustPolicy", () => {
     expect(String(thrown)).not.toContain(sensitive);
   });
 });
+
+describe("LocalPkgTrustPolicy signed-feed", () => {
+  const key = (digit: string) => digit.repeat(64);
+  const feedMarker = (keys: ReadonlyArray<string>) =>
+    `OOP_LOCAL_PKG_TRUST_V1:signed-feed:${keys.join(",")}`;
+
+  it("round trips one to three feed keys through the marker", () => {
+    for (const feedKeys of [[key("a")], [key("a"), key("b")], [key("a"), key("b"), key("c")]]) {
+      const policy: TrustPolicy = { mode: "signed-feed", feedKeys };
+      const encoded = encodeTrustPolicyMarker(policy);
+      expect(encoded).toBe(feedMarker(feedKeys));
+      expect(decodeTrustPolicyMarker(encoded)).toEqual(policy);
+      expect(resolveBuildTrustMarker(encoded)).toBe(encoded);
+    }
+  });
+
+  it("rejects zero, four, duplicate, uppercase, malformed and extra-field keys", () => {
+    for (const feedKeys of [
+      [],
+      [key("a"), key("b"), key("c"), key("d")],
+      [key("a"), key("a")],
+      [key("A")],
+      ["a".repeat(63)],
+      ["a".repeat(65)],
+      ["g".repeat(64)],
+    ]) {
+      expect(parseTrustPolicy({ mode: "signed-feed", feedKeys })).toBeUndefined();
+    }
+    expect(
+      parseTrustPolicy({ mode: "signed-feed", feedKeys: [key("a")], extra: true }),
+    ).toBeUndefined();
+    expect(parseTrustPolicy({ mode: "signed-feed" })).toBeUndefined();
+  });
+
+  it("decodes only canonical signed-feed markers", () => {
+    for (const invalid of [
+      feedMarker([]),
+      feedMarker([key("a"), ""]),
+      feedMarker([key("a"), key("a")]),
+      feedMarker([key("A")]),
+      `${feedMarker([key("a")])}:`,
+      `${feedMarker([key("a")])}:${key("b")}`,
+      `${feedMarker([key("a")])} `,
+      feedMarker([key("a")]).replace("signed-feed", "Signed-feed"),
+    ]) {
+      expect(decodeTrustPolicyMarker(invalid)).toBeUndefined();
+      expect(() => resolveBuildTrustMarker(invalid)).toThrow();
+    }
+  });
+
+  it("finds a signed-feed marker in source text", () => {
+    const candidate = feedMarker([key("a"), key("b")]);
+    expect(findTrustPolicyMarkers(`x ${candidate} y`)).toEqual([candidate]);
+  });
+});

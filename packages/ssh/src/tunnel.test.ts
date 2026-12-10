@@ -491,6 +491,95 @@ describe("ssh tunnel scripts", () => {
     }).pipe(Effect.provide(processLayer));
   });
 
+  it("adds --full-access to the remote pairing command only when asked", () => {
+    const target = { alias: "devbox", hostname: "devbox.example.com", username: null, port: null };
+    assert.include(
+      buildRemotePairingScript(target, ARCHIVE, { fullAccess: true }),
+      "--json --full-access",
+    );
+    assert.notInclude(
+      buildRemotePairingScript(target, ARCHIVE, { fullAccess: false }),
+      "--full-access",
+    );
+    assert.notInclude(buildRemotePairingScript(target, ARCHIVE), "--full-access");
+  });
+
+  const pairingRetryRun = (failure: string | null, fullAccess: boolean) => {
+    const target = {
+      alias: "devbox",
+      hostname: "devbox.example.com",
+      username: "julius",
+      port: 2222,
+    } as const;
+    const scripts: Array<string> = [];
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        const stream = command._tag === "StandardCommand" ? command.options.stdin : undefined;
+        const body =
+          stream !== undefined && typeof stream === "object" && "stream" in stream
+            ? yield* Stream.runCollect(stream.stream as Stream.Stream<Uint8Array>)
+            : [];
+        scripts.push(new TextDecoder().decode(Buffer.concat(Array.from(body))));
+        if (failure !== null && scripts.length === 1) {
+          return {
+            ...makeSuccessfulProcess(""),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(2)),
+            stderr: Stream.make(new TextEncoder().encode(failure)),
+          };
+        }
+        return makeSuccessfulProcess('{"credential":"CRED","scopes":[]}\n');
+      }),
+    );
+    const processLayer = Layer.merge(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    return Effect.gen(function* () {
+      const result = yield* issueRemotePairingToken(target, undefined, ARCHIVE, {
+        fullAccess,
+      }).pipe(Effect.result);
+      return { result, scripts };
+    }).pipe(Effect.provide(processLayer));
+  };
+
+  it.effect("passes --full-access to the remote command when fullAccess is true", () =>
+    Effect.gen(function* () {
+      const { result, scripts } = yield* pairingRetryRun(null, true);
+      assert.strictEqual(result._tag, "Success");
+      assert.strictEqual(scripts.length, 1);
+      assert.include(scripts[0]!, "--json --full-access");
+    }),
+  );
+
+  it.effect("omits --full-access when fullAccess is false", () =>
+    Effect.gen(function* () {
+      const { scripts } = yield* pairingRetryRun(null, false);
+      assert.strictEqual(scripts.length, 1);
+      assert.notInclude(scripts[0]!, "--full-access");
+    }),
+  );
+
+  it.effect("retries once without the flag when the remote does not know --full-access", () =>
+    Effect.gen(function* () {
+      const { result, scripts } = yield* pairingRetryRun(
+        "Unrecognized flag: --full-access\n",
+        true,
+      );
+      assert.strictEqual(result._tag, "Success");
+      assert.strictEqual(scripts.length, 2);
+      assert.include(scripts[0]!, "--full-access");
+      assert.notInclude(scripts[1]!, "--full-access");
+    }),
+  );
+
+  it.effect("does not retry other failures", () =>
+    Effect.gen(function* () {
+      const { result, scripts } = yield* pairingRetryRun("Permission denied (publickey).\n", true);
+      assert.strictEqual(result._tag, "Failure");
+      assert.strictEqual(scripts.length, 1);
+    }),
+  );
+
   it.effect.each(["trust", "decline"] as const)(
     "asks before trusting an unknown host key and the user chooses to %s",
     (choice) => {

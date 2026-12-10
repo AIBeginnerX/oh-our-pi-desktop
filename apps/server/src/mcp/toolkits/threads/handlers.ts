@@ -1,3 +1,4 @@
+import { startedByExternalText } from "../../../assistantInbox/externalTurn.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
@@ -23,6 +24,7 @@ import {
   THREAD_MESSAGE_BUSY_DETAIL,
   THREAD_MESSAGE_COMMAND_PREFIX,
 } from "../../../orchestration/decider.ts";
+import { encodeTitle } from "../../../orchestration/encodeTitle.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
@@ -32,7 +34,6 @@ import { ThreadsToolkit, ThreadsToolRejected } from "./tools.ts";
 
 // Stored in the same command as the user message, before the provider can run.
 const RECEIVED_MESSAGE_PREFIX = "server:threads:received:";
-const encodeTitle = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const encodeSuggestionKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 // A thread that just received an agent's message cannot send one. This also covers the turns the
 // server starts there afterwards (a crew follow-up, a goal or plan continuation), which would
@@ -70,6 +71,20 @@ const make = Effect.gen(function* () {
     counts.set(source.id, fresh);
     return Effect.succeed(fresh);
   };
+  const relayOrigin = Effect.fnUntraced(function* (
+    source: OrchestrationThreadShell,
+    turnId: TurnId,
+  ) {
+    const origin = yield* turns
+      .getByTurnId({ threadId: source.id, turnId })
+      .pipe(Effect.mapError(unavailable));
+    if (Option.isNone(origin)) return undefined;
+    if (startedByExternalText(origin.value.pendingMessageId))
+      return yield* reject(
+        "A turn started by an assistant room message or assistant reply cannot relay messages or tasks.",
+      );
+    return origin.value;
+  });
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const append = (threadId: ThreadId, activity: Omit<OrchestrationThreadActivity, "tone">) =>
     engine
@@ -168,11 +183,9 @@ ${body}`;
           }
 
           const count = yield* currentTurn(source);
-          const origin = yield* turns
-            .getByTurnId({ threadId: source.id, turnId: count.turnId })
-            .pipe(Effect.mapError(unavailable));
-          if (Option.isNone(origin)) return yield* reject("Could not verify the calling turn.");
-          if (origin.value.pendingMessageId?.startsWith(RECEIVED_MESSAGE_PREFIX)) {
+          const origin = yield* relayOrigin(source, count.turnId);
+          if (!origin) return yield* reject("Could not verify the calling turn.");
+          if (origin.pendingMessageId?.startsWith(RECEIVED_MESSAGE_PREFIX)) {
             return yield* reject(
               "A turn started by an agent's cross-thread message cannot send one.",
             );
@@ -294,6 +307,7 @@ ${body}`;
             );
           }
           const count = yield* currentTurn(source);
+          yield* relayOrigin(source, count.turnId);
           // Identical normalized requests within this turn reuse the durable command receipt.
           const suggestionId = NodeCrypto.createHash("sha256")
             .update(encodeSuggestionKey([source.id, count.turnId, title, prompt]))

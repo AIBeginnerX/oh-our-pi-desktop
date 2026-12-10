@@ -29,7 +29,7 @@ import {
 } from "../ui/menu";
 import { ProjectActionsList } from "./ProjectActionsList";
 import { useProjectScriptSettings } from "./useProjectScriptSettings";
-import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { SettingsRow, SettingsSection, useSettingsViewOnly } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
 
 /**
@@ -41,6 +41,7 @@ import { useSettingsScope } from "./SettingsScopeContext";
  */
 export function ProjectActionsSettings() {
   const { scope, targets, target } = useSettingsScope();
+  const viewOnly = useSettingsViewOnly();
   const { environments } = useEnvironments();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const representativeConfig = target
@@ -141,6 +142,10 @@ export function ProjectActionsSettings() {
     },
     [submit],
   );
+
+  // The server withholds the commands from a device that can only view, so the list would read
+  // as empty; there is nothing to show or change.
+  if (viewOnly) return null;
 
   return (
     <SettingsSection id="project-actions" title="Actions">

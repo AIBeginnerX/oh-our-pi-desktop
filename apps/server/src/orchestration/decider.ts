@@ -49,9 +49,20 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import {
+  ASSISTANT_WAKE_APPROVED_COMMAND_PREFIX,
   ASSISTANT_WAKE_COMMAND_PREFIX,
   ASSISTANT_WAKE_MESSAGE_PREFIX,
 } from "../assistantInbox/wakeIdentity.ts";
+import {
+  ASSISTANT_ROOM_COMMAND_PREFIX,
+  ASSISTANT_ROOM_MESSAGE_PREFIX,
+  roomAnchorFromMessageId,
+} from "../assistantRoom/identity.ts";
+import {
+  PROPOSAL_ALREADY_STARTED_DETAIL,
+  PROPOSAL_ID_PREFIX,
+  PROPOSAL_MODE_CHANGED_DETAIL,
+} from "../proposals/proposalIdentity.ts";
 import { projectEvent } from "./projector.ts";
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
@@ -1603,21 +1614,51 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           });
         }
       }
-      const assistantWake =
-        command.message.messageId.startsWith(ASSISTANT_WAKE_MESSAGE_PREFIX) &&
+      const wakeMessage = command.message.messageId.startsWith(ASSISTANT_WAKE_MESSAGE_PREFIX);
+      const automaticWake =
+        wakeMessage &&
         command.commandId === `${ASSISTANT_WAKE_COMMAND_PREFIX}${command.message.messageId}`;
-      if (assistantWake) {
+      // A person approved this wake-up on the thread's card, so the thread need not be
+      // approval-required; every other wake check holds.
+      const approvedWake =
+        wakeMessage &&
+        command.commandId ===
+          `${ASSISTANT_WAKE_APPROVED_COMMAND_PREFIX}${command.message.messageId}`;
+      const assistantWake = automaticWake || approvedWake;
+      const assistantRoom =
+        command.message.messageId.startsWith(ASSISTANT_ROOM_MESSAGE_PREFIX) &&
+        command.commandId === `${ASSISTANT_ROOM_COMMAND_PREFIX}${command.message.messageId}`;
+      if (assistantRoom) {
+        const anchor = yield* requireThread({
+          readModel,
+          command,
+          threadId: roomAnchorFromMessageId(command.message.messageId),
+        });
+        if (
+          targetThread.projectId !== anchor.projectId ||
+          command.runtimeMode !== targetThread.runtimeMode ||
+          command.interactionMode !== targetThread.interactionMode
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "The assistant room target changed before sending.",
+          });
+        }
+      }
+      if (assistantWake || assistantRoom) {
         yield* requireThreadNotArchived({ readModel, command, threadId: command.threadId });
       }
       // Recheck after the reactor or MCP handler's durable pending-turn lookup.
       if (
         (assistantWake ||
+          assistantRoom ||
           command.commandId === `${THREAD_MESSAGE_COMMAND_PREFIX}${command.message.messageId}`) &&
         (isThreadRunning(targetThread) ||
           openRequests(targetThread).size > 0 ||
           hasQueuedTurnStartForThread(targetThread, yield* nowIso) ||
           (assistantWake &&
             (isCrewMemberThread(targetThread) ||
+              (automaticWake && command.runtimeMode !== "approval-required") ||
               command.runtimeMode !== targetThread.runtimeMode ||
               command.interactionMode !== targetThread.interactionMode)))
       ) {
@@ -1625,6 +1666,36 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           commandType: command.type,
           detail: THREAD_MESSAGE_BUSY_DETAIL,
         });
+      }
+      // A "view and suggest" proposal approved by the owner: its message exists at most once,
+      // and the thread must still be idle and in the modes the owner approved, whatever the
+      // approval path checked before dispatching.
+      if (command.message.messageId.startsWith(PROPOSAL_ID_PREFIX)) {
+        if (targetThread.messages.some((message) => message.id === command.message.messageId)) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: PROPOSAL_ALREADY_STARTED_DETAIL,
+          });
+        }
+        if (
+          isThreadRunning(targetThread) ||
+          openRequests(targetThread).size > 0 ||
+          hasQueuedTurnStartForThread(targetThread, yield* nowIso)
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: THREAD_MESSAGE_BUSY_DETAIL,
+          });
+        }
+        if (
+          command.runtimeMode !== targetThread.runtimeMode ||
+          command.interactionMode !== targetThread.interactionMode
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: PROPOSAL_MODE_CHANGED_DETAIL,
+          });
+        }
       }
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan

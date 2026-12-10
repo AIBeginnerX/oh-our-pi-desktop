@@ -8,6 +8,7 @@ import {
   ProjectIconOverride,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  LEGACY_RUNTIME_MODE,
   type ChatImageAttachment,
   ClientOrchestrationCommand,
   ModelSelection,
@@ -263,7 +264,8 @@ it.effect("decodes thread.turn.start defaults for provider and runtime mode", ()
       createdAt: "2026-01-01T00:00:00.000Z",
     });
     assert.strictEqual(parsed.modelSelection, undefined);
-    assert.strictEqual(parsed.runtimeMode, DEFAULT_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, LEGACY_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, "full-access");
     assert.strictEqual(parsed.interactionMode, DEFAULT_PROVIDER_INTERACTION_MODE);
   }),
 );
@@ -588,7 +590,8 @@ it.effect("decodes thread.created runtime mode for historical events", () =>
       updatedAt: "2026-01-01T00:00:00.000Z",
     });
 
-    assert.strictEqual(parsed.runtimeMode, DEFAULT_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, LEGACY_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, "full-access");
     assert.strictEqual(parsed.modelSelection.instanceId, "codex");
   }),
 );
@@ -1293,7 +1296,8 @@ it.effect(
         createdAt: "2026-01-01T00:00:00.000Z",
       });
       assert.strictEqual(parsed.modelSelection, undefined);
-      assert.strictEqual(parsed.runtimeMode, DEFAULT_RUNTIME_MODE);
+      assert.strictEqual(parsed.runtimeMode, LEGACY_RUNTIME_MODE);
+      assert.strictEqual(parsed.runtimeMode, "full-access");
       assert.strictEqual(parsed.interactionMode, DEFAULT_PROVIDER_INTERACTION_MODE);
       assert.strictEqual(parsed.sourceProposedPlan, undefined);
     }),
@@ -1362,7 +1366,8 @@ it.effect("decodes orchestration session runtime mode defaults", () =>
       lastError: null,
       updatedAt: "2026-01-01T00:00:00.000Z",
     });
-    assert.strictEqual(parsed.runtimeMode, DEFAULT_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, LEGACY_RUNTIME_MODE);
+    assert.strictEqual(parsed.runtimeMode, "full-access");
   }),
 );
 
@@ -1688,3 +1693,8 @@ it.effect("encodes compatible icons inside snapshots and client commands", () =>
     assert.deepEqual(yield* decodeNightlyIcon(command.projectIcon), fallback);
   }),
 );
+
+it("keeps the new-thread default restrictive while old records keep their meaning", () => {
+  assert.strictEqual(DEFAULT_RUNTIME_MODE, "auto");
+  assert.strictEqual(LEGACY_RUNTIME_MODE, "full-access");
+});

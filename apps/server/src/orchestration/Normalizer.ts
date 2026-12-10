@@ -20,6 +20,11 @@ import {
   parseThreadSegmentFromAttachmentId,
   resolveAttachmentPath,
 } from "../attachmentStore.ts";
+import { usesAssistantWakeNamespace } from "../assistantInbox/wakeIdentity.ts";
+import {
+  ASSISTANT_ROOM_COMMAND_PREFIX,
+  ASSISTANT_ROOM_MESSAGE_PREFIX,
+} from "../assistantRoom/identity.ts";
 import { ServerConfig } from "../config.ts";
 import { parseBase64DataUrl } from "../imageMime.ts";
 import {
@@ -81,6 +86,22 @@ const removeClaimedAttachmentPaths = Effect.fn("Normalizer.removeClaimedAttachme
 
 export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
   Effect.gen(function* () {
+    if (
+      command.commandId.startsWith(ASSISTANT_ROOM_COMMAND_PREFIX) ||
+      (command.type === "thread.turn.start" &&
+        command.message.messageId.startsWith(ASSISTANT_ROOM_MESSAGE_PREFIX))
+    ) {
+      return yield* new OrchestrationDispatchCommandError({
+        message: "The assistant room message ID namespace is reserved.",
+      });
+    }
+    // A wake-up turn is the server's own, started automatically or after a person approved the
+    // thread's card; a client must not be able to name one.
+    if (usesAssistantWakeNamespace(command)) {
+      return yield* new OrchestrationDispatchCommandError({
+        message: "The assistant wake-up ID namespace is reserved.",
+      });
+    }
     const receivedAt = DateTime.formatIso(yield* DateTime.now);
     const canonicalCommand = canonicalizeClientCommandTimestamps(command, receivedAt);
     const fileSystem = yield* FileSystem.FileSystem;

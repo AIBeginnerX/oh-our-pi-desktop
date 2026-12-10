@@ -179,7 +179,30 @@ export const RuntimeMode = Schema.Literals([
   "full-access",
 ]);
 export type RuntimeMode = typeof RuntimeMode.Type;
-export const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
+/**
+ * Mode for things created from now on: the server setting `defaultRuntimeMode`
+ * and new threads/drafts before that setting is known. New installs start here.
+ */
+export const DEFAULT_RUNTIME_MODE: RuntimeMode = "auto";
+/**
+ * Meaning of a missing `runtimeMode` in data written before the field existed
+ * (events, snapshots, saved sessions, commands from old clients) and the value
+ * an upgraded install keeps. Never change it: it fixes what old records meant.
+ */
+export const LEGACY_RUNTIME_MODE: RuntimeMode = "full-access";
+/** Runtime modes from the most guarded to the least. A session ceiling is a position in this list. */
+export const RUNTIME_MODE_ORDER: ReadonlyArray<RuntimeMode> = [
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+  "full-access",
+];
+/** Whether `mode` lets an agent act with more freedom than `ceiling` allows. */
+export const exceedsRuntimeModeCeiling = (mode: RuntimeMode, ceiling: RuntimeMode): boolean =>
+  RUNTIME_MODE_ORDER.indexOf(mode) > RUNTIME_MODE_ORDER.indexOf(ceiling);
+/** `requested` lowered to `ceiling` when it would exceed it; never raises a mode. */
+export const capRuntimeMode = (requested: RuntimeMode, ceiling: RuntimeMode): RuntimeMode =>
+  exceedsRuntimeModeCeiling(requested, ceiling) ? ceiling : requested;
 export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
 export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;
 export const DEFAULT_PROVIDER_INTERACTION_MODE: ProviderInteractionMode = "default";
@@ -672,7 +695,7 @@ export const OrchestrationSession = Schema.Struct({
   status: OrchestrationSessionStatus,
   providerName: Schema.NullOr(TrimmedNonEmptyString),
   providerInstanceId: Schema.optional(ProviderInstanceId),
-  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE))),
+  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(LEGACY_RUNTIME_MODE))),
   activeTurnId: Schema.NullOr(TurnId),
   lastError: Schema.NullOr(TrimmedNonEmptyString),
   updatedAt: IsoDateTime,
@@ -1439,7 +1462,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
   }),
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
-  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE))),
+  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(LEGACY_RUNTIME_MODE))),
   interactionMode: ProviderInteractionMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROVIDER_INTERACTION_MODE)),
   ),
@@ -1905,7 +1928,7 @@ export const ThreadCreatedPayload = Schema.Struct({
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
   modelSelection: ModelSelection,
-  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE))),
+  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(LEGACY_RUNTIME_MODE))),
   interactionMode: ProviderInteractionMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROVIDER_INTERACTION_MODE)),
   ),
@@ -2075,7 +2098,7 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
   messageId: MessageId,
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
-  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE))),
+  runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(LEGACY_RUNTIME_MODE))),
   interactionMode: ProviderInteractionMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROVIDER_INTERACTION_MODE)),
   ),
@@ -2579,6 +2602,23 @@ export class OrchestrationDispatchCommandError extends Schema.TaggedError<Orches
     message: TrimmedNonEmptyString,
     cause: Schema.optional(Schema.Defect()),
     bootstrapThreadDisposition: Schema.optional(Schema.Literals(["deleted", "not-created"])),
+  },
+) {}
+
+/**
+ * A device paired without full access may only drive agents up to its runtime mode ceiling.
+ * Raised instead of silently lowering a mode when the request would move an agent that
+ * runs above it (for example a turn on a `full-access` thread started elsewhere).
+ */
+export class RuntimeModeCeilingError extends Schema.TaggedError<RuntimeModeCeilingError>()(
+  "RuntimeModeCeilingError",
+  {
+    message: TrimmedNonEmptyString,
+    /** The most this session may drive. */
+    ceiling: RuntimeMode,
+    /** The mode the request would have run at. */
+    requestedMode: Schema.optional(RuntimeMode),
+    threadId: Schema.optional(ThreadId),
   },
 ) {}
 

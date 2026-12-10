@@ -12,7 +12,7 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { environmentSession } from "./session";
+import { environmentSession, useEnvironmentMayRequestOperateOnlyData } from "./session";
 import { useEnvironmentQuery } from "./query";
 
 export const deviceEnvironment = createDeviceEnvironmentAtoms(connectionAtomRuntime);
@@ -33,8 +33,13 @@ export function useDeviceState(environmentId: EnvironmentId | null): {
   readonly state: DeviceServiceState;
   readonly loaded: boolean;
 } {
+  // The server answers device state only to an operating session, so a device that cannot operate
+  // never starts the subscription.
+  const mayRead = useEnvironmentMayRequestOperateOnlyData(environmentId);
   const query = useEnvironmentQuery(
-    environmentId === null ? null : deviceEnvironment.state({ environmentId, input: {} }),
+    environmentId === null || !mayRead
+      ? null
+      : deviceEnvironment.state({ environmentId, input: {} }),
   );
   return { state: query.data ?? EMPTY_DEVICE_STATE, loaded: query.data !== undefined };
 }

@@ -56,6 +56,42 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect.each([
+    { command: "git", env: undefined, expected: { LANGUAGE: "en", LC_MESSAGES: "C" } },
+    {
+      command: "git",
+      env: { LC_ALL: "C", LANGUAGE: "de" },
+      expected: { LANGUAGE: "de", LC_MESSAGES: "C", LC_ALL: "C" },
+    },
+    { command: "gh", env: undefined, expected: undefined },
+  ])("pins the message language of $command to English ($env)", ({ command, env, expected }) =>
+    Effect.gen(function* () {
+      const seen = yield* Ref.make<ReadonlyArray<NodeJS.ProcessEnv | undefined>>([]);
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: (input) =>
+              Ref.update(seen, (all) => [...all, input.env]).pipe(
+                Effect.as({
+                  stdout: "",
+                  stderr: "",
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }),
+              ),
+          }),
+        ),
+      );
+      yield* service.run({ ...baseInput, command, ...(env !== undefined ? { env } : {}) });
+      expect(yield* Ref.get(seen)).toEqual([expected]);
+    }),
+  );
+
   it.effect("keeps a failed run whose whole output the caller accepts", () =>
     Effect.gen(function* () {
       const runWith = (stdoutTruncated: boolean) =>

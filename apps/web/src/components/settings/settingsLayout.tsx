@@ -18,12 +18,14 @@ import {
   PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
   usePrimarySettingsAvailable,
 } from "../../hooks/useSettings";
+import { useT } from "../../i18n";
 import { cn } from "../../lib/utils";
 import { WorkspacePageContainer, type WorkspacePageWidth } from "../WorkspacePageContainer";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { SettingsScopeSentence } from "./SettingsScopeSentence";
+import { SETTINGS_VIEW_ONLY_NOTICE, settingsRowIsLocked } from "./settingsViewOnly.logic";
 import {
   isProjectScopedSettingKey,
   listProjectOverrides,
@@ -217,6 +219,26 @@ export function SettingsSection({
   );
 }
 
+/** Whether this device can only read the settings in the selected scope. False outside a scope. */
+export function useSettingsViewOnly(): boolean {
+  return useOptionalSettingsScope()?.viewOnly ?? false;
+}
+
+/**
+ * Content that writes to the server and nothing else on its row: dimmed and unreachable on a
+ * device that can only read, untouched everywhere else.
+ */
+export function SettingsViewOnlyInert({ children }: { children: ReactNode }) {
+  const viewOnly = useSettingsViewOnly();
+  return viewOnly ? (
+    <div inert aria-disabled className="opacity-50 select-none">
+      {children}
+    </div>
+  ) : (
+    children
+  );
+}
+
 export function SettingsUnavailableGroup({
   children,
   message,
@@ -260,6 +282,7 @@ export function SettingsRow({
   onResetOverride,
   control,
   serverScoped = false,
+  writesServer = false,
   settingKeys = EMPTY_SETTING_KEYS,
   mixed: mixedOverride,
   children,
@@ -274,10 +297,13 @@ export function SettingsRow({
   onResetOverride?: () => void;
   control?: ReactNode;
   serverScoped?: boolean;
+  /** The control saves to a server without being a setting row; locked on a view-only device. */
+  writesServer?: boolean;
   settingKeys?: readonly (keyof ServerSettings)[];
   mixed?: boolean;
   children?: ReactNode;
 }) {
+  const t = useT();
   const targetRef = useSettingsSearchTarget<HTMLDivElement>(rowProps.id);
   const primarySettingsAvailable = usePrimarySettingsAvailable();
   const context = useOptionalSettingsScope();
@@ -337,10 +363,17 @@ export function SettingsRow({
       ];
     });
   }, [context, isProjectScope, scopedKeys]);
+  // A device that can only read keeps the row and its value, but cannot reach the control.
+  const locked = settingsRowIsLocked({
+    viewOnly: context?.viewOnly ?? false,
+    serverScoped,
+    writesServer,
+    settingKeyCount: settingKeys.length,
+  });
   // An environment-wide setting's control in a project scope is inert, so its reset would only
   // report that nothing was saved; leave the row without one.
   const renderedReset =
-    unavailable || environmentWide ? null : isProjectScope && scopedKeys.length > 0 ? (
+    unavailable || environmentWide || locked ? null : isProjectScope && scopedKeys.length > 0 ? (
       source === "project" || source === "mixed" ? (
         <SettingResetButton
           label={typeof title === "string" ? title : "override"}
@@ -382,9 +415,11 @@ export function SettingsRow({
             ? "Reconnect the selected environment to change this setting."
             : PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
         )
-      : environmentWide && control
-        ? inertControl("Environment-wide setting. Select an environment to change it.")
-        : control;
+      : locked && control
+        ? inertControl(t(SETTINGS_VIEW_ONLY_NOTICE))
+        : environmentWide && control
+          ? inertControl("Environment-wide setting. Select an environment to change it.")
+          : control;
   // Server rows get an indicator beside the title that opens the resolution
   // chain per target at every scope; client rows keep a plain status only.
   const customized =
@@ -463,7 +498,7 @@ export function SettingsRow({
           </div>
         ) : null}
       </div>
-      {unavailable && children ? (
+      {(unavailable || locked) && children ? (
         <div inert className="opacity-50">
           {children}
         </div>

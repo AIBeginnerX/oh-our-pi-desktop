@@ -33,6 +33,11 @@ import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 import * as EmbeddedLocalPkgTrustPolicy from "./EmbeddedLocalPkgTrustPolicy.ts";
 import * as LocalPkgTrust from "./LocalPkgTrust.ts";
+import {
+  FEED_SIGNATURE_FILE_NAME,
+  encodeFeedSignatureFile,
+  feedSignatureMessage,
+} from "./LocalPkgFeedSignature.ts";
 import * as LocalPkgUpdateError from "./LocalPkgUpdateError.ts";
 import {
   flushCallbacks,
@@ -1289,6 +1294,67 @@ describe("DesktopUpdates local package mode", () => {
                   bindingCalls += 1;
                   return undefined;
                 }),
+            },
+          },
+        },
+      );
+    },
+  );
+
+  it.effect(
+    "offers a signed-feed update only with a valid manifest signature and runs no trust tool",
+    () => {
+      const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+      const der = publicKey.export({ format: "der", type: "spki" });
+      const feedKeys = [der.subarray(der.length - 32).toString("hex")];
+      return runLocalPackage(
+        ({ fixture, harness, updates }) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() => fixture.publish({ version: "1.2.4" }));
+
+            const unsigned = yield* updates.check("manual");
+            assert.isTrue(unsigned.checked);
+            assert.equal(unsigned.state.status, "error");
+            assert.equal(unsigned.state.errorContext, "check");
+            assert.notInclude(encodeUnknownJson(unsigned.state), fixture.root);
+            assert.isNull(unsigned.state.availableVersion);
+
+            const manifestPath = NodePath.join(fixture.sourceDirectory, "oop-update.json");
+            const signed = yield* Effect.promise(async () => {
+              const manifestBytes = await NodeFSP.readFile(manifestPath);
+              await NodeFSP.writeFile(
+                NodePath.join(fixture.sourceDirectory, FEED_SIGNATURE_FILE_NAME),
+                encodeFeedSignatureFile(
+                  NodeCrypto.sign(null, feedSignatureMessage(manifestBytes), privateKey),
+                ),
+              );
+              return manifestBytes;
+            });
+            const accepted = yield* updates.check("manual");
+            assert.equal(accepted.state.availableVersion, "1.2.4");
+
+            // A manifest rewritten after signing is refused on the next check.
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(manifestPath, signed.toString("utf8").replace("1.2.4", "1.2.5")),
+            );
+            const tampered = yield* updates.check("manual");
+            assert.equal(tampered.state.status, "error");
+            assert.equal(tampered.state.errorContext, "check");
+
+            yield* Effect.promise(() => NodeFSP.writeFile(manifestPath, signed));
+            yield* updates.check("manual");
+            yield* updates.download;
+            const result = yield* updates.install;
+            assert.isTrue(result.accepted);
+            assert.isEmpty(trustCommands(harness));
+            assert.deepEqual(harness.localSteps, ["stopBackend", "openInstaller", "quit"]);
+          }),
+        {
+          harness: {
+            trustRuntime: {
+              loadPolicy: Effect.succeed({ mode: "signed-feed" as const, feedKeys }),
+              verifyPublisher: () => Effect.die(new Error("signed-feed ran a publisher check")),
+              verifyBinding: () => Effect.die(new Error("signed-feed ran a binding check")),
             },
           },
         },

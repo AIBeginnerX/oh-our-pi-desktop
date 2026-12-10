@@ -21,16 +21,13 @@
  * So one mention anywhere in the prompt becomes a guaranteed invocation, and
  * the user's text on either side is kept in order.
  *
+ * The mention grammar lives in `@t3tools/shared/skillMention`, shared with the check that keeps
+ * it out of text proposed by a "view and suggest" device.
+ *
  * @module provider/Drivers/ClaudeSkillDispatch
  */
 
-/**
- * Same token shape the composer and timeline chips recognise
- * (`packages/shared/src/composerInlineTokens.ts`), so a rendered chip and a
- * dispatched skill are always the same set.
- */
-const SKILL_MENTION_PATTERN =
-  /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/skillMention";
 
 export interface ClaudeSkillDispatch {
   /** Text before the dispatched mention, or `undefined` when it opens the prompt. */

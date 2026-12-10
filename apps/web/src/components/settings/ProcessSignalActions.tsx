@@ -2,6 +2,7 @@ import type { ServerProcessSignal } from "@t3tools/contracts";
 
 import { InlineButton } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useSettingsViewOnly } from "./settingsLayout";
 
 /** Process ownership and confirmation stay with the diagnostics view. */
 export function ProcessSignalActions({
@@ -11,6 +12,9 @@ export function ProcessSignalActions({
   disabled: boolean;
   onSignal: (signal: ServerProcessSignal) => void;
 }) {
+  // Signalling a process needs operate scope; a device that can only view sees the list alone.
+  const viewOnly = useSettingsViewOnly();
+  if (viewOnly) return null;
   return (
     <div className="flex items-center justify-end gap-1.5">
       <Tooltip>

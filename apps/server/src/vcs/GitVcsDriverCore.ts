@@ -89,6 +89,7 @@ import {
   NON_REPOSITORY_STATUS_DETAILS,
   NON_REPOSITORY_REMOTE_STATUS_DETAILS,
 } from "./gitDriverConstants.ts";
+import { GIT_MESSAGE_ENV } from "./VcsProcess.ts";
 import {
   StatusRemoteRefreshCacheKey,
   statusUpstreamRefreshFailureCooldown,
@@ -135,6 +136,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cwd: commandInput.cwd,
               env: {
                 ...process.env,
+                ...GIT_MESSAGE_ENV,
                 ...input.env,
                 ...trace2Monitor.env,
               },
@@ -1678,9 +1680,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return env;
   });
 
+  /** A ref that starts with `-` would be read by git as an option (for example `--output=`). */
+  const assertNotOptionLike = (operation: string, cwd: string, ref: string) =>
+    ref.startsWith("-")
+      ? Effect.fail(
+          new GitCommandError({
+            operation,
+            command: "git",
+            cwd,
+            detail: "A ref may not start with '-'.",
+          }),
+        )
+      : Effect.void;
+
   const getReviewDiffPreview = Effect.fn("getReviewDiffPreview")(function* (
     input: ReviewDiffPreviewInput,
+    options?: GitVcsDriver.ReviewReadOptions,
   ) {
+    if (input.baseRef !== undefined) {
+      yield* assertNotOptionLike("GitVcsDriver.getReviewDiffPreview", input.cwd, input.baseRef);
+    }
+    const readable = options?.readablePaths;
     const pathArgs = input.file
       ? [input.file.path, ...(input.file.previousPath ? [input.file.previousPath] : [])].map(
           (path) => `:(top,literal)${path}`,
@@ -1729,7 +1749,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const result = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.stat",
         cwd,
-        [...args, ref, "--", ...pathArgs],
+        [...args, "--end-of-options", ref, "--", ...pathArgs],
         { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env },
       );
       if (result.exitCode === 0) return { ref, files: parseReviewNumstat(result.stdout) };
@@ -1743,7 +1763,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const stdout = yield* runGitStdoutWithOptions(
           "GitVcsDriver.getReviewDiffPreview.unbornStat",
           cwd,
-          [...args, emptyTree, "--", ...pathArgs],
+          [...args, "--end-of-options", emptyTree, "--", ...pathArgs],
           { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env },
         );
         return { ref: emptyTree, files: parseReviewNumstat(stdout) };
@@ -1763,13 +1783,38 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (ref === null) return { stdout: "", stdoutTruncated: false, files: [] };
       const stat = yield* readStats(ref, env);
       if (stat.files.length === 0) return { stdout: "", stdoutTruncated: false, files: [] };
+      // A session that may not read some of these files gets neither their statistics nor their
+      // patch: the patch is asked again with those paths (and the other half of a rename)
+      // excluded, rather than cut out of the text afterwards.
+      let files = stat.files;
+      let excludeArgs: string[] = [];
+      if (readable !== undefined) {
+        const readablePaths = yield* readable(
+          cwd,
+          stat.files.flatMap((file) =>
+            file.previousPath === null ? [file.path] : [file.path, file.previousPath],
+          ),
+        );
+        const isReadable = (file: ReviewDiffFileStat) =>
+          readablePaths.has(file.path) &&
+          (file.previousPath === null || readablePaths.has(file.previousPath));
+        files = stat.files.filter(isReadable);
+        excludeArgs = stat.files
+          .filter((file) => !isReadable(file))
+          .flatMap((file) =>
+            (file.previousPath === null ? [file.path] : [file.path, file.previousPath]).map(
+              (excluded) => `:(top,exclude,literal)${excluded}`,
+            ),
+          );
+        if (files.length === 0) return { stdout: "", stdoutTruncated: false, files: [] };
+      }
       const patch = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.patch",
         cwd,
-        [...diffArgs, "--patch", stat.ref, "--", ...pathArgs],
+        [...diffArgs, "--patch", "--end-of-options", stat.ref, "--", ...pathArgs, ...excludeArgs],
         { maxOutputBytes: patchLimit, appendTruncationMarker: true, env },
       );
-      return { ...patch, files: stat.files };
+      return { ...patch, files };
     });
     const readDirty = Effect.gen(function* () {
       if (input.file?.sourceKind === "branch-range") return yield* readTrackedDiff(null);
@@ -1788,9 +1833,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const tracked = yield* readTrackedDiff("HEAD");
         return { ...tracked, files: undefined, stdoutTruncated: true };
       }
-      const paths = splitNullSeparatedGitStdoutPaths(untracked).filter(
+      const untrackedPaths = splitNullSeparatedGitStdoutPaths(untracked).filter(
         (candidate) => !input.file || candidate === input.file.path,
       );
+      const readableUntracked =
+        readable === undefined || untrackedPaths.length === 0
+          ? undefined
+          : yield* readable(cwd, untrackedPaths);
+      const paths =
+        readableUntracked === undefined
+          ? untrackedPaths
+          : untrackedPaths.filter((candidate) => readableUntracked.has(candidate));
       if (paths.length === 0) return yield* readTrackedDiff("HEAD");
       const env = yield* prepareReviewIndex(cwd, paths).pipe(
         Effect.catchTags({
@@ -1903,7 +1956,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const result = yield* executeGit(
       "GitVcsDriver.getReviewDiffFileContents.revision",
       input.cwd,
-      ["show", `${revision}:${relativePath}`],
+      ["show", "--end-of-options", `${revision}:${relativePath}`],
       { maxOutputBytes: REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES },
     );
     if (result.stdout.includes("\0")) {
@@ -1979,7 +2032,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const getReviewDiffFileContents = Effect.fn("getReviewDiffFileContents")(function* (
     input: ReviewDiffFileContentsInput,
+    options?: GitVcsDriver.ReviewReadOptions,
   ) {
+    for (const ref of [input.baseRef, input.headRef]) {
+      if (ref !== null) {
+        yield* assertNotOptionLike("GitVcsDriver.getReviewDiffFileContents", input.cwd, ref);
+      }
+    }
+    if (options?.readablePaths !== undefined) {
+      const root = (yield* runGitStdout(
+        "GitVcsDriver.getReviewDiffFileContents.readableRoot",
+        input.cwd,
+        ["rev-parse", "--show-toplevel"],
+      )).trim();
+      const requested = [input.oldPath, input.newPath];
+      const readablePaths =
+        root.length === 0 ? null : yield* options.readablePaths(root, requested);
+      if (readablePaths === null || !requested.every((candidate) => readablePaths.has(candidate))) {
+        return yield* reviewDiffFileError(input, "This session may not read that diff file.");
+      }
+    }
     if (input.sourceKind === "working-tree") {
       const repositoryRoot = yield* runGitStdout(
         "GitVcsDriver.getReviewDiffFileContents.repositoryRoot",
@@ -2012,7 +2084,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const mergeBase = yield* runGitStdout(
       "GitVcsDriver.getReviewDiffFileContents.mergeBase",
       input.cwd,
-      ["merge-base", input.baseRef, input.headRef],
+      ["merge-base", "--end-of-options", input.baseRef, input.headRef],
     ).pipe(Effect.map((value) => value.trim()));
     if (mergeBase.length === 0) {
       return yield* reviewDiffFileError(input, "Could not resolve the branch comparison base.");

@@ -1,5 +1,5 @@
 import { runtimeModeConfig, runtimeModeOptions } from "./runtimeModeConfig";
-import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import type { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import { memo } from "react";
 import { composerFloatingLayerProps, useComposerMenuProps } from "./composerEventScope";
 import { useComposerMenuState } from "./useComposerMenuState";
@@ -15,8 +15,11 @@ import { Select, SelectItem, SelectPopup, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { BotIcon, PencilRulerIcon } from "lucide-react";
 import type { ContextWindowSnapshot } from "../../lib/contextWindow";
+import { useEnvironmentRuntimeModeCeiling } from "../../state/session";
+import { isRuntimeModeSelectable, runtimeModeCeilingNote } from "./runtimeModeCeiling.logic";
 
 export const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
+  environmentId: EnvironmentId;
   showInteractionModeToggle: boolean;
   interactionMode: ProviderInteractionMode;
   runtimeMode: RuntimeMode;
@@ -28,6 +31,8 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
   const size = props.size ?? "sm";
   const composerFloatingLayerProps = useComposerMenuProps();
   const [open, setOpen] = useComposerMenuState(props.hidden);
+  const runtimeModeCeiling = useEnvironmentRuntimeModeCeiling(props.environmentId);
+  const ceilingNote = runtimeModeCeilingNote(runtimeModeCeiling);
   const runtimeModeOption = runtimeModeConfig[props.runtimeMode];
   const RuntimeModeIcon = runtimeModeOption.icon;
   const interactionModeTooltip =
@@ -101,7 +106,13 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
               const option = runtimeModeConfig[mode];
               const OptionIcon = option.icon;
               return (
-                <SelectItem key={mode} value={mode} hideIndicator className="min-w-64">
+                <SelectItem
+                  key={mode}
+                  value={mode}
+                  hideIndicator
+                  className="min-w-64"
+                  disabled={!isRuntimeModeSelectable(mode, runtimeModeCeiling)}
+                >
                   <div className="flex min-w-0 items-center gap-3">
                     <div className="grid min-w-0 flex-1 gap-0.5">
                       <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
@@ -116,6 +127,11 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
                 </SelectItem>
               );
             })}
+            {ceilingNote ? (
+              <p className="max-w-64 px-2 py-1.5 text-muted-foreground text-xs leading-4">
+                {ceilingNote}
+              </p>
+            ) : null}
           </SelectPopup>
         </Select>
         <TooltipPopup side="top">{runtimeModeOption.description}</TooltipPopup>

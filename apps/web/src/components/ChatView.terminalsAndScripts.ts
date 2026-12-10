@@ -55,6 +55,7 @@ import { type TerminalContextSelection } from "../lib/terminalContext";
 import { type QueuedComposerMessage, useQueuedMessageStore } from "../queuedMessageStore";
 import { useEnvironmentQuery } from "../state/query";
 import { primaryServerAvailableEditorsAtom, primaryServerKeybindingsAtom } from "../state/server";
+import { useEnvironmentTerminalUnavailableReason } from "../state/session";
 import { vcsEnvironment } from "../state/vcs";
 import { shouldShowComposerContextStrip } from "./BranchToolbar.logic";
 import {
@@ -623,8 +624,13 @@ export function useChatViewTerminalsAndScripts({
     },
     [activeThreadRef, storeSetTerminalOpen],
   );
+  const terminalUnavailableReason = useEnvironmentTerminalUnavailableReason(environmentId);
   const toggleTerminalVisibility = useCallback(() => {
     if (!activeThreadRef) return;
+    if (terminalUnavailableReason !== null) {
+      toastManager.add({ type: "warning", title: terminalUnavailableReason });
+      return;
+    }
     const nextOpen = !terminalUiState.terminalOpen;
     if (nextOpen && terminalUiState.terminalIds.length === 0) {
       if (!activeThreadId || !activeProject) {
@@ -665,6 +671,7 @@ export function useChatViewTerminalsAndScripts({
     storeEnsureTerminal,
     terminalUiState.terminalIds.length,
     terminalUiState.terminalOpen,
+    terminalUnavailableReason,
   ]);
   const splitTerminal = useCallback(
     (direction: "horizontal" | "vertical" = "horizontal") => {

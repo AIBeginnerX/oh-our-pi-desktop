@@ -421,6 +421,11 @@ export function useChatViewRightPanel({
       useRightPanelStore.getState().open(activeThreadRef, "assistant");
     }
   }, [activeThreadRef, assistantInboxEnabled]);
+  const openAssistantRoomSurface = useCallback(() => {
+    if (assistantInboxEnabled && activeThreadRef) {
+      useRightPanelStore.getState().open(activeThreadRef, "assistant-room");
+    }
+  }, [activeThreadRef, assistantInboxEnabled]);
   const toggleRightPanel = useCallback(() => {
     if (!activeThreadRef) return;
     if (rightPanelOpen) {
@@ -702,6 +707,8 @@ export function useChatViewRightPanel({
   return {
     addAssistantSurface:
       assistantInboxEnabled && activeThreadRef ? openAssistantSurface : undefined,
+    addAssistantRoomSurface:
+      assistantInboxEnabled && activeThreadRef ? openAssistantRoomSurface : undefined,
     toggleRightPanel,
     toggleRightPanelMaximized,
     closeRightPanelSurface,

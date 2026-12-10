@@ -105,9 +105,11 @@ describe("opt-in agent behaviour settings", () => {
 });
 
 describe("ServerSettings default permissions", () => {
-  it("keeps full access for settings saved before a default was configured", () => {
-    expect(decodeServerSettings({}).defaultRuntimeMode).toBe("full-access");
-    expect(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode).toBe("full-access");
+  // The schema default is for new installs only. The server decides once, at
+  // startup, whether an existing install keeps full-access (see serverSettings.ts).
+  it("starts new installs on auto", () => {
+    expect(decodeServerSettings({}).defaultRuntimeMode).toBe("auto");
+    expect(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode).toBe("auto");
   });
 
   it.each(["approval-required", "auto-accept-edits", "auto", "full-access"])(

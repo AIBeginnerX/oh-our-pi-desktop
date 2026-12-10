@@ -15,6 +15,10 @@ export const DesktopBackendBootstrap = Schema.Struct({
   desktopAppVersion: Schema.optionalKey(TrimmedNonEmptyString),
   tailscaleServeEnabled: Schema.Boolean,
   tailscaleServePort: PortSchema,
+  // Remote devices may pair (one-time tokens) even though the backend binds
+  // loopback only, because a local proxy (relay tunnel, Tailscale Serve)
+  // carries their traffic. Optional so older desktops still decode.
+  remotePairing: Schema.optionalKey(Schema.Boolean),
   otlpTracesUrl: Schema.optional(Schema.String),
   otlpMetricsUrl: Schema.optional(Schema.String),
   otlpLogsUrl: Schema.optional(Schema.String),

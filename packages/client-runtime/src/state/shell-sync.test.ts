@@ -12,6 +12,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -334,6 +335,92 @@ describe("environment shell synchronization", () => {
       expect(resumedInput.afterSequence).toBe(resetSnapshot.snapshotSequence);
       expect(resumedInput.requestCompletionMarker).toBe(true);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
+    }),
+  );
+
+  it.effect("resubscribes after a stream defect instead of freezing the last state", () =>
+    Effect.gen(function* () {
+      // A chunk the client cannot decode ends the subscription with a defect
+      // while the session stays connected. The shell must not keep showing
+      // the state it had at that moment (a thread still running).
+      const running: OrchestrationShellSnapshot = { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 5 };
+      const settled: OrchestrationShellSnapshot = { ...LIVE_SHELL_SNAPSHOT, snapshotSequence: 9 };
+      const subscriptions = yield* Ref.make(0);
+      const client = {
+        [ORCHESTRATION_WS_METHODS.subscribeShell]: () =>
+          Stream.unwrap(
+            Ref.getAndUpdate(subscriptions, (count) => count + 1).pipe(
+              Effect.map((count) =>
+                count === 0
+                  ? Stream.make<Array<OrchestrationShellStreamItem>>(
+                      { kind: "snapshot", snapshot: running },
+                      { kind: "synchronized" },
+                    ).pipe(Stream.concat(Stream.die(new Error("chunk failed to decode"))))
+                  : Stream.make<Array<OrchestrationShellStreamItem>>(
+                      { kind: "snapshot", snapshot: settled },
+                      { kind: "synchronized" },
+                    ).pipe(Stream.concat(Stream.never)),
+              ),
+            ),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const cache = Persistence.EnvironmentCacheStore.of({
+        loadShell: () => Effect.succeedNone,
+        saveShell: () => Effect.void,
+        loadThread: () => Effect.succeedNone,
+        saveThread: () => Effect.void,
+        removeThread: () => Effect.void,
+        loadServerConfig: () => Effect.succeedNone,
+        saveServerConfig: () => Effect.void,
+        loadVcsRefs: () => Effect.succeedNone,
+        saveVcsRefs: () => Effect.void,
+        removeVcsRefs: () => Effect.void,
+        clearVcsRefs: () => Effect.void,
+        clear: () => Effect.void,
+      });
+      const shellState = yield* makeEnvironmentShellState().pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+        Effect.provideService(
+          ShellSnapshotLoader,
+          ShellSnapshotLoader.of({ load: () => Effect.succeedNone }),
+        ),
+      );
+
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if ((yield* Ref.get(subscriptions)) >= 1) break;
+        yield* Effect.yieldNow;
+      }
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (Option.isSome((yield* SubscriptionRef.get(shellState)).error)) break;
+        yield* Effect.yieldNow;
+      }
+      // The failure is visible instead of a state that claims to be live.
+      const failed = yield* SubscriptionRef.get(shellState);
+      expect(failed.status).not.toBe("live");
+      expect(Option.isSome(failed.error)).toBe(true);
+
+      yield* TestClock.adjust("5 seconds");
+      const recovered = yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter(
+          (value) =>
+            value.status === "live" &&
+            Option.isSome(value.snapshot) &&
+            value.snapshot.value.snapshotSequence === settled.snapshotSequence,
+        ),
+        Stream.runHead,
+      );
+      expect(Option.isSome(recovered)).toBe(true);
+      expect(yield* Ref.get(subscriptions)).toBe(2);
     }),
   );
 

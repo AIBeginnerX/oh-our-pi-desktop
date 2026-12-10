@@ -19,8 +19,18 @@ import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawne
 import { HostProcessPlatform, HostProcessUserId } from "@t3tools/shared/hostProcess";
 import * as LocalPkgUpdates from "./LocalPkgUpdates.ts";
 import * as LocalPkgSource from "./LocalPkgSource.ts";
+import {
+  FEED_SIGNATURE_FILE_NAME,
+  MAX_FEED_SIGNATURE_BYTES,
+  encodeFeedSignatureFile,
+  feedSignatureMessage,
+} from "./LocalPkgFeedSignature.ts";
+import { LEGACY_UNSIGNED_POLICY, type TrustPolicy } from "./LocalPkgTrustPolicy.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonRecord = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
 
 const tempDirectory = Effect.acquireRelease(
   Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "oop-local-pkg-"))),
@@ -136,6 +146,7 @@ const check = (
   appArch: "arm64" | "x64" = "arm64",
 ) =>
   LocalPkgUpdates.checkLocalPackage({
+    trustPolicy: LEGACY_UNSIGNED_POLICY,
     sourceDirectory,
     currentVersion,
     appArch,
@@ -338,6 +349,7 @@ describe("LocalPkgUpdates.checkLocalPackage", () => {
       Effect.gen(function* () {
         const folder = yield* tempDirectory;
         const checkWindows = LocalPkgUpdates.checkLocalPackage({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectory: folder,
           currentVersion: "0.0.49",
           appArch: "x64",
@@ -897,6 +909,7 @@ describe("LocalPkgUpdates with a stalled in-process test source", () => {
         const late = makeLateOpenFs(folder);
         const source = LocalPkgSource.makeInProcessSourceForTests(late.fs);
         const checkWith = LocalPkgUpdates.checkLocalPackage({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectory: folder,
           currentVersion: "0.0.49",
           appArch: "arm64",
@@ -1166,6 +1179,7 @@ describe("LocalPkgUpdates update folder candidates", () => {
         yield* Effect.promise(() => NodeFSP.mkdir(share));
         yield* writeManifest(share, validManifest());
         const checked = yield* LocalPkgUpdates.checkLocalPackageIn({
+          trustPolicy: LEGACY_UNSIGNED_POLICY,
           sourceDirectories: [missing, share],
           folderKind: "google-drive",
           currentVersion: "0.0.49",
@@ -1192,6 +1206,7 @@ describe("LocalPkgUpdates update folder candidates", () => {
         yield* writeManifest(good, validManifest());
         const error = yield* Effect.flip(
           LocalPkgUpdates.checkLocalPackageIn({
+            trustPolicy: LEGACY_UNSIGNED_POLICY,
             sourceDirectories: [broken, good],
             currentVersion: "0.0.49",
             appArch: "arm64",
@@ -1210,6 +1225,7 @@ describe("LocalPkgUpdates update folder candidates", () => {
         const candidates = [NodePath.join(root, "a"), NodePath.join(root, "b")];
         const drive = yield* Effect.flip(
           LocalPkgUpdates.checkLocalPackageIn({
+            trustPolicy: LEGACY_UNSIGNED_POLICY,
             sourceDirectories: candidates,
             folderKind: "google-drive",
             currentVersion: "0.0.49",
@@ -1222,6 +1238,7 @@ describe("LocalPkgUpdates update folder candidates", () => {
         assert.notInclude(drive.message, root);
         const share = yield* Effect.flip(
           LocalPkgUpdates.checkLocalPackageIn({
+            trustPolicy: LEGACY_UNSIGNED_POLICY,
             sourceDirectories: candidates,
             currentVersion: "0.0.49",
             appArch: "arm64",
@@ -1487,6 +1504,334 @@ describe("LocalPkgUpdates in-place swap", () => {
         assert.include(swapped, "# new");
         const leftovers = yield* Effect.promise(() => NodeFSP.readdir(installed));
         assert.deepEqual(leftovers, ["OOP.app"]);
+      }),
+    ),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Signed feed
+// ---------------------------------------------------------------------------
+
+const feedKey = () => {
+  const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+  const der = publicKey.export({ format: "der", type: "spki" });
+  return { privateKey, hex: der.subarray(der.length - 32).toString("hex") };
+};
+
+const signedFeedPolicy = (...keys: ReadonlyArray<{ readonly hex: string }>): TrustPolicy => ({
+  mode: "signed-feed",
+  feedKeys: keys.map((key) => key.hex),
+});
+
+const signatureFileFor = (privateKey: NodeCrypto.KeyObject, manifestBytes: Buffer) =>
+  encodeFeedSignatureFile(NodeCrypto.sign(null, feedSignatureMessage(manifestBytes), privateKey));
+
+const writeSignature = (directory: string, content: string | Buffer) =>
+  Effect.promise(() =>
+    NodeFSP.writeFile(NodePath.join(directory, FEED_SIGNATURE_FILE_NAME), content),
+  );
+
+/** Writes the manifest and, when a key is given, the signature over the bytes that were written. */
+const publishSigned = (
+  directory: string,
+  manifest: unknown,
+  signer?: { readonly privateKey: NodeCrypto.KeyObject },
+) =>
+  Effect.gen(function* () {
+    const bytes = Buffer.from(typeof manifest === "string" ? manifest : encodeJson(manifest));
+    yield* Effect.promise(() =>
+      NodeFSP.writeFile(NodePath.join(directory, "oop-update.json"), bytes),
+    );
+    if (signer !== undefined)
+      yield* writeSignature(directory, signatureFileFor(signer.privateKey, bytes));
+    return bytes;
+  });
+
+const checkWith = (
+  sourceDirectory: string,
+  trustPolicy: TrustPolicy,
+  currentVersion = "0.0.49",
+  source: LocalPkgSource.LocalPkgSource = inProcessSource,
+) =>
+  LocalPkgUpdates.checkLocalPackage({
+    sourceDirectory,
+    currentVersion,
+    appArch: "arm64",
+    source,
+    trustPolicy,
+  });
+
+describe("LocalPkgUpdates.checkLocalPackage under a signed feed", () => {
+  it.effect("offers the same candidate when the manifest signature verifies", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        yield* publishSigned(folder, validManifest(), key);
+        const manifest = Option.getOrThrow(yield* checkWith(folder, signedFeedPolicy(key)));
+        assert.deepEqual(manifest, validManifest());
+      }),
+    ),
+  );
+
+  it.effect("verifies the manifest file's own bytes, not a re-serialization of it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        // Valid for the schema but spelled differently from JSON.stringify output.
+        const spaced = `{ "schemaVersion": 1,\n  "platform": "darwin", "arch": "arm64",\n"version": "0.0.50", "pkg": "${PKG_NAME}",\n"size": 1234, "sha256": "${"a".repeat(64)}" }\n`;
+        yield* publishSigned(folder, spaced, key);
+        assert.isTrue(Option.isSome(yield* checkWith(folder, signedFeedPolicy(key))));
+      }),
+    ),
+  );
+
+  it.effect("accepts a signature by the second of several embedded keys", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const first = feedKey();
+        const second = feedKey();
+        yield* publishSigned(folder, validManifest(), second);
+        assert.isTrue(Option.isSome(yield* checkWith(folder, signedFeedPolicy(first, second))));
+      }),
+    ),
+  );
+
+  it.effect("offers nothing when the signature file is missing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        yield* publishSigned(folder, validManifest());
+        const error = yield* checkWith(folder, signedFeedPolicy(feedKey())).pipe(Effect.flip);
+        assert.equal(error.reason, "feed-signature-missing");
+        assert.notInclude(error.message, folder);
+      }),
+    ),
+  );
+
+  it.effect("rejects a signature by a key that is not embedded", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        yield* publishSigned(folder, validManifest(), feedKey());
+        const error = yield* checkWith(folder, signedFeedPolicy(feedKey())).pipe(Effect.flip);
+        assert.equal(error.reason, "feed-signature-invalid");
+      }),
+    ),
+  );
+
+  it.effect("rejects a manifest changed by one byte after it was signed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        const bytes = yield* publishSigned(folder, validManifest(), key);
+        const tampered = Buffer.from(bytes.toString("utf8").replace("0.0.50", "0.0.51"));
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(folder, "oop-update.json"), tampered),
+        );
+        const error = yield* checkWith(folder, signedFeedPolicy(key)).pipe(Effect.flip);
+        assert.equal(error.reason, "feed-signature-invalid");
+      }),
+    ),
+  );
+
+  it.effect("rejects a signature made without the domain prefix", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        const bytes = yield* publishSigned(folder, validManifest());
+        yield* writeSignature(
+          folder,
+          encodeFeedSignatureFile(NodeCrypto.sign(null, bytes, key.privateKey)),
+        );
+        const error = yield* checkWith(folder, signedFeedPolicy(key)).pipe(Effect.flip);
+        assert.equal(error.reason, "feed-signature-invalid");
+      }),
+    ),
+  );
+
+  it.effect("rejects a malformed, extended, oversized or linked signature file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        const bytes = yield* publishSigned(folder, validManifest(), key);
+        const good = decodeJsonRecord(signatureFileFor(key.privateKey, bytes));
+        const policy = signedFeedPolicy(key);
+        for (const content of [
+          "not json",
+          encodeJson({ ...good, extra: true }),
+          encodeJson({ ...good, algorithm: "rsa" }),
+          encodeJson({ ...good, signature: "AAAA" }),
+          `${encodeJson(good)}${" ".repeat(MAX_FEED_SIGNATURE_BYTES)}`,
+        ]) {
+          yield* writeSignature(folder, content);
+          const error = yield* checkWith(folder, policy).pipe(Effect.flip);
+          assert.equal(error.reason, "feed-signature-invalid");
+        }
+
+        const signaturePath = NodePath.join(folder, FEED_SIGNATURE_FILE_NAME);
+        const real = NodePath.join(folder, "elsewhere.sig");
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(signaturePath);
+          await NodeFSP.writeFile(real, signatureFileFor(key.privateKey, bytes));
+          await NodeFSP.symlink(real, signaturePath);
+        });
+        assert.equal(
+          (yield* checkWith(folder, policy).pipe(Effect.flip)).reason,
+          "feed-signature-invalid",
+        );
+      }),
+    ),
+  );
+
+  it.effect("checks the signature before the manifest is parsed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        yield* publishSigned(folder, "{not json");
+        const error = yield* checkWith(folder, signedFeedPolicy(feedKey())).pipe(Effect.flip);
+        assert.equal(error.reason, "feed-signature-missing");
+      }),
+    ),
+  );
+
+  it.effect("still refuses a signed manifest that is not newer than the running app", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        yield* publishSigned(folder, validManifest(), key);
+        const policy = signedFeedPolicy(key);
+        assert.isTrue(Option.isNone(yield* checkWith(folder, policy, "0.0.50")));
+        assert.isTrue(Option.isNone(yield* checkWith(folder, policy, "0.0.51")));
+        assert.isTrue(Option.isSome(yield* checkWith(folder, policy, "0.0.49")));
+      }),
+    ),
+  );
+
+  it.effect(
+    "offers nothing for a correctly signed manifest of another architecture or platform",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const key = feedKey();
+          const policy = signedFeedPolicy(key);
+          for (const manifest of [
+            validManifest({ arch: "x64", pkg: "OoP-0.0.50-x64-update.pkg" }),
+            validManifest({
+              platform: "win32",
+              arch: "arm64",
+              pkg: "OoP-0.0.50-arm64.exe",
+            }),
+          ]) {
+            const folder = yield* tempDirectory;
+            yield* publishSigned(folder, manifest, key);
+            const error = yield* checkWith(folder, policy).pipe(Effect.flip);
+            assert.equal(error.reason, "manifest-unsupported");
+          }
+        }),
+      ),
+  );
+
+  it.effect("fails staging when only the package bytes change after the manifest was signed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* sourceFixture("OOP update package");
+        const key = feedKey();
+        yield* publishSigned(fixture.sourceDirectory, fixture.manifest, key);
+        const offered = Option.getOrThrow(
+          yield* checkWith(fixture.sourceDirectory, signedFeedPolicy(key)),
+        );
+        // Same size, different content: the signed manifest and its signature stay valid.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(fixture.pkgPath, Buffer.from("OOP update packagX")),
+        );
+        assert.isTrue(
+          Option.isSome(yield* checkWith(fixture.sourceDirectory, signedFeedPolicy(key))),
+        );
+        const error = yield* stageFrom(fixture, { manifest: offered }).pipe(Effect.flip);
+        assert.equal(error.reason, "package-mismatch");
+      }),
+    ),
+  );
+
+  it.effect("fails closed when the source cannot supply a signature file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        const key = feedKey();
+        yield* publishSigned(folder, validManifest(), key);
+        // Serves the manifest but has no signature file, like the GitHub release source.
+        const manifestOnly: LocalPkgSource.LocalPkgSource = {
+          ...inProcessSource,
+          open: (path, reasons) =>
+            NodePath.basename(path) === FEED_SIGNATURE_FILE_NAME
+              ? Effect.fail(new LocalPkgUpdates.LocalPkgUpdateError({ reason: reasons.unreadable }))
+              : inProcessSource.open(path, reasons),
+        };
+        const error = yield* checkWith(folder, signedFeedPolicy(key), "0.0.49", manifestOnly).pipe(
+          Effect.flip,
+        );
+        assert.equal(error.reason, "feed-signature-missing");
+      }),
+    ),
+  );
+
+  it.effect("does not read or require a signature file under the legacy policy", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const folder = yield* tempDirectory;
+        yield* publishSigned(folder, validManifest());
+        const opened: Array<string> = [];
+        const recording: LocalPkgSource.LocalPkgSource = {
+          ...inProcessSource,
+          open: (path, reasons) => {
+            opened.push(NodePath.basename(path));
+            return inProcessSource.open(path, reasons);
+          },
+        };
+        assert.isTrue(
+          Option.isSome(yield* checkWith(folder, LEGACY_UNSIGNED_POLICY, "0.0.49", recording)),
+        );
+        // A present but garbage signature file changes nothing either.
+        yield* writeSignature(folder, "garbage");
+        assert.isTrue(
+          Option.isSome(yield* checkWith(folder, { mode: "legacy-unsigned" }, "0.0.49", recording)),
+        );
+        assert.notInclude(opened, FEED_SIGNATURE_FILE_NAME);
+      }),
+    ),
+  );
+
+  it.effect("stops the folder search at a folder that answered without a valid signature", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* tempDirectory;
+        const unsigned = NodePath.join(root, "unsigned");
+        const signed = NodePath.join(root, "signed");
+        const key = feedKey();
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(unsigned);
+          await NodeFSP.mkdir(signed);
+        });
+        yield* publishSigned(unsigned, validManifest());
+        yield* publishSigned(signed, validManifest(), key);
+        const error = yield* Effect.flip(
+          LocalPkgUpdates.checkLocalPackageIn({
+            sourceDirectories: [unsigned, signed],
+            currentVersion: "0.0.49",
+            appArch: "arm64",
+            source: inProcessSource,
+            trustPolicy: signedFeedPolicy(key),
+          }),
+        );
+        assert.equal(error.reason, "feed-signature-missing");
       }),
     ),
   );

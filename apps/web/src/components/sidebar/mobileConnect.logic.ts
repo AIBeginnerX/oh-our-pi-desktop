@@ -1,10 +1,11 @@
 import type {
   AdvertisedEndpoint,
   AdvertisedEndpointReachability,
+  DesktopServerExposureMode,
   MobileConnectMode,
 } from "@t3tools/contracts";
 
-import { isQrShareableEndpoint } from "../settings/ConnectionsSettings.logic";
+import { isQrShareableEndpoint, isRemotePairingMode } from "../settings/ConnectionsSettings.logic";
 
 const REACHABILITY_RANK: Record<AdvertisedEndpointReachability, number> = {
   public: 0,
@@ -48,4 +49,27 @@ export function mobileEndpointHint(endpoint: AdvertisedEndpoint): string {
  */
 export function mobileConnectQrValue(pairingUrl: string, mode: MobileConnectMode): string {
   return mode === "oop-app" ? `oop://connect?url=${encodeURIComponent(pairingUrl)}` : pairingUrl;
+}
+
+/**
+ * The mode to switch to when the user asks for a mobile QR code, or null to leave it alone. Only
+ * `local-only` changes, and to `tunnel-only`: opening plaintext LAN access is never implied.
+ */
+export function exposureModeToRequestForMobile(
+  mode: DesktopServerExposureMode,
+): DesktopServerExposureMode | null {
+  return mode === "local-only" ? "tunnel-only" : null;
+}
+
+/**
+ * What the mobile dialog shows. A QR needs remote pairing and an endpoint the phone can open;
+ * `tunnel-only` without one sends the user to the settings instead of minting a QR.
+ */
+export function mobileConnectView(
+  mode: DesktopServerExposureMode,
+  endpointCount: number,
+): "off" | "no-tunnel" | "no-address" | "qr" {
+  if (!isRemotePairingMode(mode)) return "off";
+  if (endpointCount > 0) return "qr";
+  return mode === "tunnel-only" ? "no-tunnel" : "no-address";
 }

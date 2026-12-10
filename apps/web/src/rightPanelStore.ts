@@ -26,6 +26,7 @@ const RIGHT_PANEL_KINDS = [
   "preview",
   "device",
   "assistant",
+  "assistant-room",
   "terminal",
   "pull-request",
   "pull-requests",
@@ -47,6 +48,7 @@ export const deviceSurfaceId = (target: Pick<DeviceTabTarget, "hostId" | "device
 
 export type RightPanelSurface =
   | { id: "assistant"; kind: "assistant" }
+  | { id: "assistant-room"; kind: "assistant-room" }
   | { id: `browser:${string}`; kind: "preview"; resourceId: string }
   | { id: "browser:new"; kind: "preview"; resourceId: null }
   | { id: "device" | `device:${string}`; kind: "device"; target?: DeviceTabTarget; title?: string }
@@ -213,6 +215,8 @@ const singletonSurface = (
       return { id: "workflows", kind };
     case "assistant":
       return { id: "assistant", kind };
+    case "assistant-room":
+      return { id: "assistant-room", kind };
     case "device":
       return { id: "device", kind };
     case "chat":

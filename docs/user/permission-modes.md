@@ -5,8 +5,9 @@ composer; it applies to that thread.
 
 Set the default for new threads in **Settings → General → New threads → Permissions**.
 Projects can override the environment default. New threads use this setting rather than the
-mode of the thread you were viewing. The initial default is **Full access**; existing threads
-and modes you choose in a draft keep their permissions.
+mode of the thread you were viewing. A new installation starts with **Auto**. An installation
+upgraded from an earlier version keeps the default it already had (**Full access**) until you
+change it in Settings. Existing threads and modes you choose in a draft keep their permissions.
 
 | Mode                  | Behavior                                                                              |
 | --------------------- | ------------------------------------------------------------------------------------- |
@@ -17,6 +18,13 @@ and modes you choose in a draft keep their permissions.
 
 Approve or reject requests in the conversation to let the agent continue. Permission modes do
 not prevent the agent from asking questions about the task.
+
+## Devices paired with limited access
+
+A device paired from **Settings → Connections** can use **Supervised**, **Auto-accept edits**, and
+**Auto**, but not **Full access**: its mode picker disables **Full access**, and it cannot start or
+continue a thread that already runs in **Full access**. Create the pairing link with **Allow full
+access on this device** to remove the limit. See [remote access](./remote-access.md#what-a-paired-device-can-do).
 
 ## Provider differences
 

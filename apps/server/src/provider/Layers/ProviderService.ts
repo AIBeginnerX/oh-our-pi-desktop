@@ -1577,7 +1577,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       }
 
       const inputTextWithCitations =
-        parsed.input === undefined ? undefined : expandAssistantCitationsForProvider(parsed.input);
+        parsed.input === undefined || sendOptions?.assistantRoom !== undefined
+          ? parsed.input
+          : expandAssistantCitationsForProvider(parsed.input);
       if (inputTextWithCitations !== parsed.input) {
         yield* decodeInputOrValidationError({
           operation: "ProviderService.sendTurn",
@@ -1748,6 +1750,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         if (
           input.input &&
           skillTrial === undefined &&
+          sendOptions?.assistantRoom === undefined &&
           FOREIGN_SKILL_MENTION.test(input.input) &&
           Option.isSome(snapshots)
         ) {
@@ -1806,6 +1809,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               // on the memory path, the check/binding/registry re-observation —
               // runs before the adapter effect is ever built. The admission
               // recorded inside is what a later Revoked error compensates.
+              const room = sendOptions?.assistantRoom;
+              if (
+                room !== undefined &&
+                ((room.review &&
+                  (routed.adapter.provider !== "codex" ||
+                    routed.runtimeMode !== "approval-required")) ||
+                  !(yield* room.maySubmit))
+              ) {
+                return yield* toValidationError(
+                  "ProviderService.sendTurn",
+                  "Assistant room delivery is no longer eligible.",
+                );
+              }
               const enterAdapter = (admission?: ProviderSendTurnAdmission) =>
                 Effect.suspend<
                   ProviderTurnStartResult,

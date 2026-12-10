@@ -11,8 +11,10 @@ import { normalizeThreadPullRequestKey } from "@t3tools/shared/threadPullRequest
 import { useProjects, useServerConfigs, useThreadShell, useThreadShells } from "~/state/entities";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
+import { useEnvironmentAccessTier } from "~/state/session";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { openCommandPalette } from "~/commandPaletteBus";
+import { tierCanOperate } from "../chat/runtimeModeCeiling.logic";
 import { Button } from "../ui/button";
 import { Command, CommandInput, CommandItem, CommandList } from "../ui/command";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
@@ -72,6 +74,7 @@ function EnabledPullRequestThreadLinks({
     setLastRelations(relations.data);
   }
   const [pending, setPending] = useState(false);
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(environmentId));
 
   const changeLink = async (threadId: ThreadId, remove: boolean) => {
     if (parsed === null || pending) return;
@@ -100,6 +103,8 @@ function EnabledPullRequestThreadLinks({
   };
 
   if (parsed === null || (!linkedHere && !linking.canLink(url))) return null;
+  // Linking and unlinking change the thread, which needs operate scope; the count only reads.
+  if (!canOperate && display !== "count") return null;
   const linkedThreads =
     linking.mode === "multiple" ? ((relations.data ?? lastRelations)?.threads ?? []) : [];
   const linkedThreadsLabel =

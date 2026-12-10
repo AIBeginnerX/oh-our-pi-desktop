@@ -37,6 +37,7 @@ import ProjectScriptsControl, {
   type ProjectScriptActionResult,
 } from "../ProjectScriptsControl";
 import { OpenInPicker } from "./OpenInPicker";
+import { tierCanOperate } from "./runtimeModeCeiling.logic";
 import { useRemoteOpenState, type RemoteOpenMode } from "../../remoteOpen";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
@@ -65,7 +66,7 @@ import {
 } from "../../state/releaseVerification";
 import { useSelectedChecks } from "../../state/selectedChecks";
 import { useResultUsageDisclosure } from "../../state/resultUsage";
-import { useEnvironmentSessionState } from "../../state/session";
+import { useEnvironmentAccessTier, useEnvironmentSessionState } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
 import { skillSourceFromChecks } from "../settings/ProjectSkillsSection.logic";
 import {
@@ -480,12 +481,12 @@ export const ChatHeader = memo(function ChatHeader({
   isServerThread,
   activeProject,
   openInCwd,
-  activeProjectScripts,
+  activeProjectScripts: projectScriptsForTier,
   preferredScriptId,
   keybindings,
   availableEditors,
   rightPanelOpen,
-  gitCwd,
+  gitCwd: gitCwdForTier,
   onOpenPullRequest,
   onNewThreadInProject,
   onOpenProjectSettings,
@@ -556,6 +557,11 @@ export const ChatHeader = memo(function ChatHeader({
     [actionsContainer, actionsCollapsed],
   );
   if (!actionsCollapsed && actionsOpen) setActionsOpen(false);
+  // Project actions, Open, Git and Checks all start work on the computer. A device that cannot
+  // operate would only see buttons the server refuses, so they are not shown at all.
+  const canOperate = tierCanOperate(useEnvironmentAccessTier(activeThreadEnvironmentId));
+  const activeProjectScripts = canOperate ? projectScriptsForTier : undefined;
+  const gitCwd = canOperate ? gitCwdForTier : null;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
@@ -564,12 +570,14 @@ export const ChatHeader = memo(function ChatHeader({
     activeProjectScripts ? activeProjectCwd : null,
   );
   const remoteOpenState = useRemoteOpenState(activeThreadEnvironmentId);
-  const showOpenInPicker = shouldShowOpenInPicker({
-    activeProjectName,
-    activeThreadEnvironmentId,
-    primaryEnvironmentId,
-    remoteOpenMode: remoteOpenState.mode,
-  });
+  const showOpenInPicker =
+    canOperate &&
+    shouldShowOpenInPicker({
+      activeProjectName,
+      activeThreadEnvironmentId,
+      primaryEnvironmentId,
+      remoteOpenMode: remoteOpenState.mode,
+    });
   const activeThreadRef = useMemo(
     () => scopeThreadRef(activeThreadEnvironmentId, activeThreadId),
     [activeThreadEnvironmentId, activeThreadId],
@@ -770,21 +778,25 @@ export const ChatHeader = memo(function ChatHeader({
             onRequestMenuClose={() => setActionsOpen(false)}
             onAvailabilityChange={onReleaseActionAvailabilityChange}
           />
-          {actionsCollapsed &&
-            (activeProjectScripts ||
-              showOpenInPicker ||
-              (activeProjectName && gitCwd) ||
-              releaseActionVisible) && <MenuSeparator />}
-          <SelectedChecksControl
-            key={`selected-checks:${activeThreadEnvironmentId}:${activeThreadId}:${activeProject?.id ?? "none"}`}
-            environmentId={activeThreadEnvironmentId}
-            threadId={activeThreadId}
-            threadTitle={activeThreadTitle}
-            project={activeProject}
-            scripts={activeProjectScripts}
-            collapsed={actionsCollapsed}
-            onRequestMenuClose={() => setActionsOpen(false)}
-          />
+          {canOperate && (
+            <>
+              {actionsCollapsed &&
+                (activeProjectScripts ||
+                  showOpenInPicker ||
+                  (activeProjectName && gitCwd) ||
+                  releaseActionVisible) && <MenuSeparator />}
+              <SelectedChecksControl
+                key={`selected-checks:${activeThreadEnvironmentId}:${activeThreadId}:${activeProject?.id ?? "none"}`}
+                environmentId={activeThreadEnvironmentId}
+                threadId={activeThreadId}
+                threadTitle={activeThreadTitle}
+                project={activeProject}
+                scripts={activeProjectScripts}
+                collapsed={actionsCollapsed}
+                onRequestMenuClose={() => setActionsOpen(false)}
+              />
+            </>
+          )}
         </>
       )}
     </>
@@ -804,24 +816,34 @@ export const ChatHeader = memo(function ChatHeader({
         {activeProject ? (
           <>
             <WorkspaceBreadcrumbItem className="shrink">
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label={`New thread in ${activeProjectName}`}
-                      onClick={onNewThreadInProject}
-                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-                    />
-                  }
-                >
+              {canOperate ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        aria-label={`New thread in ${activeProjectName}`}
+                        onClick={onNewThreadInProject}
+                        className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                      />
+                    }
+                  >
+                    <ProjectFavicon project={activeProject} className="size-3.5" />
+                    <WorkspaceBreadcrumbText className="max-w-40">
+                      {activeProjectName}
+                    </WorkspaceBreadcrumbText>
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">New thread in {activeProjectName}</TooltipPopup>
+                </Tooltip>
+              ) : (
+                // A device that cannot operate cannot start a thread, so the project is a label.
+                <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-muted-foreground">
                   <ProjectFavicon project={activeProject} className="size-3.5" />
                   <WorkspaceBreadcrumbText className="max-w-40">
                     {activeProjectName}
                   </WorkspaceBreadcrumbText>
-                </TooltipTrigger>
-                <TooltipPopup side="top">New thread in {activeProjectName}</TooltipPopup>
-              </Tooltip>
+                </span>
+              )}
             </WorkspaceBreadcrumbItem>
             <WorkspaceBreadcrumbSeparator>
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
@@ -842,7 +864,7 @@ export const ChatHeader = memo(function ChatHeader({
               onFocus={(event) => event.currentTarget.select()}
               onKeyDown={handleRenameKeyDown}
             />
-          ) : isServerThread ? (
+          ) : isServerThread && canOperate ? (
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -900,7 +922,7 @@ export const ChatHeader = memo(function ChatHeader({
                 showOpenInPicker ||
                 (activeProjectName && gitCwd) ||
                 releaseActionVisible ||
-                isServerThread)
+                (isServerThread && canOperate))
                 ? undefined
                 : "hidden"
             }
