@@ -1,6 +1,16 @@
 {
   "versions": [
     {
+      "version": "0.0.172",
+      "date": "2026-12-19",
+      "highlights": [
+        {
+          "en": "Fixes: an errand another account started just before you opened the Assistant inbox panel now appears within a few seconds, without reopening the panel.",
+          "ko": "수정: 어시스턴트 받은편지함 패널을 열기 직전에 다른 계정에서 시작된 심부름이, 패널을 다시 열지 않아도 몇 초 안에 나타납니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.171",
       "date": "2026-12-19",
       "highlights": [

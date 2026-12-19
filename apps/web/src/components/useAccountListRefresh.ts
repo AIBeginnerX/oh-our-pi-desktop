@@ -1,9 +1,9 @@
 import { useEffect, useRef } from "react";
 
-import { reopensWithSettledList } from "./AssistantInboxPanel.logic";
+import { reopenRefreshDelay } from "./AssistantInboxPanel.logic";
 
 /**
- * Keeps the assistant account list fresh for the inbox panel: one re-read when the panel
+ * Keeps the assistant account list fresh for the inbox panel: one re-read after the panel
  * opens on a result it already held, then slow polling while `watching`.
  */
 export function useAccountListRefresh(
@@ -17,12 +17,22 @@ export function useAccountListRefresh(
 ) {
   const { refresh, isPending, dataUpdatedAt, error } = query;
 
-  // A reopened panel is handed the result it had when it closed, so ask again once.
-  const opened = useRef(false);
+  // A reopened panel is handed the result it had when it closed, so ask again once. A read that
+  // starts while the panel waits to ask makes the list current, and the wait is dropped.
+  const current = useRef(false);
   useEffect(() => {
-    if (opened.current) return;
-    opened.current = true;
-    if (reopensWithSettledList({ dataUpdatedAt, error, isPending }, Date.now())) refresh();
+    if (current.current) return;
+    const delay = reopenRefreshDelay({ dataUpdatedAt, error, isPending }, Date.now());
+    const ask = () => {
+      current.current = true;
+      refresh();
+    };
+    if (delay === null) current.current = true;
+    else if (delay === 0) ask();
+    else {
+      const timer = setTimeout(ask, delay);
+      return () => clearTimeout(timer);
+    }
   }, [refresh, dataUpdatedAt, error, isPending]);
 
   // The account list is not pushed. Listing it runs every account's connector, so poll it

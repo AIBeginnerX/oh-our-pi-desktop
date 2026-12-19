@@ -13,7 +13,7 @@ import {
   otherAccountActivity,
   pickInboxAccount,
   classifyInboxSendResult,
-  reopensWithSettledList,
+  reopenRefreshDelay,
   restoreFailedInboxSend,
   shouldFollowInboxBottom,
   splitReplyLinks,
@@ -353,19 +353,21 @@ describe("other accounts in progress", () => {
     ).toBe(true);
   });
 
-  it("asks again on reopen only when the result it was handed has had time to go stale", () => {
+  it("asks again on reopen once the result it was handed has had time to go stale", () => {
     const now = 1_000_000;
     const held = (age: number) => ({ dataUpdatedAt: now - age, error: null, isPending: false });
     const first = { dataUpdatedAt: null, error: null, isPending: true };
-    expect(reopensWithSettledList(first, now)).toBe(false);
-    expect(reopensWithSettledList(held(60_000), now)).toBe(true);
-    expect(reopensWithSettledList(held(5_000), now)).toBe(true);
+    expect(reopenRefreshDelay(first, now)).toBeNull();
+    expect(reopenRefreshDelay({ ...first, isPending: false }, now)).toBeNull();
+    expect(reopenRefreshDelay(held(60_000), now)).toBe(0);
+    expect(reopenRefreshDelay(held(5_000), now)).toBe(0);
     // A page reload restores the panel just after its own first read lands.
-    expect(reopensWithSettledList(held(4_999), now)).toBe(false);
-    expect(reopensWithSettledList(held(0), now)).toBe(false);
+    expect(reopenRefreshDelay(held(4_999), now)).toBe(1);
+    expect(reopenRefreshDelay(held(300), now)).toBe(4_700);
+    expect(reopenRefreshDelay(held(0), now)).toBe(5_000);
     const failed = { dataUpdatedAt: null, error: "failed", isPending: false };
-    expect(reopensWithSettledList(failed, now)).toBe(true);
-    expect(reopensWithSettledList({ ...held(60_000), isPending: true }, now)).toBe(false);
-    expect(reopensWithSettledList({ ...failed, isPending: true }, now)).toBe(false);
+    expect(reopenRefreshDelay(failed, now)).toBe(0);
+    expect(reopenRefreshDelay({ ...held(60_000), isPending: true }, now)).toBeNull();
+    expect(reopenRefreshDelay({ ...failed, isPending: true }, now)).toBeNull();
   });
 });

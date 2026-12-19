@@ -184,16 +184,18 @@ export function watchesOtherAccounts(
   );
 }
 
-// A list that landed this recently is the panel's own first read, not one it was handed.
+// A list that landed this recently may be the panel's own first read, so it is not asked for
+// again until it is this old.
 const JUST_READ_MS = 5_000;
 
+// How long a panel that just opened waits before it asks again, or null when it does not ask.
 // A panel that opens onto a list read earlier, or onto an earlier failure, is not told when
 // that result goes out of date. One still being read is about to be current.
-export function reopensWithSettledList(
+export function reopenRefreshDelay(
   query: { dataUpdatedAt: number | null; error: string | null; isPending: boolean },
   now: number,
 ) {
-  if (query.isPending) return false;
-  if (query.dataUpdatedAt !== null) return now - query.dataUpdatedAt >= JUST_READ_MS;
-  return query.error !== null;
+  if (query.isPending) return null;
+  if (query.dataUpdatedAt !== null) return Math.max(0, JUST_READ_MS - (now - query.dataUpdatedAt));
+  return query.error !== null ? 0 : null;
 }

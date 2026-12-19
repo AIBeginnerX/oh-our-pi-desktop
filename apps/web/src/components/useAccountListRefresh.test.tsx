@@ -17,6 +17,8 @@ const fresh: Props["query"] = { dataUpdatedAt: null, error: null, isPending: tru
 const NOW = 1_000_000;
 // A list read a minute ago, as a panel closed for a while is handed.
 const settled: Props["query"] = { dataUpdatedAt: NOW - 60_000, error: null, isPending: false };
+// A list read just before the panel mounted, as a page reload hands it.
+const justRead: Props["query"] = { ...settled, dataUpdatedAt: NOW - 300 };
 // Nothing held and nothing running, so the reopen refresh stays out of the polling counts.
 const idle: Props["query"] = { dataUpdatedAt: null, error: null, isPending: false };
 
@@ -66,8 +68,29 @@ describe("account list reopen refresh", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
-  it("does not refresh a list that landed just before the panel mounted", () => {
-    act(() => mount({ query: { ...settled, dataUpdatedAt: NOW - 300 }, watching: false }));
+  it("waits for a list that landed just before the panel mounted to age, then refreshes once", () => {
+    act(() => mount({ query: justRead, watching: false }));
+    advance(4_699);
+    expect(refresh).toHaveBeenCalledTimes(0);
+    advance(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    advance(60_000);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops the delayed refresh when another read starts first", () => {
+    act(() => mount({ query: justRead, watching: false }));
+    update({ query: { ...justRead, isPending: true }, watching: false });
+    advance(10_000);
+    update({ query: { ...settled, dataUpdatedAt: NOW + 10_000 }, watching: false });
+    advance(60_000);
+    expect(refresh).toHaveBeenCalledTimes(0);
+  });
+
+  it("drops the delayed refresh after unmount", () => {
+    act(() => mount({ query: justRead, watching: false }));
+    act(() => renderer?.unmount());
+    advance(60_000);
     expect(refresh).toHaveBeenCalledTimes(0);
   });
 
