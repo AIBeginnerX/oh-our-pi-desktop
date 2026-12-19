@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "0.0.171",
+      "date": "2026-12-19",
+      "highlights": [
+        {
+          "en": "Assistant inbox and Assistant room: web addresses in an assistant's reply are now links. A link shows the whole address and opens exactly the address you see.",
+          "ko": "어시스턴트 받은편지함과 대화방: 비서의 답에 적힌 웹 주소를 눌러 열 수 있습니다. 링크에는 주소 전체가 보이고, 보이는 주소가 그대로 열립니다."
+        },
+        {
+          "en": "The Assistant inbox panel lists other accounts with an errand in progress above the conversation, with accounts waiting for your answer first. Select one to switch to it.",
+          "ko": "어시스턴트 받은편지함 패널의 대화 위에, 심부름이 진행 중인 다른 계정이 표시됩니다. 내 답을 기다리는 계정이 먼저 나오고, 누르면 그 계정으로 바뀝니다."
+        },
+        {
+          "en": "Fixes: reopening the Assistant inbox panel reads the account list again instead of showing the one from when it was closed.",
+          "ko": "수정: 어시스턴트 받은편지함 패널을 닫았다 다시 열면, 닫을 때의 계정 목록 대신 목록을 새로 읽습니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.170",
       "date": "2026-12-10",
       "highlights": [

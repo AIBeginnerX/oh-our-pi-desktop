@@ -43,6 +43,7 @@ import {
   roomForwardReason,
   roomForwardTargetUnguarded,
 } from "./AssistantRoomPanel.logic";
+import { AssistantReplyText } from "./AssistantReplyText";
 import { Button } from "./ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./ui/collapsible";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
@@ -378,7 +379,7 @@ export default function AssistantRoomPanel({
                   : bubble.source}
               </p>
               <p className="whitespace-pre-wrap break-words rounded-lg bg-muted px-3 py-2 text-sm">
-                {bubble.text}
+                {bubble.kind === "reply" ? <AssistantReplyText text={bubble.text} /> : bubble.text}
               </p>
               {bubble.running && (
                 <p className="text-xs text-muted-foreground">{t("Thread is running…")}</p>

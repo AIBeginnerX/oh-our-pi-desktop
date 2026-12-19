@@ -1,6 +1,12 @@
 import type { MessageCatalog } from "./types";
 
 export const ASSISTANT_INBOX_MESSAGES: MessageCatalog = {
+  "Other accounts in progress": {
+    ko: "다른 계정에서 진행 중",
+    ja: "他のアカウントで進行中",
+    "zh-CN": "其他账号进行中",
+    es: "En curso en otras cuentas",
+  },
   account_room_busy: {
     ko: "어시스턴트 방에서 이 계정을 사용 중입니다",
     ja: "アシスタントルームがこのアカウントを使用中です",

@@ -10,10 +10,14 @@ import { describe, expect, it } from "vite-plus/test";
 import { applyInboxUpdate, mergeOlderInboxPage } from "~/state/assistantInbox.logic";
 import {
   inboxAccountOptions,
+  otherAccountActivity,
   pickInboxAccount,
   classifyInboxSendResult,
+  reopensWithSettledList,
   restoreFailedInboxSend,
   shouldFollowInboxBottom,
+  splitReplyLinks,
+  watchesOtherAccounts,
 } from "./AssistantInboxPanel.logic";
 
 function entry(n: number, text?: string): AssistantInboxEntry {
@@ -174,5 +178,194 @@ describe("account labels", () => {
       { value: "connector:three", label: "Other" },
     ]);
     expect(inboxAccountOptions([])).toEqual([]);
+  });
+});
+
+describe("reply links", () => {
+  const links = (text: string) =>
+    splitReplyLinks(text)
+      .filter((part) => part.href !== undefined)
+      .map((part) => part.href);
+
+  it("links a web address and leaves the surrounding text alone", () => {
+    expect(splitReplyLinks("see https://example.com/a?b=1#c now")).toEqual([
+      { text: "see " },
+      { text: "https://example.com/a?b=1#c", href: "https://example.com/a?b=1#c" },
+      { text: " now" },
+    ]);
+    expect(splitReplyLinks("no address here")).toEqual([{ text: "no address here" }]);
+    expect(splitReplyLinks("")).toEqual([]);
+    expect(links("a http://one.example/x\nb HTTPS://two.example")).toEqual([
+      "http://one.example/x",
+      "HTTPS://two.example",
+    ]);
+  });
+
+  it("shows exactly the address it opens and never drops a character", () => {
+    for (const text of [
+      "[은행](https://evil.example/login) 에서 확인",
+      "**https://example.com** 그리고 (https://example.com/a).",
+      "https://example.com/path을 보세요. https://bank.example@evil.example/",
+      "줄1 https://a.example\n줄2 <https://b.example/x>, 끝",
+    ]) {
+      const parts = splitReplyLinks(text);
+      expect(parts.map((part) => part.text).join("")).toBe(text);
+      for (const part of parts) if (part.href !== undefined) expect(part.href).toBe(part.text);
+    }
+  });
+
+  it("stops the address before punctuation and text that only follows it", () => {
+    expect(links("끝. https://example.com.")).toEqual(["https://example.com"]);
+    expect(links("(https://example.com/a)")).toEqual(["https://example.com/a"]);
+    expect(links("https://en.wikipedia.org/wiki/A_(b)")).toEqual([
+      "https://en.wikipedia.org/wiki/A_(b)",
+    ]);
+    expect(links("**https://example.com**")).toEqual(["https://example.com"]);
+    expect(links("[은행](https://evil.example/login)")).toEqual(["https://evil.example/login"]);
+    expect(links("https://example.com/path을 보세요")).toEqual(["https://example.com/path"]);
+    expect(links('<https://example.com/a>, "https://example.com/b"')).toEqual([
+      "https://example.com/a",
+      "https://example.com/b",
+    ]);
+  });
+
+  it("leaves addresses that are not plain web addresses as text", () => {
+    for (const text of [
+      "https://bank.example@evil.example/",
+      "https://user:pw@example.com/",
+      "javascript:alert(1)",
+      "ftp://files.example/a",
+      "file:///etc/passwd",
+      "www.example.com",
+      "http://",
+      "https://.",
+      "https://한글.example/a",
+      `https://example.com/${"a".repeat(2100)}`,
+      `https://example.com/${")".repeat(3000)}`,
+    ]) {
+      expect(links(text)).toEqual([]);
+    }
+  });
+
+  it("does not link a host that runs on into text the reader could take for the host", () => {
+    for (const text of [
+      "https://bank.co\u200Bm/login",
+      "https://bank.c\u043E\u043C",
+      "https://bank.co\uFF4D",
+      "https://bank.co.\u043C",
+      "https://bank.co\u{1D426}",
+      "https://bank.co\uFEFFm",
+      "https://bank.co\u200Am",
+      "https://bank.co\u00A0m",
+      "https://bank.co\u3164m",
+      "https://bank.co\u302Am",
+      "https://bank.co?\u200Bm",
+      "https://micros\u3007ft.com",
+    ]) {
+      expect(links(text)).toEqual([]);
+    }
+    expect(links("https://example.com을 보세요")).toEqual(["https://example.com"]);
+    expect(links("https://example.com。次")).toEqual(["https://example.com"]);
+    expect(links("https://example.com/a\u200Bb")).toEqual(["https://example.com/a"]);
+  });
+
+  it("links an address only when the host it shows is the host it opens", () => {
+    for (const text of [
+      "https://exa%6dple.com/",
+      "http://0x7f.0.0.1/",
+      "http://2130706433/",
+      "https://example.com%2Fa.evil.example/",
+    ]) {
+      expect(links(text)).toEqual([]);
+    }
+    for (const text of [
+      "https://EXAMPLE.com/a",
+      "https://example.com:8443/a",
+      "http://localhost:3000",
+      "http://192.168.0.10/x",
+      "https://xn--9t4b11yi5a.example/",
+      "https://example.com?q=1",
+    ]) {
+      expect(links(text)).toEqual([text]);
+    }
+  });
+});
+
+describe("other accounts in progress", () => {
+  const account = (
+    accountKey: string,
+    status?: "waiting" | "needs_input" | "replied",
+    overrides: { label?: string; loggedIn?: boolean } = {},
+  ) => ({
+    accountKey,
+    label: overrides.label ?? accountKey,
+    loggedIn: overrides.loggedIn ?? true,
+    ...(status ? { exchange: { exchangeId: `x-${accountKey}`, threadId: "t", status } } : {}),
+  });
+
+  it("lists the accounts other than the open one that have an errand, input first", () => {
+    const accounts = [
+      account("open", "needs_input"),
+      account("idle"),
+      account("waiting", "waiting"),
+      account("asks", "needs_input"),
+      account("replied", "replied"),
+    ];
+    expect(otherAccountActivity(accounts, "open")).toEqual([
+      { accountKey: "asks", label: "asks", status: "needs_input", needsInput: true },
+      { accountKey: "waiting", label: "waiting", status: "waiting", needsInput: false },
+      { accountKey: "replied", label: "replied", status: "replied", needsInput: false },
+    ]);
+    expect(otherAccountActivity([account("open", "needs_input")], "open")).toEqual([]);
+    expect(otherAccountActivity([], undefined)).toEqual([]);
+  });
+
+  it("tells same-named accounts apart", () => {
+    const accounts = [
+      account("connector:one", undefined, { label: "피클" }),
+      account("connector:two", "waiting", { label: "피클" }),
+    ];
+    expect(otherAccountActivity(accounts, "connector:one")).toEqual([
+      {
+        accountKey: "connector:two",
+        label: "피클 (connector:two)",
+        status: "waiting",
+        needsInput: false,
+      },
+    ]);
+  });
+
+  it("watches other accounts only while one of them has an errand", () => {
+    expect(watchesOtherAccounts([account("open", "waiting")], "open")).toBe(false);
+    expect(watchesOtherAccounts([account("open"), account("other")], "open")).toBe(false);
+    expect(watchesOtherAccounts([account("open"), account("other", "waiting")], "open")).toBe(true);
+    expect(
+      watchesOtherAccounts(
+        [account("open"), account("out", undefined, { loggedIn: false })],
+        "open",
+      ),
+    ).toBe(false);
+    expect(
+      watchesOtherAccounts(
+        [account("open"), account("out", "waiting", { loggedIn: false })],
+        "open",
+      ),
+    ).toBe(true);
+  });
+
+  it("asks again on reopen only when the result it was handed has had time to go stale", () => {
+    const now = 1_000_000;
+    const held = (age: number) => ({ dataUpdatedAt: now - age, error: null, isPending: false });
+    const first = { dataUpdatedAt: null, error: null, isPending: true };
+    expect(reopensWithSettledList(first, now)).toBe(false);
+    expect(reopensWithSettledList(held(60_000), now)).toBe(true);
+    expect(reopensWithSettledList(held(5_000), now)).toBe(true);
+    // A page reload restores the panel just after its own first read lands.
+    expect(reopensWithSettledList(held(4_999), now)).toBe(false);
+    expect(reopensWithSettledList(held(0), now)).toBe(false);
+    const failed = { dataUpdatedAt: null, error: "failed", isPending: false };
+    expect(reopensWithSettledList(failed, now)).toBe(true);
+    expect(reopensWithSettledList({ ...held(60_000), isPending: true }, now)).toBe(false);
+    expect(reopensWithSettledList({ ...failed, isPending: true }, now)).toBe(false);
   });
 });

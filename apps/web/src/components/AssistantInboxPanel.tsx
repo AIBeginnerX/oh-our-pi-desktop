@@ -18,16 +18,20 @@ import {
 import { useAtomCommand } from "~/state/use-atom-command";
 import {
   inboxAccountOptions,
+  otherAccountActivity,
   pickInboxAccount,
   classifyInboxSendResult,
   restoreFailedInboxSend,
   shouldFollowInboxBottom,
+  watchesOtherAccounts,
 } from "./AssistantInboxPanel.logic";
+import { AssistantReplyText } from "./AssistantReplyText";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { Textarea } from "./ui/textarea";
+import { useAccountListRefresh } from "./useAccountListRefresh";
 
 // Unsent main messages per environment and account, kept only while the page is open.
 // Card answers and login codes never go here.
@@ -323,7 +327,7 @@ function InboxTimeline({
               <div key={entry.n} className={own ? "ms-auto max-w-[90%]" : "me-auto max-w-[90%]"}>
                 <p className="text-xs text-muted-foreground">{t(own ? "Me" : "Assistant")}</p>
                 <p className="whitespace-pre-wrap break-words rounded-lg bg-muted px-3 py-2 text-sm">
-                  {entry.text}
+                  {entry.kind === "reply" ? <AssistantReplyText text={entry.text} /> : entry.text}
                 </p>
               </div>
             );
@@ -380,6 +384,9 @@ export default function AssistantInboxPanel({ environmentId }: { environmentId: 
   );
   const account = pickInboxAccount(accounts, selectedKey);
   const accountOptions = inboxAccountOptions(accounts);
+  const otherActivity = otherAccountActivity(accounts, account?.accountKey);
+  const watching = watchesOtherAccounts(accounts, account?.accountKey);
+  useAccountListRefresh(query, watching);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
@@ -402,6 +409,24 @@ export default function AssistantInboxPanel({ environmentId }: { environmentId: 
                 ))}
               </SelectPopup>
             </Select>
+            {otherActivity.length > 0 && (
+              <div
+                role="group"
+                aria-label={t("Other accounts in progress")}
+                className="mt-2 flex flex-wrap gap-1"
+              >
+                {otherActivity.map((item) => (
+                  <Button
+                    key={item.accountKey}
+                    size="xs"
+                    variant={item.needsInput ? "warning-outline" : "outline"}
+                    onClick={() => setSelectedKey(item.accountKey)}
+                  >
+                    {item.label} · {t(exchangeLabels[item.status])}
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
           <InboxTimeline
             key={JSON.stringify([environmentId, account.accountKey])}

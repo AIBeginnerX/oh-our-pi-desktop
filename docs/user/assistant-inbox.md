@@ -58,7 +58,9 @@ OOP. Codes and addresses you paste are passed to the connector only.
   is in progress at a time.
 - **In the panel:** open **Assistant inbox** from the right panel's add menu to
   read the conversation, answer the assistant's questions, and send follow-ups.
-  Your panel messages count as part of the errand in progress.
+  Your panel messages count as part of the errand in progress. Other accounts
+  with an errand in progress show their status above the conversation, and you
+  can switch to one from there.
 
 In the terminal, use [the Assistant inbox commands](terminal-app.md#assistant-inbox) to
 read and send messages, choose a numbered answer, or cancel the exchange.
@@ -113,7 +115,8 @@ that account.
 
 ## Safety
 
-- Assistant replies are untrusted text.
+- Assistant replies are untrusted text. A web address in a reply opens in your
+  browser, exactly as it appears in the text.
 - Agents cannot answer the assistant's cards. Choices, payment, call, and send
   confirmations, one-time codes, and sign-ins are for you, in the panel or the
   service's app.
