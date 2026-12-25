@@ -1,6 +1,16 @@
 {
   "versions": [
     {
+      "version": "0.0.174",
+      "date": "2026-12-26",
+      "highlights": [
+        {
+          "en": "Fixes: the public download page has installers and app updates again. Version 0.0.173 was published there without them. The app itself works the same as 0.0.173.",
+          "ko": "수정: 공개 다운로드 페이지에서 설치 파일과 앱 업데이트를 다시 받을 수 있습니다. 0.0.173은 설치 파일 없이 공개됐습니다. 앱의 기능은 0.0.173과 같습니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.173",
       "date": "2026-12-25",
       "highlights": [

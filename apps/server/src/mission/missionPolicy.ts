@@ -4,10 +4,10 @@
  *
  * @module missionPolicy
  */
-import { forbiddenChanges } from "../../scripts/loopPolicy.ts";
 import { overlappingWriteScopes } from "../crew/crewLogic.ts";
 import { pathInScope } from "../crew/crewScope.ts";
 import type { Mission, MissionTask } from "./missionRecord.ts";
+import { protectedChanges } from "./protectedPaths.ts";
 
 export const MISSION_MAX_TASKS = 200;
 const MISSION_MAX_AGENTS = 3;
@@ -76,7 +76,7 @@ export function judgeScope(
 ): { readonly outside: ReadonlyArray<string>; readonly refused: string | null } {
   const outside = changed.filter((file) => !pathInScope(file, task.writeScope));
   const guarded = [
-    ...forbiddenChanges(outside),
+    ...protectedChanges(outside),
     ...outside.filter((file) => pathInScope(file, ONE_AT_A_TIME)),
   ];
   if (guarded.length > 0) {
