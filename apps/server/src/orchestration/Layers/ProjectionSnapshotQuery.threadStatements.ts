@@ -21,6 +21,7 @@ import {
   ProjectIdLookupInput,
   ProjectionImportedAgentSessionSourcesRowSchema,
   ThreadIdLookupInput,
+  ThreadRowLookupInput,
   TurnStartMessageLookupInput,
   ThreadActivityKindsLookupInput,
   ThreadActivityIdsLookupInput,
@@ -80,9 +81,9 @@ export const makeProjectionThreadStatements = (sql: SqlClient.SqlClient) => {
   });
 
   const getActiveThreadRowById = SqlSchema.findOneOption({
-    Request: ThreadIdLookupInput,
+    Request: ThreadRowLookupInput,
     Result: ProjectionThreadDbRowSchema,
-    execute: ({ threadId }) =>
+    execute: ({ threadId, includeArchived }) =>
       sql`
         SELECT
           thread_id AS "threadId",
@@ -121,7 +122,7 @@ export const makeProjectionThreadStatements = (sql: SqlClient.SqlClient) => {
         FROM projection_threads
         WHERE thread_id = ${threadId}
           AND deleted_at IS NULL
-          AND archived_at IS NULL
+          ${includeArchived ? sql`` : sql`AND archived_at IS NULL`}
         LIMIT 1
       `,
   });

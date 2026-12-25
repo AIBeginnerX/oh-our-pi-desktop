@@ -75,6 +75,7 @@ export const CREW_LEAD_REFUSAL =
 export const STOP_WAIT_SECONDS = 20;
 export const STOPPED_WITH_LEAD = "Stopped with the lead turn.";
 export const STOPPED_ON_REQUEST = "Stopped on request.";
+export const STOPPED_WITH_MISSION = "Stopped with its mission.";
 export const DELETED_LEAD = "Stopped because the lead thread was deleted.";
 // A provider that just failed (sign-in, balance, outage) is skipped by new chains for a while,
 // so parallel tasks do not each spend a minute rediscovering the same failure.
@@ -110,6 +111,11 @@ export interface CrewTaskRecord {
   readonly worktree?: CrewWorktree | undefined;
   /** The worktree is a candidate: its changes are kept for the lead to pick from, never merged. */
   readonly candidate?: boolean | undefined;
+  /**
+   * Set when a mission handed the task out, not a lead turn. Stopping the lead leaves it running,
+   * its worktree is the mission's to read and remove, and its report goes to the mission alone.
+   */
+  readonly owner?: "mission" | undefined;
   /** The model the task runs on now (its latest attempt), for `differentFrom`; memory only. */
   chosen?: ModelSelection | undefined;
   readonly attempts: CrewAttempt[];

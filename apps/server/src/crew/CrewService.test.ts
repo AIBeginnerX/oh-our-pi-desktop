@@ -853,6 +853,40 @@ describe("Crew service restart delivery", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayers)),
   );
 
+  it.effect("does not say a cap-dropped report reached the lead", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      yield* Ref.set(harness.crewOn, true);
+      yield* Ref.set(harness.leadMessage, {
+        id: MessageId.make("lead-follow-up"),
+        role: "user",
+        text: '<oop_crew_follow_up round="4" fixes="0">last follow-up</oop_crew_follow_up>',
+        turnId: TurnId.make("lead-turn"),
+        streaming: false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+      yield* harness.seedTask({
+        ...finishedTask,
+        report: { taskId: "task-1", role: "worker", status: "partial", result: "half done" },
+      });
+      const service = yield* harness.start;
+      const collected = (yield* Ref.get(harness.commands)).filter(
+        (command) =>
+          command.type === "thread.activity.append" && command.activity.kind === "task.collected",
+      );
+      assert.equal(collected.length, 1);
+      const only = collected[0];
+      if (only?.type !== "thread.activity.append") {
+        assert.fail("expected a task.collected activity");
+      }
+      assert.notInclude(only.activity.summary, "reached the lead");
+      assert.include(only.activity.summary, "not delivered to the lead");
+      assert.equal((only.activity.payload as { dropped?: boolean }).dropped, true);
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(testLayers)),
+  );
+
   it.effect("stays quiet about cap-dropped results once the crew is off", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness;

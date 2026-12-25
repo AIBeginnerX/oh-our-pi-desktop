@@ -63,6 +63,8 @@ export const CrewTaskRecoveryState = Schema.Struct({
   ),
   /** The worktree is a candidate: a restart keeps its patch and never merges it. */
   candidate: Schema.optional(Schema.Boolean),
+  /** A mission's task: the mission owns its worktree and is the only one told how it ended. */
+  owner: Schema.optional(Schema.Literal("mission")),
   /** Absent for a task without a TODO list. */
   todos: Schema.optional(Schema.Array(CrewTodoRecovery)),
   /** Ids of items the lead added that the member has not been told about yet. */

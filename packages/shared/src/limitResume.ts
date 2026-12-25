@@ -42,13 +42,13 @@ export function limitResumeOffsetMs(threadId: string): number {
   return hash % LIMIT_RESUME_SPREAD_MS;
 }
 
-const wordsOf = (text: string) =>
+export const wordsOf = (text: string) =>
   text
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
-function windowAppliesToModel(
+export function windowAppliesToModel(
   window: Pick<ServerProviderUsageWindow, "modelFamilies">,
   modelWords: ReadonlySet<string>,
 ): boolean {

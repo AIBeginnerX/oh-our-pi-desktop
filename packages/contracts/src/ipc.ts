@@ -331,6 +331,9 @@ export interface DesktopUpdateState {
       update is staged from a local folder and installed through the macOS
       Installer, which asks for confirmation and does not restart the app. */
   installMode?: "local-package";
+  /** Local packages only: true when installing swaps the app bundle in place, with no Installer
+      and no administrator password. Absent from desktop builds predating it. */
+  installInPlace?: boolean;
   /** True when this build knows the network share its local updates come from. */
   canOpenUpdateSource?: boolean;
   /** Absent from desktop builds predating it. */
@@ -367,6 +370,7 @@ export const DesktopUpdateStateSchema = Schema.Struct({
   errorContext: Schema.NullOr(Schema.Literals(["check", "download", "install"])),
   canRetry: Schema.Boolean,
   installMode: Schema.optionalKey(Schema.Literal("local-package")),
+  installInPlace: Schema.optionalKey(Schema.Boolean),
   canOpenUpdateSource: Schema.optionalKey(Schema.Boolean),
   build: Schema.optionalKey(DesktopBuildInfoSchema),
 });

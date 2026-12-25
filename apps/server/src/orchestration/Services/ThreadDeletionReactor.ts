@@ -15,7 +15,8 @@ import type * as Scope from "effect/Scope";
  */
 export interface ThreadDeletionReactorShape {
   /**
-   * Start reacting to thread.deleted orchestration domain events.
+   * Start reacting to thread.deleted orchestration domain events, and finish in
+   * the background the cleanups an earlier server process left undone.
    *
    * The returned effect must be run in a scope so all worker fibers can be
    * finalized on shutdown.
@@ -25,6 +26,8 @@ export interface ThreadDeletionReactorShape {
   /**
    * Resolves once every thread.deleted at or before the supplied event
    * sequence has been handed to the worker and the worker is empty and idle.
+   * Of the startup recovery it waits only for the thread being cleaned now;
+   * later ones are skipped once their id is live again.
    * A successful thread.create sequence is the fence callers use before the
    * new incarnation can own runtime resources.
    */

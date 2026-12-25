@@ -31,9 +31,11 @@ environment:
 - `command` uses absolute paths. OOP runs it with a minimal environment and
   stops it after 25 seconds.
 - `autoWake` lets a reply start a new turn in the thread that delegated the
-  errand, only when that thread is in approval-required mode. In other modes,
-  or with `autoWake` off, the reply waits in the inbox and the thread shows an
-  approval card (see below). It can only be changed in this file.
+  errand, only when that thread is in approval-required mode and its provider
+  follows OOP's permission modes. ZCode and MiniMax Code do not, so their
+  threads are never woken automatically. Otherwise the reply waits in the inbox
+  and the thread shows an approval card (see below). It can only be changed in
+  this file.
 - Restart OOP after editing the file. Without the file the feature stays off
   and nothing is shown.
 
@@ -73,9 +75,10 @@ service's own app during the errand, so the thread is not woken automatically.
 ## When a reply arrives
 
 - A thread in approval-required mode whose connector has `autoWake` on is woken
-  automatically: the agent is told a reply came and reads it with
-  `assistant_check`.
-- Any other thread (another mode, or `autoWake` off) shows an **Assistant
+  automatically, unless it runs on ZCode or MiniMax Code: the agent is told a
+  reply came and reads it with `assistant_check`.
+- Any other thread (another mode, `autoWake` off, or one of those providers)
+  shows an **Assistant
   reply** card. Nothing reaches the agent until a session that can operate
   approves the card; the agent then reads the reply and continues with the
   thread's own permissions. The agent reads only the replies that have arrived

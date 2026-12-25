@@ -29,7 +29,11 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { gitHubProviderFailure } from "../pullRequest/GitHubPullRequestProvider.ts";
+import { PullRequestProviderError } from "../pullRequest/PullRequestProvider.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import { toPullRequestError } from "../pullRequest/pullRequestServiceSupport.ts";
+import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import {
   OrchestrationEngineService,
@@ -276,6 +280,41 @@ const sweepAgain = Effect.fn("sweepPullRequestSyncHarness")(function* (
   yield* reactor.drain;
 });
 
+/** A failed summary read, shaped by the same mappers the real service uses. */
+function gitHubSummaryFailure(error: GitHubCli.GitHubCliError) {
+  return toPullRequestError("summary")(
+    new PullRequestProviderError({
+      provider: "github",
+      operation: "getChangeRequestSummary",
+      ...gitHubProviderFailure(error),
+      detail: error.detail,
+      cause: error,
+    }),
+  );
+}
+const cliFailure = { command: "gh", cwd: "/repo", cause: new Error("gh failed") } as const;
+const missingPullRequest = () =>
+  gitHubSummaryFailure(new GitHubCli.GitHubPullRequestNotFoundError(cliFailure));
+const transientFailure = () =>
+  gitHubSummaryFailure(new GitHubCli.GitHubCliCommandError(cliFailure));
+
+/** Sweeps every minute and returns the minutes, counted from the start, that asked the host. */
+const minutesAsked = Effect.fn("minutesPullRequestSyncAsked")(function* (
+  fixture: Harness,
+  reactor: PullRequestSyncReactor.PullRequestSyncReactor["Service"],
+  minutes: number,
+) {
+  const asked: number[] = [];
+  let calls = (yield* Ref.get(fixture.summaryCalls)).length;
+  for (let minute = 1; minute <= minutes; minute++) {
+    yield* sweepAgain(fixture, reactor);
+    const next = (yield* Ref.get(fixture.summaryCalls)).length;
+    if (next !== calls) asked.push(minute);
+    calls = next;
+  }
+  return asked;
+});
+
 /** What the reactor would have persisted, so the next sweep sees its own writes. */
 function applySync(
   snapshot: OrchestrationShellSnapshot,
@@ -400,6 +439,104 @@ describe("PullRequestSyncReactor", () => {
             ),
             ["open"],
           );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("asks once a day after the same permanent failure three times in a row", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(7)] })]),
+          summary: () => Effect.fail(missingPullRequest()),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          const day = 24 * 60;
+          assert.deepStrictEqual(yield* minutesAsked(fixture, reactor, 3 + day * 2), [
+            1,
+            3,
+            3 + day,
+            3 + day * 2,
+          ]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("keeps retrying a transient failure at least hourly", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(7)] })]),
+          summary: () => Effect.fail(transientFailure()),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          assert.deepStrictEqual(
+            yield* minutesAsked(fixture, reactor, 183),
+            [1, 3, 7, 15, 31, 63, 123, 183],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("a transient failure in between restarts the permanent failure count", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        let attempt = 0;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(7)] })]),
+          summary: () =>
+            Effect.suspend(() =>
+              Effect.fail(++attempt === 3 ? transientFailure() : missingPullRequest()),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          // Attempts 4 to 6 are the first three permanent failures in a row.
+          assert.deepStrictEqual(yield* minutesAsked(fixture, reactor, 200), [1, 3, 7, 15, 31]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("an explicit refresh asks at once during the daily wait, and success clears it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        let failing = true;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(7)] })]),
+          summary: (input) =>
+            Effect.suspend(() =>
+              failing ? Effect.fail(missingPullRequest()) : Effect.succeed(makeSummary(input)),
+            ),
+        });
+        const refresh = (reactor: PullRequestSyncReactor.PullRequestSyncReactor["Service"]) =>
+          reactor
+            .requestSync({ host: "github.com", repository: "owner/repository", number: 7 })
+            .pipe(Effect.andThen(reactor.drain));
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          assert.deepStrictEqual(yield* minutesAsked(fixture, reactor, 100), [1, 3]);
+          yield* refresh(reactor);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 4);
+          assert.deepStrictEqual(yield* minutesAsked(fixture, reactor, 100), []);
+
+          failing = false;
+          yield* refresh(reactor);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 5);
+          assert.strictEqual((yield* Ref.get(fixture.syncCommands)).length, 1);
+
+          // The next failure starts over: one minute, two minutes, then the daily wait.
+          failing = true;
+          assert.deepStrictEqual(yield* minutesAsked(fixture, reactor, 100), [1, 2, 4]);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

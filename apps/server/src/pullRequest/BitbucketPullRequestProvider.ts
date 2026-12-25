@@ -82,6 +82,12 @@ export function bitbucketProviderFailure(
       ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
     };
   }
+  if (
+    (error._tag === "BitbucketResponseError" || error._tag === "BitbucketResponseBodyReadError") &&
+    (error.status === 403 || error.status === 404)
+  ) {
+    return { reason: "failed", permanent: true };
+  }
   return { reason: "failed" };
 }
 

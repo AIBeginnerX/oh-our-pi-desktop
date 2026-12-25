@@ -4,6 +4,7 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   TurnId,
@@ -39,6 +40,8 @@ import receiptsMigration from "../persistence/Migrations/002_OrchestrationComman
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStore } from "../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import type { ProviderInstance } from "../provider/ProviderDriver.ts";
+import { ProviderInstanceRegistry } from "../provider/Services/ProviderInstanceRegistry.ts";
 import inboxMigration from "../persistence/Migrations/077_AssistantInbox.ts";
 import roomMigration from "../persistence/Migrations/078_AssistantRoom.ts";
 import proposalsMigration from "../persistence/Migrations/080_ThreadProposals.ts";
@@ -484,6 +487,13 @@ const idleEvent = {
   payload: { threadId: wakeThreadId, session: idleSession },
 } as const satisfies OrchestrationEvent;
 const runningSession = { ...idleSession, status: "running", activeTurnId: wakeTurnId } as const;
+// Instance ids are the user's own; only the driver kind says which agent runs the thread.
+const wakeDriverKinds: Readonly<Record<string, string>> = {
+  codex: "codex",
+  "claude-personal": "claudeAgent",
+  "glm-personal": "zcode",
+  "mm-personal": "minimax",
+};
 const wakeTestLayer = Layer.mergeAll(
   NodeServices.layer,
   OrchestrationEventStoreLive,
@@ -581,6 +591,15 @@ const wakeSetup = Effect.fnUntraced(function* (autoWake = true, baseN = 0) {
         }),
         Layer.mock(ProjectionTurnRepository)({
           getPendingTurnStartByThreadId: () => Effect.succeedNone,
+        }),
+        Layer.mock(ProviderInstanceRegistry)({
+          getInstance: (id) =>
+            Effect.sync(() => {
+              const kind = wakeDriverKinds[id];
+              return kind === undefined
+                ? undefined
+                : ({ driverKind: ProviderDriverKind.make(kind) } as ProviderInstance);
+            }),
         }),
         Layer.mock(OrchestrationEngineService)({ dispatch }),
       ),
@@ -1049,6 +1068,38 @@ it.effect("wakes an approval-required thread on its own and raises no card", () 
     assert.equal((yield* h.cards).length, 0);
   }).pipe(Effect.provide(wakeTestLayer)),
 );
+
+it.effect("wakes an approval-required Claude thread on its own", () =>
+  Effect.gen(function* () {
+    const h = yield* wakeSetup();
+    h.transition({
+      modelSelection: { instanceId: ProviderInstanceId.make("claude-personal"), model: "test" },
+    });
+    yield* h.reply();
+    yield* h.change;
+    assert.equal(h.commands.length, 1);
+    assert.equal((yield* h.cards).length, 0);
+  }).pipe(Effect.provide(wakeTestLayer)),
+);
+
+// These agents run tools without asking even in approval-required mode; "removed" has no instance.
+for (const instanceId of ["glm-personal", "mm-personal", "removed"]) {
+  it.effect(`raises a card instead of waking an approval-required ${instanceId} thread`, () =>
+    Effect.gen(function* () {
+      const h = yield* wakeSetup();
+      h.transition({
+        modelSelection: { instanceId: ProviderInstanceId.make(instanceId), model: "test" },
+      });
+      yield* h.reply();
+      yield* h.change;
+      yield* h.idle;
+      yield* h.sweep;
+      assert.equal(h.commands.length, 0);
+      assert.equal((yield* h.cards).length, 1);
+      assert.include(yield* h.load, { status: "replied", woken_n: 0, wake_attempt: 0 });
+    }).pipe(Effect.provide(wakeTestLayer)),
+  );
+}
 
 it.effect("raises a card for an approval-required thread when the account does not auto-wake", () =>
   Effect.gen(function* () {

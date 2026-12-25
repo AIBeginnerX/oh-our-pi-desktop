@@ -94,6 +94,7 @@ import Migration0077 from "./Migrations/077_AssistantInbox.ts";
 import Migration0079 from "./Migrations/079_AuthRuntimeModeCeiling.ts";
 import Migration0080 from "./Migrations/080_ThreadProposals.ts";
 import Migration0081 from "./Migrations/081_ThreadProposalSources.ts";
+import Migration0082 from "./Migrations/082_Missions.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -187,6 +188,7 @@ const migrationEntries = [
   [79, "AuthRuntimeModeCeiling", Migration0079],
   [80, "ThreadProposals", Migration0080],
   [81, "ThreadProposalSources", Migration0081],
+  [82, "Missions", Migration0082],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

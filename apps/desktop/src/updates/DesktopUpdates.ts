@@ -759,9 +759,17 @@ export const make = Effect.gen(function* () {
               staged: previous.value,
             });
           }
-          yield* updateState((current) =>
-            reduceDesktopUpdateStateOnDownloadComplete(current, copied.version),
-          );
+          // The same check installDownloadedUpdate makes, recorded now so the client can word
+          // its install confirmation before the user clicks.
+          const appBundle = LocalPkgUpdates.appBundleOf(environment.appPath);
+          const installInPlace =
+            environment.platform === "darwin" &&
+            appBundle !== undefined &&
+            (yield* LocalPkgUpdates.isAppReplaceableInPlace(appBundle));
+          yield* updateState((current) => ({
+            ...reduceDesktopUpdateStateOnDownloadComplete(current, copied.version),
+            installInPlace,
+          }));
           return copied;
         }),
       );

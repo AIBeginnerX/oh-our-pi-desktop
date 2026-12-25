@@ -25,6 +25,7 @@ import {
   parseGitCloneProgressLine,
   type GitCloneProgressLine,
 } from "../project/gitCloneProgress.ts";
+import { redactRemoteUrl } from "../project/redactRemoteUrl.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
@@ -109,27 +110,6 @@ function toRepositoryInfo(
     url: urls.url,
     sshUrl: urls.sshUrl,
   };
-}
-
-/**
- * The URL clients see. A pasted `https://user:token@host/…` must not travel
- * back over `subscribeProjectClones` to every reader; git still gets the
- * original.
- */
-function redactRemoteUrl(remoteUrl: string): string {
-  try {
-    const url = new URL(remoteUrl);
-    // Clone URLs have no legitimate query; when one is present it is a token.
-    if (url.username.length === 0 && url.password.length === 0 && url.search.length === 0) {
-      return remoteUrl;
-    }
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    return url.toString();
-  } catch {
-    return remoteUrl;
-  }
 }
 
 // Userinfo may itself contain `@`; everything up to the last one before the

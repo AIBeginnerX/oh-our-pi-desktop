@@ -180,6 +180,8 @@ export interface UpdatesHarnessOptions {
   readonly startBackend?: Effect.Effect<void>;
   readonly env?: Record<string, string | undefined>;
   readonly platform?: NodeJS.Platform;
+  /** Path of the running app; defaults to a path that is not inside an app bundle. */
+  readonly appPath?: string;
   /** Contents of the resources/package-type marker a Linux package ships. */
   readonly packageType?: string | undefined;
 }
@@ -314,7 +316,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     platform: options.platform ?? "darwin",
     processArch: options.local ? "arm64" : "x64",
     appVersion: "1.2.3",
-    appPath: "/repo",
+    appPath: options.appPath ?? "/repo",
     isPackaged: true,
     resourcesPath: options.local?.resourcesDirectory ?? "/missing/resources",
     runningUnderArm64Translation: false,

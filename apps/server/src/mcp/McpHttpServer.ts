@@ -37,6 +37,10 @@ import * as CrewService from "../crew/CrewService.ts";
 import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
 import { CrewToolkitHandlersLive } from "./toolkits/crew/handlers.ts";
 import { CrewToolkit } from "./toolkits/crew/tools.ts";
+import * as MissionService from "../mission/MissionService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import { MissionToolkitHandlersLive } from "./toolkits/mission/handlers.ts";
+import { MissionToolkit } from "./toolkits/mission/tools.ts";
 import { MemoryToolkitHandlersLive } from "./toolkits/memory/handlers.ts";
 import { MemoryToolkit } from "./toolkits/memory/tools.ts";
 import { OutsideToolkitHandlersLive } from "./toolkits/outside/handlers.ts";
@@ -765,6 +769,20 @@ export const AssistantInboxToolkitRegistrationLive = Layer.unwrap(
   }),
 );
 
+/** Only where missions are set up; the service resumes a running mission, so it lives here too. */
+export const MissionToolkitRegistrationLive = Layer.unwrap(
+  Effect.map(MissionService.missionsEnabled, (enabled) =>
+    enabled
+      ? McpServer.toolkit(MissionToolkit).pipe(
+          Layer.provide(MissionToolkitHandlersLive),
+          Layer.provide(ProjectionTurnRepositoryLive),
+          Layer.provide(MissionService.layer),
+          Layer.provide(ProcessRunner.layer),
+        )
+      : Layer.empty,
+  ),
+);
+
 export const OutsideToolkitRegistrationLive = McpServer.toolkit(OutsideToolkit).pipe(
   Layer.provide(OutsideToolkitHandlersLive),
   Layer.provide(ProjectionTurnRepositoryLive),
@@ -804,7 +822,10 @@ export const layer = thenRegisterToolkit(
             OutsideToolkitRegistrationLive,
             thenRegisterToolkit(
               DeviceToolkitRegistrationLive,
-              AssistantInboxToolkitRegistrationLive,
+              thenRegisterToolkit(
+                AssistantInboxToolkitRegistrationLive,
+                MissionToolkitRegistrationLive,
+              ),
             ),
           ),
         ),

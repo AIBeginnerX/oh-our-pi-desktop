@@ -109,6 +109,7 @@ import {
   stoppedNote,
   type CrewWorktree,
 } from "./crewWorktree.ts";
+import { hasHeadroom, isUsageStale, windowNamesModel } from "./subscriptionHeadroom.ts";
 import { crewThreadUsage } from "./crewUsage.ts";
 import { makeTeamChecksReader } from "./crewTeamChecks.ts";
 import {
@@ -158,6 +159,7 @@ import {
   crewFallbackNote,
   crewThreadCreationCommandId,
   CANDIDATE_CHECKOUT_PROMPT,
+  MISSION_CHECKOUT_PROMPT,
   ISOLATED_CHECKOUT_PROMPT,
 } from "./crewLogic.ts";
 import {
@@ -168,6 +170,7 @@ import {
   CREW_LEAD_REFUSAL,
   STOP_WAIT_SECONDS,
   STOPPED_WITH_LEAD,
+  STOPPED_WITH_MISSION,
   STOPPED_ON_REQUEST,
   DELETED_LEAD,
   FAILED_PROVIDER_COOLDOWN_MS,
@@ -246,6 +249,32 @@ export interface CrewTodoCheckResult {
   /** The end of a failed command's output. */
   readonly output?: string | undefined;
 }
+
+export interface MissionTaskInput {
+  /** The chat that leads the mission. */
+  readonly threadId: ThreadId;
+  readonly taskId: string;
+  readonly role: "worker" | "expert";
+  readonly small: boolean;
+  readonly title: string;
+  readonly task: string;
+  readonly writeScope: ReadonlyArray<string>;
+  readonly verify?: string | undefined;
+  readonly doneWhen?: string | undefined;
+  readonly worktree: CrewWorktree;
+}
+
+export type MissionTaskOutcome =
+  /** The crew has no such task: a restart came before it was started. */
+  | { readonly kind: "unknown" }
+  | {
+      readonly kind: "ended";
+      readonly status: CrewTaskReport["status"];
+      readonly result: string | null;
+      readonly model: string | undefined;
+      /** The server restarted under the member, so how it ended says nothing about the task. */
+      readonly restarted: boolean;
+    };
 
 export class CrewService extends Context.Service<
   CrewService,
@@ -335,6 +364,23 @@ export class CrewService extends Context.Service<
       { readonly stopped: ReadonlyArray<string>; readonly stopping: ReadonlyArray<string> },
       CrewError
     >;
+    /**
+     * Starts one task of a mission, in the worktree and under the id the mission saved before
+     * asking. Runs only on a subscription with room to spare; `no-headroom` when none has it.
+     */
+    readonly startMissionTask: (
+      input: MissionTaskInput,
+    ) => Effect.Effect<
+      | { readonly kind: "started"; readonly model: string }
+      | { readonly kind: "no-headroom"; readonly reason: string },
+      CrewError
+    >;
+    /** Waits until a mission's task ended; at once for one the crew does not know. */
+    readonly missionTaskOutcome: (taskId: string) => Effect.Effect<MissionTaskOutcome>;
+    /** Returns the ids of members that had not ended yet when it gave up waiting for them. */
+    readonly stopMissionTasks: (
+      taskIds: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, CrewError>;
     readonly wait: (input: {
       readonly threadId: ThreadId;
       readonly taskIds: ReadonlyArray<string>;
@@ -585,12 +631,6 @@ export const make = Effect.gen(function* () {
     readonly provider: ServerProviderUsageWindow[];
     readonly model: ServerProviderUsageWindow[];
   } => {
-    const wordsOf = (text: string) =>
-      text
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter(Boolean);
-    const words = new Set(wordsOf(model));
     const result = {
       provider: [] as ServerProviderUsageWindow[],
       model: [] as ServerProviderUsageWindow[],
@@ -599,8 +639,7 @@ export const make = Effect.gen(function* () {
       if (window.usedPercent < 100 || window.resetsAt === undefined) continue;
       if (Date.parse(window.resetsAt) <= now) continue;
       if (window.modelFamilies === undefined) result.provider.push(window);
-      else if (window.modelFamilies.some((family) => words.has(wordsOf(family)[0] ?? "")))
-        result.model.push(window);
+      else if (windowNamesModel(window, model)) result.model.push(window);
     }
     return result;
   };
@@ -709,6 +748,7 @@ export const make = Effect.gen(function* () {
         writeScope: record.writeScope,
         worktree: record.worktree,
         candidate: record.candidate,
+        owner: record.owner,
         todos: record.todos,
         queued: record.queued,
         todoBase: record.todoBase,
@@ -1223,7 +1263,10 @@ export const make = Effect.gen(function* () {
       yield* appendActivity({
         threadId: record.leadThreadId,
         kind: "task.collected",
-        summary: `${CREW_ROLE_LABEL[record.role]} report reached the lead: ${record.subject}`,
+        summary:
+          extra.dropped === true
+            ? `${CREW_ROLE_LABEL[record.role]} report was not delivered to the lead: ${record.subject}`
+            : `${CREW_ROLE_LABEL[record.role]} report reached the lead: ${record.subject}`,
         turnId: record.leadTurnId,
         payload: { taskId, crewRole: record.role, ...extra },
       });
@@ -1997,7 +2040,7 @@ export const make = Effect.gen(function* () {
           )
             return;
           const records = [...tasks.entries()].filter(
-            ([, record]) => record.leadThreadId === leadId,
+            ([, record]) => record.leadThreadId === leadId && record.owner === undefined,
           );
           if (records.some(([, record]) => record.role === "auditor" && record.report === null))
             return;
@@ -2216,7 +2259,7 @@ export const make = Effect.gen(function* () {
    */
   const mergeIsolated = (record: CrewTaskRecord, interrupted = false) =>
     Effect.gen(function* () {
-      if (record.worktree === undefined) return null;
+      if (record.worktree === undefined || record.owner === "mission") return null;
       // A deleted lead has no workspace to take the changes.
       if (record.stopped === DELETED_LEAD) {
         yield* worktrees.discard(record.worktree);
@@ -2239,7 +2282,9 @@ export const make = Effect.gen(function* () {
 
   /** A task that produced no usable result leaves the lead's workspace alone. */
   const dropIsolated = (record: CrewTaskRecord) =>
-    record.worktree === undefined ? Effect.void : worktrees.discard(record.worktree);
+    record.worktree === undefined || record.owner === "mission"
+      ? Effect.void
+      : worktrees.discard(record.worktree);
 
   /** Whether this member's provider is on the build-time allow list for project memory. */
   const memoryAllowed = (option: CrewModelOption) =>
@@ -2409,8 +2454,17 @@ export const make = Effect.gen(function* () {
         skipped.length = 0;
         if (previous === undefined) yield* emitProgress(record);
         // Every crew session is a provider process; wait for room under the live-session budget.
-        // The wait is capped, so a full house of leads waiting on crew_wait cannot deadlock.
-        if (Option.isSome(capacity)) {
+        // The wait is capped, so a full house of leads waiting on crew_wait cannot deadlock. No
+        // lead waits on a mission's task: it had room before it started, and its next model finds
+        // some now or not at all.
+        if (record.owner === "mission") {
+          if (previous !== undefined && !(yield* tryAdmit)) {
+            attempt.error = "no free session slot";
+            attempt.kind = "other";
+            yield* persistTask(record);
+            continue;
+          }
+        } else if (Option.isSome(capacity)) {
           let queued = false;
           yield* capacity.value.admitCrew({
             onWait: Effect.suspend(() => {
@@ -2665,6 +2719,53 @@ export const make = Effect.gen(function* () {
       yield* flushFollowUps(record.leadThreadId);
     });
 
+  /** The models a task tries, in order: the role's own first, then its fallbacks. */
+  const chainFor = Effect.fn("CrewService.chainFor")(function* (input: {
+    readonly lead: OrchestrationThreadShell;
+    readonly role: CrewRole;
+    readonly resolved: ResolvedCrew;
+    readonly options: ReadonlyArray<CrewModelOption>;
+    readonly avoid?: ReadonlyArray<AvoidedTask> | undefined;
+    readonly preferFast?: boolean;
+  }) {
+    const brain = input.lead.modelSelection;
+    const coolingState = yield* cooling;
+    // Only the role's own model is tried while cooling; OOP's fast pick skips what is cooling.
+    const fastest =
+      input.preferFast === true && !input.resolved.pinned.has(input.role)
+        ? (input.options.find(
+            (option) =>
+              option.tier === 1 &&
+              !coolingState.providers.has(option.selection.instanceId) &&
+              !coolingState.modelNotes.has(modelKey(option.selection)) &&
+              (brain === null ||
+                option.selection.instanceId !== brain.instanceId ||
+                option.selection.model !== brain.model),
+          ) ?? null)
+        : null;
+    return crewFallbackChain({
+      options: input.options,
+      role: input.role,
+      assigned: fastest ?? input.resolved.roles[input.role],
+      // A role the user picked runs only its own model and the user's fallbacks; OOP's own picks
+      // fill in only for a role left on automatic.
+      userPicked: input.resolved.pinned.has(input.role),
+      fallbacks: input.resolved.fallbacks[input.role],
+      preset: input.resolved.preset,
+      brain: input.lead.modelSelection,
+      unavailableInstances: coolingState.providers,
+      unavailableModels: coolingState.models,
+      ...(input.avoid === undefined || input.avoid.length === 0
+        ? {}
+        : {
+            avoidFamilies: new Set(input.avoid.map((task) => task.family)),
+            avoidSelections: input.avoid.map((task) => task.selection),
+          }),
+    });
+  });
+
+  const tryAdmit = Option.isSome(capacity) ? capacity.value.tryAdmitCrew : Effect.succeed(true);
+
   const startTask = Effect.fn("CrewService.startTask")(function* (input: {
     readonly lead: OrchestrationThreadShell;
     readonly role: CrewRole;
@@ -2688,43 +2789,19 @@ export const make = Effect.gen(function* () {
     readonly memory?: ReadonlyArray<CrewMemoryRef> | undefined;
     /** The review checks an audit's prompt carries, for its end row. */
     readonly teamChecks?: TeamChecksRead | undefined;
+    /** A mission's task: its id and worktree are the mission's, and so are its models. */
+    readonly mission?:
+      | {
+          readonly taskId: string;
+          readonly worktree: CrewWorktree;
+          readonly chain: ReadonlyArray<CrewModelOption>;
+        }
+      | undefined;
   }) {
-    const brain = input.lead.modelSelection;
-    const coolingState = yield* cooling;
-    // Only the role's own model is tried while cooling; OOP's fast pick skips what is cooling.
-    const fastest =
-      input.preferFast === true && !input.resolved.pinned.has(input.role)
-        ? (input.options.find(
-            (option) =>
-              option.tier === 1 &&
-              !coolingState.providers.has(option.selection.instanceId) &&
-              !coolingState.modelNotes.has(modelKey(option.selection)) &&
-              (brain === null ||
-                option.selection.instanceId !== brain.instanceId ||
-                option.selection.model !== brain.model),
-          ) ?? null)
-        : null;
-    const chain = crewFallbackChain({
-      options: input.options,
-      role: input.role,
-      assigned: fastest ?? input.resolved.roles[input.role],
-      // A role the user picked runs only its own model and the user's fallbacks; OOP's own picks
-      // fill in only for a role left on automatic.
-      userPicked: input.resolved.pinned.has(input.role),
-      fallbacks: input.resolved.fallbacks[input.role],
-      preset: input.resolved.preset,
-      brain: input.lead.modelSelection,
-      unavailableInstances: coolingState.providers,
-      unavailableModels: coolingState.models,
-      ...(input.avoid === undefined || input.avoid.length === 0
-        ? {}
-        : {
-            avoidFamilies: new Set(input.avoid.map((task) => task.family)),
-            avoidSelections: input.avoid.map((task) => task.selection),
-          }),
-    });
+    const chain = input.mission?.chain ?? (yield* chainFor(input));
     const stopsBefore = leadStops.get(input.lead.id)?.count ?? 0;
     const stoppedAtStart = () => {
+      if (input.mission !== undefined) return undefined;
       const stop = leadStops.get(input.lead.id);
       if ((stop?.count ?? 0) !== stopsBefore) return stop?.reason;
       // Only the lead's own tool call is bound to its turn; a user's retry is a new decision.
@@ -2740,11 +2817,12 @@ export const make = Effect.gen(function* () {
         `No model is available for the ${CREW_ROLE_LABEL[input.role].toLowerCase()} role. Do the work yourself.`,
       );
     }
-    const taskId = yield* uuid;
+    const taskId = input.mission?.taskId ?? (yield* uuid);
     const worktree =
-      input.isolation === "worktree" || input.isolation === "candidate"
+      input.mission?.worktree ??
+      (input.isolation === "worktree" || input.isolation === "candidate"
         ? yield* isolate(input.lead, taskId)
-        : undefined;
+        : undefined);
     // Explicit isolation must never write straight into the lead's shared workspace.
     if (
       (input.isolation === "candidate" || input.isolation === "worktree") &&
@@ -2781,6 +2859,7 @@ export const make = Effect.gen(function* () {
       writeScope: input.writeScope,
       worktree,
       ...(input.isolation === "candidate" ? { candidate: true } : {}),
+      ...(input.mission === undefined ? {} : { owner: "mission" as const }),
       chosen: first.selection,
       todos: todos === undefined ? undefined : [...todos],
       todoBase:
@@ -2816,7 +2895,13 @@ export const make = Effect.gen(function* () {
       prompt:
         worktree === undefined
           ? input.prompt
-          : `${input.prompt}\n\n${input.isolation === "candidate" ? CANDIDATE_CHECKOUT_PROMPT : ISOLATED_CHECKOUT_PROMPT}`,
+          : `${input.prompt}\n\n${
+              input.mission !== undefined
+                ? MISSION_CHECKOUT_PROMPT
+                : input.isolation === "candidate"
+                  ? CANDIDATE_CHECKOUT_PROMPT
+                  : ISOLATED_CHECKOUT_PROMPT
+            }`,
       taskId,
       record,
       chain,
@@ -2923,6 +3008,7 @@ export const make = Effect.gen(function* () {
       const prior: PriorCrewTask[] = [];
       for (const record of tasks.values()) {
         if (independent || record.leadThreadId !== lead.id || record.role === "auditor") continue;
+        if (record.owner === "mission") continue;
         prior.push({
           taskId: record.taskId,
           subject: record.subject,
@@ -3095,6 +3181,9 @@ export const make = Effect.gen(function* () {
       if (record.role === "auditor") {
         return yield* fail("An audit runs again when the lead changes files.");
       }
+      if (record.owner === "mission") {
+        return yield* fail("This task belongs to a mission, which retries its own tasks.");
+      }
       if (record.report === null || record.report.status === "completed") {
         return yield* fail("Only a task that ended without finishing can be retried.");
       }
@@ -3157,7 +3246,10 @@ export const make = Effect.gen(function* () {
         (record) =>
           record.leadThreadId === input.leadId &&
           record.report === null &&
-          (input.taskIds === undefined || input.taskIds.includes(record.taskId)),
+          // A mission goes on without its lead; only the mission stops its tasks all at once.
+          (input.taskIds === undefined
+            ? record.owner === undefined
+            : input.taskIds.includes(record.taskId)),
       );
       if (targets.length === 0) return { stopped: [], stopping: [] };
       for (const record of targets) {
@@ -3232,6 +3324,91 @@ export const make = Effect.gen(function* () {
       taskIds: input.taskId === undefined ? undefined : [input.taskId],
     });
   });
+
+  const startMissionTask: CrewService["Service"]["startMissionTask"] = Effect.fn(
+    "CrewService.startMissionTask",
+  )(function* (input) {
+    const lead = yield* requireLead(input.threadId);
+    const { resolved, options, canLead } = yield* crewFor(lead);
+    if (!canLead) return yield* fail(CREW_LEAD_REFUSAL);
+    if (!resolved.enabled) return yield* fail("OOP Crew is off for the mission's chat.");
+    const request = { lead, role: input.role, resolved, options, preferFast: input.small };
+    const candidates = yield* chainFor(request);
+    if (candidates.length === 0) {
+      return yield* fail(
+        `No model is available for the ${CREW_ROLE_LABEL[input.role].toLowerCase()} role.`,
+      );
+    }
+    // Nobody may be looking at the app, and then nothing else keeps these readings fresh.
+    const now = yield* Clock.currentTimeMillis;
+    let snapshot = yield* providers.getProviders;
+    const providerOf = (option: CrewModelOption) =>
+      snapshot.find((entry) => entry.instanceId === option.selection.instanceId);
+    const stale = new Set(
+      candidates
+        .filter((option) => isUsageStale(providerOf(option), now))
+        .map((option) => option.selection.instanceId),
+    );
+    for (const instanceId of stale) snapshot = yield* providers.refreshInstance(instanceId);
+    const chain = candidates.filter((option) =>
+      hasHeadroom(providerOf(option), option.selection.model, now),
+    );
+    if (chain.length === 0) {
+      const names = [...new Set(candidates.map((option) => option.providerLabel))].join(", ");
+      return {
+        kind: "no-headroom",
+        reason: `No subscription is known to have more than 20% left (${names}).`,
+      } as const;
+    }
+    if (!(yield* tryAdmit))
+      return { kind: "no-headroom", reason: "No session slot is free on this machine." } as const;
+    const started = yield* startTask({
+      ...request,
+      subject: input.title,
+      prompt: delegatePrompt({
+        role: input.role,
+        leadTitle: lead.title,
+        task: input.task,
+        writeScope: input.writeScope,
+        verify: input.verify,
+        doneWhen: input.doneWhen,
+      }),
+      // The task belongs to no lead turn, so no turn's end or stop decides anything about it.
+      leadTurnId: null,
+      writeScope: input.writeScope,
+      mission: { taskId: input.taskId, worktree: input.worktree, chain },
+    });
+    return { kind: "started", model: started.model } as const;
+  });
+
+  const missionTaskOutcome: CrewService["Service"]["missionTaskOutcome"] = (taskId) =>
+    Effect.gen(function* () {
+      const record = tasks.get(taskId);
+      if (record?.owner !== "mission") return { kind: "unknown" } as const;
+      yield* Deferred.await(record.over);
+      const attempt = record.attempts.at(-1);
+      return {
+        kind: "ended",
+        status: record.report?.status ?? "failed",
+        result: record.report?.result ?? null,
+        model: attempt?.model,
+        restarted:
+          attempt?.kind === "restart" &&
+          (record.report?.status === "interrupted" || record.report?.status === "failed"),
+      } as const;
+    });
+
+  const stopMissionTasks: CrewService["Service"]["stopMissionTasks"] = (taskIds) =>
+    Effect.forEach(
+      new Set(
+        taskIds.flatMap((taskId) => {
+          const record = tasks.get(taskId);
+          return record?.owner === "mission" ? [record.leadThreadId] : [];
+        }),
+      ),
+      (leadId) => stopTasks({ leadId, reason: STOPPED_WITH_MISSION, taskIds }),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map((results) => results.flatMap(({ stopping }) => stopping)));
 
   const unknownTaskReport = (taskId: string): CrewTaskReport => ({
     taskId,
@@ -3374,6 +3551,7 @@ export const make = Effect.gen(function* () {
         if (
           record.leadThreadId === payload.threadId &&
           record.role !== "auditor" &&
+          record.owner === undefined &&
           record.stopped === undefined &&
           !record.ended &&
           (yield* stillRunning(record))
@@ -3724,6 +3902,19 @@ export const make = Effect.gen(function* () {
     for (const leadId of reportedLeads) yield* flushFollowUps(leadId);
   });
 
+  const service = CrewService.of({
+    roster,
+    delegate,
+    checkTodo,
+    addTodos,
+    retryTask,
+    stop,
+    startMissionTask,
+    missionTaskOutcome,
+    stopMissionTasks,
+    wait,
+  });
+
   // Subscribe before restoring so nothing that happens during the restore is missed. Neither may
   // stop the service from starting: a failure is logged and crew delegation still works.
   const events = yield* Effect.suspend(() => engine.subscribeDomainEvents).pipe(
@@ -3737,8 +3928,7 @@ export const make = Effect.gen(function* () {
   yield* restoreTasks.pipe(
     Effect.catchCause((cause) => Effect.logWarning("crew restore failed", { cause })),
   );
-  if (Option.isNone(events))
-    return CrewService.of({ roster, delegate, checkTodo, addTodos, retryTask, stop, wait });
+  if (Option.isNone(events)) return service;
   yield* Stream.runForEach(events.value, (event) =>
     // Stopping the lead's turn, or deleting it, stops what it handed to the crew.
     event.type === "thread.turn-interrupt-requested" || event.type === "thread.deleted"
@@ -3780,7 +3970,7 @@ export const make = Effect.gen(function* () {
           : Effect.void,
   ).pipe(Effect.forkIn(watcherScope));
 
-  return CrewService.of({ roster, delegate, checkTodo, addTodos, retryTask, stop, wait });
+  return service;
 });
 
 export const layer = Layer.effect(CrewService, make).pipe(

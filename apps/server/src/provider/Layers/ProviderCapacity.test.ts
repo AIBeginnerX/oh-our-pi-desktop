@@ -177,6 +177,30 @@ describe("ProviderCapacity.admitCrew", () => {
     }).pipe(Effect.provide(h.layer));
   });
 
+  it.effect("tells at once whether there is room, for work that comes back later", () => {
+    const h = harness([
+      { id: "a", idleMinutes: 60, activeTurn: true },
+      { id: "b", idleMinutes: 60, activeTurn: true },
+      { id: "c", idleMinutes: 60, activeTurn: true },
+    ]);
+    return Effect.gen(function* () {
+      const capacity = yield* ProviderCapacity;
+      yield* TestClock.setTime(START);
+      expect(yield* capacity.tryAdmitCrew).toBe(true);
+      // The room just given away is taken until its session shows up.
+      expect(yield* capacity.tryAdmitCrew).toBe(false);
+      // Freed room goes to the task that stands in line for it, not to one that asks in between.
+      const inLine = yield* Effect.forkChild(capacity.admitCrew({}));
+      yield* Effect.yieldNow;
+      h.live.delete("a");
+      expect(yield* capacity.tryAdmitCrew).toBe(false);
+      yield* TestClock.adjust(Duration.seconds(30));
+      yield* Fiber.join(inLine);
+      h.live.delete("b");
+      expect(yield* capacity.tryAdmitCrew).toBe(true);
+    }).pipe(Effect.provide(h.layer));
+  });
+
   it.effect("admits waiting tasks first come first served", () => {
     const h = harness([
       { id: "a", idleMinutes: 60, activeTurn: true },

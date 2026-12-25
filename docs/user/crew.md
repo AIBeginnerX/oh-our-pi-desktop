@@ -110,3 +110,11 @@ members, each working in its own isolated copy, and nothing they write is applie
 workspace automatically. The brain reads the candidates, picks a base, and grafts in the best parts
 of the others. An arena of N approaches costs N+1 tasks, one per candidate and one for the
 comparison, so use it for decisions worth that cost.
+
+## Missions
+
+For a long list of independent code changes, ask the brain to run a mission. It proposes the tasks, the checks every result must pass, and a time limit; once you agree, OOP works through the tasks on its own, up to three at a time, even after the chat's turn has ended or you stop it. A result is kept only if it passes the checks together with everything kept before it. Each one becomes a commit on a separate `mission/…` branch, so your own branch and files stay as they are. Ask the brain how the mission is doing, to stop or resume it, or to open one pull request from its branch.
+
+Missions are off until you create `~/.oop-desktop/userdata/missions` on the server and restart OOP. The tasks' working copies go there and take a lot of space, so it can be a link to a folder on another disk; while that disk is away, no new task starts. A mission starts from the chat's last commit, not from uncommitted changes. It starts new tasks only on subscriptions known to have more than 20% left, and pauses itself, with the reason, when its time is up or too many results fail.
+
+Commands in the checks and the crew members run with your account's permissions, as in any chat with full access.

@@ -485,7 +485,8 @@ export const makeProviderLifecycleOperations = ({
     yield* Fiber.interruptAll([...inFlight].reverse().map((entry) => entry.fiber)).pipe(
       Effect.andThen(
         Effect.gen(function* () {
-          const thread = yield* resolveThreadShell(threadId);
+          // Archiving hides the thread before its cleanup stop arrives here.
+          const thread = yield* resolveThreadShell(threadId, { includeArchived: true });
           if (!thread) {
             return;
           }

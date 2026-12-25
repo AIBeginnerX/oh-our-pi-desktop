@@ -53,6 +53,8 @@ export class PullRequestProviderError extends Schema.TaggedError<PullRequestProv
     operation: Schema.String,
     reason: Schema.Literals(["missing-tool", "unauthenticated", "rate-limited", "failed"]),
     detail: Schema.String,
+    /** The host answered that this request is missing or refused, so asking again changes nothing. */
+    permanent: Schema.optional(Schema.Boolean),
     retryAt: Schema.optional(Schema.Number),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -64,6 +66,7 @@ export class PullRequestProviderError extends Schema.TaggedError<PullRequestProv
 
 export interface PullRequestProviderFailure {
   readonly reason: PullRequestProviderError["reason"];
+  readonly permanent?: boolean;
   readonly retryAt?: number | undefined;
 }
 

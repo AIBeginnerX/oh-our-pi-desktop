@@ -114,7 +114,8 @@ The approval path keeps these invariants:
 
 A row has one of two sources. A `device` row is the text above. An `assistant` row is raised by the
 [assistant inbox wake reactor](../../apps/server/src/assistantInbox/WakeReactor.ts) for a final
-reply on a thread it may not wake on its own (not approval-required, or `autoWake` off). It holds
+reply on a thread it may not wake on its own (not approval-required, a
+provider that ignores permission modes, or `autoWake` off). It holds
 no text of the assistant's: only the exchange, account and reply number, so the reply is read from
 the inbox and never stored here. Rules that differ:
 

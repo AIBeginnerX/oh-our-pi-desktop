@@ -1,8 +1,10 @@
 import * as Effect from "effect/Effect";
-import type {
-  PullRequestCapabilities,
-  PullRequestReaction,
-  PullRequestViewerPermissions,
+import * as Schema from "effect/Schema";
+import {
+  VcsProcessExitError,
+  type PullRequestCapabilities,
+  type PullRequestReaction,
+  type PullRequestViewerPermissions,
 } from "@t3tools/contracts";
 
 import * as GitLabPullRequestCli from "./GitLabPullRequestCli.ts";
@@ -95,6 +97,8 @@ export function gitLabViewerPermissions(input: {
   };
 }
 
+const isVcsProcessExitError = Schema.is(VcsProcessExitError);
+
 /** The CLI tags that mean the tool itself is unusable, rather than one request failing. */
 export function gitLabProviderFailure(
   error: GitLabPullRequestCli.GitLabPullRequestCliError,
@@ -102,6 +106,14 @@ export function gitLabProviderFailure(
   if (error._tag === "GitLabCliUnavailableError") return { reason: "missing-tool" };
   if (error._tag === "GitLabCliAuthenticationError") return { reason: "unauthenticated" };
   if (error._tag === "GitLabCliRateLimitError") return { reason: "rate-limited" };
+  // A `glab api` read reports a 404 as a plain command failure, with the kind on its cause.
+  if (
+    error._tag === "GitLabCliCommandError" &&
+    isVcsProcessExitError(error.cause) &&
+    error.cause.failureKind === "not-found"
+  ) {
+    return { reason: "failed", permanent: true };
+  }
   return { reason: "failed" };
 }
 

@@ -159,11 +159,14 @@ export function getDesktopUpdateDescription(
 }
 
 export function getDesktopUpdateInstallConfirmationMessage(
-  state: Pick<DesktopUpdateState, "availableVersion" | "downloadedVersion"> & {
+  state: Pick<DesktopUpdateState, "availableVersion" | "downloadedVersion" | "installInPlace"> & {
     readonly installMode?: "local-package";
   },
 ): string {
   const version = state.downloadedVersion ?? state.availableVersion;
+  if (state.installMode === "local-package" && state.installInPlace === true) {
+    return `Install OOP${version ? ` ${version}` : ""}?\n\nOOP will quit, replace itself in place, and reopen. Running tasks will be interrupted.`;
+  }
   if (state.installMode === "local-package") {
     return `Open the installer${version ? ` for OOP ${version}` : ""}?\n\nOoP will quit and running tasks will stop. macOS Installer will ask for your administrator password. Finish the installation, then reopen OOP from Applications.`;
   }

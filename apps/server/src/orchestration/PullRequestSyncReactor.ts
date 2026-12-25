@@ -28,6 +28,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import { isPermanentPullRequestFailure } from "../pullRequest/pullRequestServiceSupport.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -36,9 +37,21 @@ import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts"
 const MAX_FAILURE_DELAY_MS = 60 * 60 * 1_000;
 const INITIAL_FAILURE_DELAY_MS = 60 * 1_000;
 
+// A missing or refused pull request rarely comes back, so a repeated answer is checked daily.
+const PERMANENT_FAILURE_LIMIT = 3;
+const PERMANENT_FAILURE_DELAY_MS = 24 * 60 * 60 * 1_000;
+
 const SLOW_SYNC_INTERVAL_MS = 15 * 60 * 1_000;
 
 type SnapshotFields = Omit<ThreadPullRequestSnapshot, "syncedAt">;
+
+interface SyncFailure {
+  readonly fingerprint: string;
+  readonly delay: number;
+  readonly retryAt: number;
+  /** How many times in a row this same permanent failure was the answer. */
+  readonly permanentCount: number;
+}
 
 interface LinkEntry {
   readonly thread: ProjectionSnapshotQuery.ProjectionThreadPullRequests;
@@ -137,8 +150,8 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
 
   const lastSyncedAt = new Map<string, number>();
-  const failures = new Map<string, { fingerprint: string; delay: number; retryAt: number }>();
-  const stackFailures = new Map<string, { fingerprint: string; delay: number; retryAt: number }>();
+  const failures = new Map<string, SyncFailure>();
+  const stackFailures = new Map<string, SyncFailure>();
   const keyProjects = new Map<string, ReadonlySet<string>>();
   const linkIdentities = new Map<string, string>();
   const isUnavailable = Schema.is(PullRequestUnavailableError);
@@ -156,8 +169,20 @@ export const make = Effect.gen(function* () {
               MAX_FAILURE_DELAY_MS,
               previous === undefined ? INITIAL_FAILURE_DELAY_MS : previous.delay * 2,
             );
+      // Only the pull request's own read: a stack read can be refused while the summary works.
+      const permanentCount =
+        target === failures && isPermanentPullRequestFailure(error)
+          ? (previous?.fingerprint === fingerprint ? previous.permanentCount : 0) + 1
+          : 0;
+      // `delay` keeps its usual growth, so a later transient failure backs off as it always has.
+      const wait = permanentCount >= PERMANENT_FAILURE_LIMIT ? PERMANENT_FAILURE_DELAY_MS : delay;
       const now = yield* DateTime.now;
-      target.set(key, { fingerprint, delay, retryAt: DateTime.toEpochMillis(now) + delay });
+      target.set(key, {
+        fingerprint,
+        delay,
+        retryAt: DateTime.toEpochMillis(now) + wait,
+        permanentCount,
+      });
       yield* (previous?.fingerprint === fingerprint ? Effect.logDebug : Effect.logWarning)(
         "pull request sync skipped",
         { key, reason: fingerprint },

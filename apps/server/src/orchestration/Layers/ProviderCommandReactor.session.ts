@@ -190,9 +190,12 @@ export const makeProviderSessionOperations = ({
     );
   });
 
-  const resolveThreadShell = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const resolveThreadShell = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    options?: { readonly includeArchived?: boolean },
+  ) {
     return yield* projectionSnapshotQuery
-      .getThreadShellById(threadId)
+      .getThreadShellById(threadId, options)
       .pipe(Effect.map(Option.getOrUndefined));
   });
 

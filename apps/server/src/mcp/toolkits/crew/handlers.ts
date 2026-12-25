@@ -1,4 +1,4 @@
-import { startedByExternalText } from "../../../assistantInbox/externalTurn.ts";
+import { callingTurnStartedByExternalText } from "../../../assistantInbox/externalTurn.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import type { OrchestrationProjectShell, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -42,19 +42,16 @@ const make = Effect.gen(function* () {
       scope.pipe(
         Effect.tap(({ threadId }) =>
           Effect.gen(function* () {
-            const unavailable = () =>
-              new CrewService.CrewError({ reason: "Could not verify the calling turn." });
-            const shell = yield* snapshots
-              .getThreadShellById(threadId)
-              .pipe(Effect.mapError(unavailable));
-            // Only a turn proven to come from external assistant text is refused; ordinary turns pass.
-            if (Option.isNone(shell)) return;
-            const turnId = shell.value.session?.activeTurnId ?? shell.value.latestTurn?.turnId;
-            if (turnId == null) return;
-            const origin = yield* turns
-              .getByTurnId({ threadId, turnId })
-              .pipe(Effect.mapError(unavailable));
-            if (Option.isSome(origin) && startedByExternalText(origin.value.pendingMessageId))
+            const external = yield* callingTurnStartedByExternalText(
+              snapshots,
+              turns,
+              threadId,
+            ).pipe(
+              Effect.mapError(
+                () => new CrewService.CrewError({ reason: "Could not verify the calling turn." }),
+              ),
+            );
+            if (external)
               return yield* new CrewService.CrewError({
                 reason:
                   "A turn started by an assistant room message or assistant reply cannot delegate crew tasks.",

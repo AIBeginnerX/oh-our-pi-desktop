@@ -91,7 +91,12 @@ import {
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { resolveProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
 import { normalizeProposalText, validateProposalText } from "@t3tools/shared/proposalText";
-import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
+import {
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerRespondable,
+  HttpServerResponse,
+} from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -1513,34 +1518,9 @@ const makeWsRpcLayer = (
                     command,
                   );
                   const normalizedCommand = yield* normalizeDispatchCommand(command);
-                  // Archive removes the thread from the client, so this transport
-                  // closes its session and terminals after the command lands.
-                  // Settlement cleanup is driven by thread.settled events in the
-                  // provider reactor, including settlements that have no client.
-                  const archiveCommand =
-                    normalizedCommand.type === "thread.archive" ? normalizedCommand : undefined;
-                  // Best-effort on purpose: the user's archive must not
-                  // fail because this cleanup read blipped, so a failed read
-                  // logs and skips the stop instead of propagating.
-                  const shouldStopSessionAfterCommand = archiveCommand
-                    ? yield* projectionSnapshotQuery
-                        .getThreadShellById(archiveCommand.threadId)
-                        .pipe(
-                          Effect.map(
-                            Option.match({
-                              onNone: () => false,
-                              onSome: (thread) =>
-                                thread.session !== null && thread.session.status !== "stopped",
-                            }),
-                          ),
-                          Effect.catchCause((cause) =>
-                            Effect.logWarning(
-                              "failed to read thread session state before session-stop check",
-                              { threadId: archiveCommand.threadId, cause },
-                            ).pipe(Effect.as(false)),
-                          ),
-                        )
-                    : false;
+                  // Archive and settlement cleanup is driven by thread.archived and
+                  // thread.settled events in the provider reactor, so it also
+                  // covers commands that have no client.
                   const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
                     Effect.tapError(() =>
                       cleanupFailedUploadedAttachments(command, normalizedCommand),
@@ -1551,40 +1531,6 @@ const makeWsRpcLayer = (
                     projectCloneTracker,
                     normalizedCommand,
                   );
-                  if (archiveCommand) {
-                    if (shouldStopSessionAfterCommand) {
-                      yield* Effect.gen(function* () {
-                        const stopCommand = yield* normalizeDispatchCommand({
-                          type: "thread.session.stop",
-                          commandId: CommandId.make(
-                            `session-stop-for-archive:${archiveCommand.commandId}`,
-                          ),
-                          threadId: archiveCommand.threadId,
-                          createdAt: yield* nowIso,
-                        });
-
-                        yield* dispatchNormalizedCommand(stopCommand);
-                      }).pipe(
-                        Effect.catchCause((cause) =>
-                          Effect.logWarning("failed to stop provider session during archive", {
-                            threadId: archiveCommand.threadId,
-                            cause,
-                          }),
-                        ),
-                      );
-                    }
-
-                    // Archive removes the thread from view, so its user-opened
-                    // terminal panes close with it.
-                    yield* terminalManager.close({ threadId: archiveCommand.threadId }).pipe(
-                      Effect.catch((error) =>
-                        Effect.logWarning("failed to close thread terminals after archive", {
-                          threadId: archiveCommand.threadId,
-                          error: error.message,
-                        }),
-                      ),
-                    );
-                  }
                   return result;
                 }).pipe(
                   Effect.mapError((cause) =>
@@ -4574,7 +4520,16 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         );
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
-          () => rpcWebSocketHttpEffect,
+          () =>
+            // Ending the request closes the socket and stops the RPC work running on it. The
+            // status is only sent when the session was revoked before the upgrade completed.
+            Effect.raceFirst(
+              rpcWebSocketHttpEffect,
+              sessions.awaitRevoked(session.sessionId).pipe(
+                Effect.as(HttpServerResponse.empty({ status: 401 })),
+                Effect.catch((error) => failEnvironmentInternal("internal_error", error)),
+              ),
+            ),
           () => sessions.markDisconnected(session.sessionId),
         );
       }).pipe(

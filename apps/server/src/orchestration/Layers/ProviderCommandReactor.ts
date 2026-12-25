@@ -1568,6 +1568,53 @@ const make = Effect.gen(function* () {
         });
         return;
       }
+      case "thread.archived": {
+        const { threadId } = event.payload;
+        const logUnlessInterrupted = (message: string) => (cause: Cause.Cause<unknown>) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(interruptOnly(cause))
+            : Effect.logWarning(message, { threadId, cause: Cause.pretty(cause) });
+        const thread = yield* projectionSnapshotQuery
+          .getThreadShellById(threadId, { includeArchived: true })
+          .pipe(
+            Effect.map(Option.getOrNull),
+            // An unreadable thread skips only the session stop; its terminals still close.
+            Effect.catchCause((cause) =>
+              logUnlessInterrupted("failed to read thread session after archive")(cause).pipe(
+                Effect.as(undefined),
+              ),
+            ),
+          );
+        // A thread restored before this event ran keeps its terminals and session.
+        if (thread === null || thread?.archivedAt === null) {
+          return;
+        }
+        if (thread?.session != null && thread.session.status !== "stopped") {
+          yield* orchestrationEngine
+            .dispatch({
+              type: "thread.session.stop",
+              commandId: CommandId.make(
+                `session-stop-for-archive:${event.commandId ?? event.eventId}`,
+              ),
+              threadId,
+              createdAt: event.occurredAt,
+            })
+            .pipe(
+              Effect.catchCause(
+                logUnlessInterrupted("failed to stop provider session after archive"),
+              ),
+            );
+        }
+        // Archive removes the thread from view, so every terminal closes, busy or idle.
+        yield* terminalManager
+          .close({ threadId })
+          .pipe(
+            Effect.catchCause(
+              logUnlessInterrupted("failed to close thread terminals after archive"),
+            ),
+          );
+        return;
+      }
     }
   });
 
@@ -1622,7 +1669,8 @@ const make = Effect.gen(function* () {
         event.type === "thread.approval-response-requested" ||
         event.type === "thread.user-input-response-requested" ||
         event.type === "thread.session-stop-requested" ||
-        event.type === "thread.settled"
+        event.type === "thread.settled" ||
+        event.type === "thread.archived"
       ) {
         return yield* worker.enqueue(event);
       }

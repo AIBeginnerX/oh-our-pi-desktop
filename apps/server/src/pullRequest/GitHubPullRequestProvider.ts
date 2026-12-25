@@ -114,6 +114,12 @@ export function gitHubProviderFailure(
   if (error._tag === "SourceControlRateLimitPausedError") {
     return { reason: "rate-limited", retryAt: error.retryAt };
   }
+  if (
+    error._tag === "GitHubPullRequestNotFoundError" ||
+    error._tag === "GitHubPullRequestRefusedError"
+  ) {
+    return { reason: "failed", permanent: true };
+  }
   return { reason: "failed" };
 }
 

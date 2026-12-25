@@ -149,6 +149,10 @@ export const ProjectionImportedAgentSessionSourcesRowSchema = Schema.Struct({
 export const ThreadIdLookupInput = Schema.Struct({
   threadId: ThreadId,
 });
+export const ThreadRowLookupInput = Schema.Struct({
+  threadId: ThreadId,
+  includeArchived: Schema.Boolean,
+});
 export const TurnStartMessageLookupInput = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,

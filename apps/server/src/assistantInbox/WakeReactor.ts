@@ -26,6 +26,8 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ThreadProposals } from "../persistence/ThreadProposals.ts";
+import { enforcesRuntimeMode } from "../provider/runtimeModeEnforcement.ts";
+import { ProviderInstanceRegistry } from "../provider/Services/ProviderInstanceRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AssistantInbox } from "./AssistantInbox.ts";
 import { isActive, type Exchange } from "./Repository.ts";
@@ -56,6 +58,7 @@ export const make = Effect.gen(function* () {
   const turns = yield* ProjectionTurnRepository;
   const receipts = yield* OrchestrationCommandReceiptRepository;
   const proposals = yield* ThreadProposals;
+  const instances = yield* ProviderInstanceRegistry;
   const repo = inbox.repository;
   const blocked = new Set<string>();
 
@@ -100,9 +103,13 @@ export const make = Effect.gen(function* () {
     if (!cardable) yield* proposals.withdrawAssistant(exchange.id);
     if ((exchange.status !== "replied" && exchange.status !== "needs_input") || !unread || barred)
       return;
+    const instance = yield* instances.getInstance(shell.value.modelSelection.instanceId);
+    // An unknown instance cannot be shown to enforce the mode, so it is not woken either.
     const automatic =
       inbox.autoWakeEnabled(exchange.account_key) &&
-      shell.value.runtimeMode === AUTO_WAKE_RUNTIME_MODE;
+      shell.value.runtimeMode === AUTO_WAKE_RUNTIME_MODE &&
+      instance !== undefined &&
+      enforcesRuntimeMode(instance.driverKind);
     if (!automatic && !cardable) return;
 
     let { wake_message_id: messageId, wake_reply_n: replyN, woken_n: wokenN } = exchange;

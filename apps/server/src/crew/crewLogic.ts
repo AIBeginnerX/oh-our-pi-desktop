@@ -162,6 +162,10 @@ export const ISOLATED_CHECKOUT_PROMPT =
 export const CANDIDATE_CHECKOUT_PROMPT =
   "CANDIDATE CHECKOUT: you work in your own copy of the repository, started from the lead's tracked files. Your changes are NOT applied to the lead's workspace; they are kept as a patch for the lead to compare with other candidates. Untracked and ignored files (for example installed dependencies) are not in it: if you need an install to run the tests, say so in your report. Do not look at other candidates' work.";
 
+/** Appended to a mission task's prompt: its checkout has only what is committed on the mission. */
+export const MISSION_CHECKOUT_PROMPT =
+  "MISSION CHECKOUT: you work in your own copy of the repository, started from the work the mission has accepted so far. Ignored files (for example installed dependencies) are not in it; install them first if your checks need them. Leave your changes in the files: there is no need to commit, and do not push, open pull requests, or switch branches. When you finish, OOP runs the mission's checks on your changes combined with the accepted work, and only what passes is taken.";
+
 const CREW_MEMORY_HEADER = "Project memory selected by the lead for this task:";
 
 /** The project memories the lead's turn selected, by id and the version it selected. */

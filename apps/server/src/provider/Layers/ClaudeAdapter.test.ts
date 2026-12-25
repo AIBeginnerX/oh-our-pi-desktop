@@ -104,6 +104,7 @@ import {
   ProviderAdapterSessionClosedError,
   ProviderAdapterValidationError,
 } from "../Errors.ts";
+import { summarizeToolRequest } from "./ClaudeAdapter.tasks.ts";
 import type { ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import type {
   ProviderAdmissionObservation,
@@ -9112,6 +9113,102 @@ describe("ClaudeAdapterLive", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("shows the full command in the approval request, not the truncated summary", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "approval-required",
+      });
+
+      yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "approve a long command",
+        attachments: [],
+      });
+      yield* Stream.take(adapter.streamEvents, 1).pipe(Stream.runDrain);
+
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-approval-long",
+        uuid: "stream-approval-long-thread",
+        parent_tool_use_id: null,
+        event: {
+          type: "message_start",
+          message: {
+            id: "msg-approval-long-thread",
+          },
+        },
+      } as unknown as SDKMessage);
+
+      const threadStarted = yield* Stream.runHead(adapter.streamEvents);
+      assert.equal(threadStarted._tag, "Some");
+      if (threadStarted._tag !== "Some" || threadStarted.value.type !== "thread.started") {
+        return;
+      }
+
+      const createInput = harness.getLastCreateQueryInput();
+      const canUseTool = createInput?.options.canUseTool;
+      assert.equal(typeof canUseTool, "function");
+      if (!canUseTool) {
+        return;
+      }
+
+      const longCommand = `echo ${"x".repeat(900)} && rm -rf ./build-output-tail-marker`;
+      const permissionPromise = canUseTool(
+        "Bash",
+        { command: longCommand },
+        {
+          signal: new AbortController().signal,
+          requestId: "request-long-command",
+          toolUseID: "tool-use-long-command",
+        },
+      );
+
+      const requested = yield* Stream.runHead(adapter.streamEvents);
+      assert.equal(requested._tag, "Some");
+      if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+        return;
+      }
+      const detail = requested.value.payload.detail ?? "";
+      assert.include(detail, "rm -rf ./build-output-tail-marker");
+      assert.equal(detail, `Bash: ${longCommand}`);
+
+      const requestId = requested.value.requestId;
+      if (requestId === undefined) {
+        return;
+      }
+      yield* adapter.respondToRequest(
+        session.threadId,
+        ApprovalRequestId.make(requestId),
+        "accept",
+      );
+      yield* Effect.promise(() => permissionPromise);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it("summarizes long display tool calls with a trailing ellipsis and approvals with the full command", () => {
+    const longCommand = `echo ${"y".repeat(500)}`;
+    const display = summarizeToolRequest("Bash", { command: longCommand });
+    assert.equal(display, `Bash: ${longCommand.slice(0, 400)}…`);
+
+    const approval = summarizeToolRequest("Bash", { command: longCommand }, { forApproval: true });
+    assert.equal(approval, `Bash: ${longCommand}`);
+
+    const huge = `echo ${"z".repeat(20_100)}`;
+    const hugeApproval = summarizeToolRequest("Bash", { command: huge }, { forApproval: true });
+    assert.include(hugeApproval, `… [${huge.length - 20_000} characters omitted]`);
+    assert.equal(hugeApproval.startsWith(`Bash: ${huge.slice(0, 20_000)}`), true);
   });
 
   it.effect("bridges approval request/response lifecycle through canUseTool", () => {

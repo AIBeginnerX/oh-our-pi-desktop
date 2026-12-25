@@ -6507,6 +6507,110 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
+  const openRawWebSocket = (cookie: string) =>
+    Effect.gen(function* () {
+      const url = yield* getWsServerUrl("/ws", { authenticated: false });
+      const closed = yield* Deferred.make<void>();
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSocket.NodeWS.WebSocket(url, { headers: { cookie } })),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      // A refused upgrade reports an error before its close event.
+      socket.on("error", () => {});
+      socket.on("close", () => Deferred.doneUnsafe(closed, Effect.void));
+      // The limit only makes a regression fail fast; a passing run waits on the close event.
+      const awaitClosed = Deferred.await(closed).pipe(
+        Effect.timeoutOrElse({
+          duration: "5 seconds",
+          orElse: () => Effect.die(new Error("The websocket of a revoked session stayed open.")),
+        }),
+        TestClock.withLive,
+      );
+      return { socket, awaitClosed };
+    });
+
+  const pairSecondClient = (ownerCookie: string) =>
+    Effect.gen(function* () {
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const { credential } = (yield* pairing.json) as { readonly credential: string };
+      const cookie = yield* getAuthenticatedSessionCookieHeader(credential);
+      const clients = (yield* (yield* HttpClient.get("/api/auth/clients", {
+        headers: { cookie: ownerCookie },
+      })).json) as ReadonlyArray<{ readonly sessionId: string; readonly current: boolean }>;
+      const sessionId = clients.find((entry) => !entry.current)?.sessionId;
+      assert.isDefined(sessionId);
+      return { cookie, sessionId };
+    });
+
+  const revokeClient = (ownerCookie: string, sessionId: string | undefined) =>
+    HttpClient.post("/api/auth/clients/revoke", {
+      headers: { cookie: ownerCookie, "content-type": "application/json" },
+      body: HttpBody.text(jsonRequestBody({ sessionId }), "application/json"),
+    });
+
+  it.effect("closes every open websocket of a revoked session and keeps other sessions open", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest();
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const paired = yield* pairSecondClient(ownerCookie);
+
+      const owner = yield* openRawWebSocket(ownerCookie);
+      const pairedSockets = [
+        yield* openRawWebSocket(paired.cookie),
+        yield* openRawWebSocket(paired.cookie),
+      ];
+      const roundTrip = (socket: NodeSocket.NodeWS.WebSocket) =>
+        Effect.callback<void>((resume) => {
+          socket.once("message", () => resume(Effect.void));
+          const ping = () => socket.send(jsonRequestBody({ _tag: "Ping" }));
+          if (socket.readyState === socket.OPEN) ping();
+          else socket.once("open", ping);
+        });
+      yield* Effect.forEach([owner, ...pairedSockets], ({ socket }) => roundTrip(socket));
+
+      const revoked = yield* revokeClient(ownerCookie, paired.sessionId);
+      assert.equal(revoked.status, 200);
+      yield* Effect.forEach(pairedSockets, ({ awaitClosed }) => awaitClosed);
+
+      // The server still answers on the other session's socket.
+      yield* roundTrip(owner.socket);
+      assert.equal(owner.socket.readyState, owner.socket.OPEN);
+    }).pipe(Effect.scoped, Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
+  it.effect("closes a websocket whose session is revoked between authentication and serving", () =>
+    Effect.gen(function* () {
+      // "client.connected" is recorded right after the upgrade authenticates.
+      let onConnected: Effect.Effect<void> = Effect.void;
+      yield* buildAppUnderTest({
+        layers: {
+          analyticsService: {
+            record: (event) =>
+              event === "client.connected" ? Effect.suspend(() => onConnected) : Effect.void,
+          },
+        },
+      });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const paired = yield* pairSecondClient(ownerCookie);
+      const context = yield* Effect.context<HttpClient.HttpClient>();
+      let revokedStatus: number | undefined;
+      onConnected = revokeClient(ownerCookie, paired.sessionId).pipe(
+        Effect.map((response) => {
+          revokedStatus = response.status;
+        }),
+        Effect.orDie,
+        Effect.provideContext(context),
+      );
+
+      const { awaitClosed } = yield* openRawWebSocket(paired.cookie);
+      yield* awaitClosed;
+      assert.equal(revokedStatus, 200);
+    }).pipe(Effect.scoped, Effect.provide(LoopbackHttpServer.layerTest)),
+  );
+
   it.effect("allows reusing the desktop bootstrap credential", () =>
     Effect.gen(function* () {
       // The desktop-bootstrap grant is delivered over trusted IPC at
@@ -17475,7 +17579,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
-  it.effect("stops the provider session and closes thread terminals after archive", () =>
+  it.effect("leaves archive cleanup to the event reactor", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread-archive");
       const effects: string[] = [];
@@ -17531,212 +17635,12 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
 
       assert.equal(dispatchResult.sequence, 1);
-      assert.deepEqual(effects, [
-        "dispatch:thread.archive",
-        "dispatch:thread.session.stop",
-        `terminal.close:${threadId}`,
-      ]);
-      const sessionStopCommand = dispatchedCommands[1];
-      assert.equal(sessionStopCommand?.type, "thread.session.stop");
-      if (sessionStopCommand?.type === "thread.session.stop") {
-        assert.equal(sessionStopCommand.threadId, threadId);
-      }
-    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
-  );
-
-  it.effect("checks session status before archiving removes the thread from active lookups", () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("thread-archive-precheck");
-      const effects: string[] = [];
-      const dispatchedCommands: Array<OrchestrationCommand> = [];
-      const now = "2026-01-01T00:00:00.000Z";
-      let archived = false;
-
-      yield* buildAppUnderTest({
-        layers: {
-          terminalManager: {
-            close: (input) =>
-              Effect.sync(() => {
-                effects.push(`terminal.close:${input.threadId}`);
-              }),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                dispatchedCommands.push(command);
-                effects.push(`dispatch:${command.type}`);
-                if (command.type === "thread.archive") {
-                  archived = true;
-                }
-                return { sequence: dispatchedCommands.length };
-              }),
-          },
-          projectionSnapshotQuery: {
-            getThreadShellById: () =>
-              Effect.sync(() => {
-                effects.push(`query:thread-shell:${archived ? "archived" : "active"}`);
-                return archived
-                  ? Option.none()
-                  : Option.some(
-                      makeDefaultOrchestrationThreadShell({
-                        id: threadId,
-                        updatedAt: now,
-                        session: {
-                          threadId,
-                          status: "ready",
-                          providerName: "claudeAgent",
-                          runtimeMode: "full-access",
-                          activeTurnId: null,
-                          lastError: null,
-                          updatedAt: now,
-                        },
-                      }),
-                    );
-              }),
-          },
-        },
-      });
-
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const dispatchResult = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) =>
-          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
-            type: "thread.archive",
-            commandId: CommandId.make("cmd-thread-archive-precheck"),
-            threadId,
-          }),
-        ),
-      );
-
-      assert.equal(dispatchResult.sequence, 1);
-      assert.deepEqual(effects, [
-        "query:thread-shell:active",
-        "dispatch:thread.archive",
-        "dispatch:thread.session.stop",
-        `terminal.close:${threadId}`,
-      ]);
-      assert.deepEqual(
-        dispatchedCommands.map((command) => command.type),
-        ["thread.archive", "thread.session.stop"],
-      );
-    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
-  );
-
-  it.effect("archives without dispatching session stop when the thread has no session", () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("thread-archive-no-session");
-      const effects: string[] = [];
-      const dispatchedCommands: Array<OrchestrationCommand> = [];
-
-      yield* buildAppUnderTest({
-        layers: {
-          terminalManager: {
-            close: (input) =>
-              Effect.sync(() => {
-                effects.push(`terminal.close:${input.threadId}`);
-              }),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                dispatchedCommands.push(command);
-                effects.push(`dispatch:${command.type}`);
-                return { sequence: dispatchedCommands.length };
-              }),
-          },
-          projectionSnapshotQuery: {
-            getThreadShellById: () =>
-              Effect.succeedSome(
-                makeDefaultOrchestrationThreadShell({ id: threadId, session: null }),
-              ),
-          },
-        },
-      });
-
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const dispatchResult = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) =>
-          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
-            type: "thread.archive",
-            commandId: CommandId.make("cmd-thread-archive-no-session"),
-            threadId,
-          }),
-        ),
-      );
-
-      assert.equal(dispatchResult.sequence, 1);
-      assert.deepEqual(effects, ["dispatch:thread.archive", `terminal.close:${threadId}`]);
+      assert.deepEqual(effects, ["dispatch:thread.archive"]);
       assert.deepEqual(
         dispatchedCommands.map((command) => command.type),
         ["thread.archive"],
       );
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
-  );
-
-  it.effect(
-    "archives without dispatching session stop when the thread session is already stopped",
-    () =>
-      Effect.gen(function* () {
-        const threadId = ThreadId.make("thread-archive-stopped-session");
-        const effects: string[] = [];
-        const dispatchedCommands: Array<OrchestrationCommand> = [];
-        const now = "2026-01-01T00:00:00.000Z";
-
-        yield* buildAppUnderTest({
-          layers: {
-            terminalManager: {
-              close: (input) =>
-                Effect.sync(() => {
-                  effects.push(`terminal.close:${input.threadId}`);
-                }),
-            },
-            orchestrationEngine: {
-              dispatch: (command) =>
-                Effect.sync(() => {
-                  dispatchedCommands.push(command);
-                  effects.push(`dispatch:${command.type}`);
-                  return { sequence: dispatchedCommands.length };
-                }),
-            },
-            projectionSnapshotQuery: {
-              getThreadShellById: () =>
-                Effect.succeedSome(
-                  makeDefaultOrchestrationThreadShell({
-                    id: threadId,
-                    updatedAt: now,
-                    session: {
-                      threadId,
-                      status: "stopped",
-                      providerName: "claudeAgent",
-                      runtimeMode: "full-access",
-                      activeTurnId: null,
-                      lastError: null,
-                      updatedAt: now,
-                    },
-                  }),
-                ),
-            },
-          },
-        });
-
-        const wsUrl = yield* getWsServerUrl("/ws");
-        const dispatchResult = yield* Effect.scoped(
-          withWsRpcClient(wsUrl, (client) =>
-            client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
-              type: "thread.archive",
-              commandId: CommandId.make("cmd-thread-archive-stopped-session"),
-              threadId,
-            }),
-          ),
-        );
-
-        assert.equal(dispatchResult.sequence, 1);
-        assert.deepEqual(effects, ["dispatch:thread.archive", `terminal.close:${threadId}`]);
-        assert.deepEqual(
-          dispatchedCommands.map((command) => command.type),
-          ["thread.archive"],
-        );
-      }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );
 
   it.effect("leaves settle cleanup to the event reactor", () =>
@@ -17829,151 +17733,6 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(
         error.message,
         "This thread still needs attention. Resolve or interrupt it first, then try again.",
-      );
-    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
-  );
-
-  it.effect("archives and still closes terminals when session stop fails", () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("thread-archive-stop-failure");
-      const effects: string[] = [];
-      const dispatchedCommands: Array<OrchestrationCommand> = [];
-      const now = "2026-01-01T00:00:00.000Z";
-
-      yield* buildAppUnderTest({
-        layers: {
-          terminalManager: {
-            close: (input) =>
-              Effect.sync(() => {
-                effects.push(`terminal.close:${input.threadId}`);
-              }),
-          },
-          orchestrationEngine: {
-            dispatch: (command) => {
-              dispatchedCommands.push(command);
-              effects.push(`dispatch:${command.type}`);
-              if (command.type === "thread.session.stop") {
-                return Effect.fail(
-                  new PersistenceSqlError({
-                    operation: "OrchestrationEventStore.append:query",
-                    detail: "simulated archive stop failure",
-                  }),
-                );
-              }
-              return Effect.succeed({ sequence: dispatchedCommands.length });
-            },
-          },
-          projectionSnapshotQuery: {
-            getThreadShellById: () =>
-              Effect.succeedSome(
-                makeDefaultOrchestrationThreadShell({
-                  id: threadId,
-                  updatedAt: now,
-                  session: {
-                    threadId,
-                    status: "ready",
-                    providerName: "claudeAgent",
-                    runtimeMode: "full-access",
-                    activeTurnId: null,
-                    lastError: null,
-                    updatedAt: now,
-                  },
-                }),
-              ),
-          },
-        },
-      });
-
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const dispatchResult = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) =>
-          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
-            type: "thread.archive",
-            commandId: CommandId.make("cmd-thread-archive-stop-failure"),
-            threadId,
-          }),
-        ),
-      );
-
-      assert.equal(dispatchResult.sequence, 1);
-      assert.deepEqual(effects, [
-        "dispatch:thread.archive",
-        "dispatch:thread.session.stop",
-        `terminal.close:${threadId}`,
-      ]);
-      assert.deepEqual(
-        dispatchedCommands.map((command) => command.type),
-        ["thread.archive", "thread.session.stop"],
-      );
-    }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
-  );
-
-  it.effect("archives and still closes terminals when session stop defects", () =>
-    Effect.gen(function* () {
-      const threadId = ThreadId.make("thread-archive-stop-defect");
-      const effects: string[] = [];
-      const dispatchedCommands: Array<OrchestrationCommand> = [];
-      const now = "2026-01-01T00:00:00.000Z";
-
-      yield* buildAppUnderTest({
-        layers: {
-          terminalManager: {
-            close: (input) =>
-              Effect.sync(() => {
-                effects.push(`terminal.close:${input.threadId}`);
-              }),
-          },
-          orchestrationEngine: {
-            dispatch: (command) => {
-              dispatchedCommands.push(command);
-              effects.push(`dispatch:${command.type}`);
-              if (command.type === "thread.session.stop") {
-                return Effect.die(new Error("simulated archive stop defect"));
-              }
-              return Effect.succeed({ sequence: dispatchedCommands.length });
-            },
-          },
-          projectionSnapshotQuery: {
-            getThreadShellById: () =>
-              Effect.succeedSome(
-                makeDefaultOrchestrationThreadShell({
-                  id: threadId,
-                  updatedAt: now,
-                  session: {
-                    threadId,
-                    status: "ready",
-                    providerName: "claudeAgent",
-                    runtimeMode: "full-access",
-                    activeTurnId: null,
-                    lastError: null,
-                    updatedAt: now,
-                  },
-                }),
-              ),
-          },
-        },
-      });
-
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const dispatchResult = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) =>
-          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
-            type: "thread.archive",
-            commandId: CommandId.make("cmd-thread-archive-stop-defect"),
-            threadId,
-          }),
-        ),
-      );
-
-      assert.equal(dispatchResult.sequence, 1);
-      assert.deepEqual(effects, [
-        "dispatch:thread.archive",
-        "dispatch:thread.session.stop",
-        `terminal.close:${threadId}`,
-      ]);
-      assert.deepEqual(
-        dispatchedCommands.map((command) => command.type),
-        ["thread.archive", "thread.session.stop"],
       );
     }).pipe(Effect.provide(LoopbackHttpServer.layerTest)),
   );

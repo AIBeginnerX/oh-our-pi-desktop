@@ -1,6 +1,32 @@
 {
   "versions": [
     {
+      "version": "0.0.173",
+      "date": "2026-12-25",
+      "highlights": [
+        {
+          "en": "New, off by default: missions. Ask the chat's model to work through a long list of independent code changes, up to three at a time. Only results that pass your checks go onto a separate branch, which can become one pull request. The Crew guide explains how to turn it on.",
+          "ko": "새 기능 임무(기본은 꺼짐): 서로 독립적인 코드 변경이 많을 때, 채팅의 모델에게 맡기면 한 번에 최대 3개씩 처리합니다. 정한 검사를 통과한 결과만 별도 브랜치에 쌓이고, 그 브랜치를 풀 리퀘스트 하나로 만들 수 있습니다. 켜는 방법은 Crew 안내서에 있습니다."
+        },
+        {
+          "en": "Approval requests show the whole command, up to 20,000 characters, and say how much is missing beyond that. Before, a long command was cut without a mark.",
+          "ko": "승인 요청에 명령 전체가 최대 20,000자까지 보이고, 그보다 길면 얼마나 빠졌는지 알려 줍니다. 전에는 긴 명령이 표시 없이 잘렸습니다."
+        },
+        {
+          "en": "Revoking a device now closes its open connections right away.",
+          "ko": "기기 연결을 해제하면 그 기기의 열려 있던 연결도 바로 끊깁니다."
+        },
+        {
+          "en": "An assistant's reply no longer wakes ZCode and MiniMax Code threads on its own, because those agents do not follow the permission mode. You get an approval card instead.",
+          "ko": "비서의 답이 ZCode와 MiniMax Code 스레드를 자동으로 깨우지 않습니다. 이 에이전트들은 권한 모드를 따르지 않기 때문이며, 대신 승인 카드가 나옵니다."
+        },
+        {
+          "en": "Fixes: access tokens in a project's git remote address are hidden, archiving a thread always stops its session and terminals, and stopping a crew task works even when one of its checks ignores the request.",
+          "ko": "수정: 프로젝트의 git 원격 주소에 든 액세스 토큰을 가립니다. 스레드를 보관하면 세션과 터미널이 항상 멈춥니다. 검사 명령이 종료 요청을 무시해도 Crew 작업이 멈춥니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.172",
       "date": "2026-12-19",
       "highlights": [

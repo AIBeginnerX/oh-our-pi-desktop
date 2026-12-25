@@ -46,6 +46,7 @@ import {
 } from "../persistence/Services/ProjectionTurns.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import { ProjectMemorySendGate } from "../memory/ProjectMemorySendGate.ts";
+import { ProviderCapacity } from "../provider/Services/ProviderCapacity.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcs from "../vcs/GitVcsDriver.ts";
@@ -190,6 +191,10 @@ const makeWorld = (
     const store = yield* CrewRuntimeStateLive.make;
     /** What the provider registry reports; a test can change it, as a status check would. */
     const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>(PROVIDERS);
+    /** Provider instances whose status the service asked to check again. */
+    const refreshed: string[] = [];
+    /** What the providers look like once checked again; unchanged when empty. */
+    const onRefresh = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
     const events = yield* PubSub.unbounded<never>();
     const shells = yield* Ref.make(
       new Map<ThreadId, OrchestrationThreadShell>([
@@ -251,7 +256,16 @@ const makeWorld = (
             Effect.map((rows) => rows.filter((row) => row.threadId === threadId)),
           ),
       }),
-      Layer.mock(ProviderRegistry)({ getProviders: Ref.get(providers) }),
+      Layer.mock(ProviderRegistry)({
+        getProviders: Ref.get(providers),
+        refreshInstance: (instanceId) =>
+          Effect.gen(function* () {
+            refreshed.push(instanceId);
+            const next = yield* Ref.get(onRefresh);
+            if (next.length > 0) yield* Ref.set(providers, next);
+            return yield* Ref.get(providers);
+          }),
+      }),
       Layer.mock(ServerSettingsService)({
         getSettings: Effect.succeed({
           ...DEFAULT_SERVER_SETTINGS,
@@ -546,6 +560,8 @@ const makeWorld = (
       store,
       events,
       providers,
+      refreshed,
+      onRefresh,
       start,
       stopLead,
       awaitActivity,
@@ -752,6 +768,132 @@ describe("crew stop: on request", () => {
   );
 });
 
+/** A provider whose one account window has this much used, as read at `checkedAt`. */
+const withUsage = (base: ServerProvider, usedPercent: number, checkedAt: string) =>
+  ({
+    ...base,
+    usageLimits: {
+      checkedAt,
+      windows: [{ id: "five_hour", kind: "session", label: "5-hour", usedPercent }],
+    },
+  }) as ServerProvider;
+const EPOCH = "1970-01-01T00:00:00.000Z";
+
+const missionTask = (taskId: string) => ({
+  threadId: LEAD,
+  taskId,
+  role: "worker" as const,
+  title: "Mission work",
+  task: "Do it",
+  writeScope: ["src/"],
+  small: false,
+  worktree: { repoRoot: "/repo", path: "/work/t", base: "base-sha", cwd: "/work/t" },
+});
+
+describe("a mission's crew task", () => {
+  it.effect("keeps running when its lead is stopped, and reports to the mission alone", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      yield* Ref.set(
+        world.providers,
+        PROVIDERS.map((entry) => withUsage(entry, 10, EPOCH)),
+      );
+      const { service, crew, task } = yield* delegateTasks(world);
+      const started = yield* crew.startMissionTask(missionTask("mission-task-1"));
+      assert.strictEqual(started.kind, "started");
+      const memberId = yield* Queue.take(world.memberTurns);
+      // It works where the mission said, not in a worktree of the crew's own.
+      const created = (yield* world.issued).find(
+        (command) => command.type === "thread.create" && command.threadId === memberId,
+      );
+      assert.strictEqual(created?.type === "thread.create" && created.worktreePath, "/work/t");
+
+      const own = yield* task(LEAD, "The lead's own");
+      yield* world.stopLead(LEAD);
+      const receipt = yield* world.awaitActivity(CREW_STOPPED_ACTIVITY);
+      assert.deepStrictEqual(receipt.taskIds, [own.taskId]);
+      assert.deepInclude(yield* world.saved("mission-task-1"), { report: null, owner: "mission" });
+
+      yield* world.setShell(LEAD, {
+        // A later turn than the stopped one, so nothing but the owner keeps the report from it.
+        latestTurn: {
+          ...leadShell(LEAD).latestTurn!,
+          turnId: TurnId.make("lead-1-next-turn"),
+          state: "completed",
+          completedAt: NOW,
+        },
+      });
+      yield* world.completeMember(memberId, true);
+      const outcome = yield* crew.missionTaskOutcome("mission-task-1");
+      assert.strictEqual(outcome.kind, "ended");
+      assert.strictEqual(outcome.kind === "ended" && outcome.status, "completed");
+      yield* world.sessionReady(LEAD);
+      assert.isFalse(
+        (yield* world.issued).some(
+          (command) => command.type === "thread.turn.start" && command.threadId === LEAD,
+        ),
+      );
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+
+  it.effect("stops when the mission stops it, and says so", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      yield* Ref.set(
+        world.providers,
+        PROVIDERS.map((entry) => withUsage(entry, 10, EPOCH)),
+      );
+      const { service, crew } = yield* delegateTasks(world);
+      yield* crew.startMissionTask(missionTask("mission-task-1"));
+      const memberId = yield* Queue.take(world.memberTurns);
+      yield* crew.stopMissionTasks(["mission-task-1"]);
+      assert.include(world.interruptsOf(yield* world.issued), memberId);
+      const outcome = yield* crew.missionTaskOutcome("mission-task-1");
+      assert.deepInclude(outcome, { kind: "ended", status: "interrupted", restarted: false });
+      assert.deepStrictEqual(yield* crew.missionTaskOutcome("never-started"), { kind: "unknown" });
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+
+  it.effect("starts only on a subscription known to have more than 20 percent left", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      const { service, crew } = yield* delegateTasks(world);
+      const [claude, codex] = PROVIDERS as [ServerProvider, ServerProvider];
+      const start = (taskId: string, providers: ReadonlyArray<ServerProvider>) =>
+        Ref.set(world.providers, providers).pipe(
+          Effect.andThen(crew.startMissionTask(missionTask(taskId))),
+        );
+
+      // Nothing readable: an unknown balance is not an open one.
+      assert.strictEqual((yield* start("unread", [claude, codex])).kind, "no-headroom");
+      assert.strictEqual(
+        (yield* start("full", [withUsage(claude, 80, EPOCH), withUsage(codex, 95, EPOCH)])).kind,
+        "no-headroom",
+      );
+      // Only one of the two has room, so the task goes there.
+      const roomy = yield* start("roomy", [
+        withUsage(claude, 80, EPOCH),
+        withUsage(codex, 79, EPOCH),
+      ]);
+      assert.include(roomy.kind === "started" ? roomy.model : "", "gpt");
+
+      // A reading from before the last half hour is asked for again, and not trusted as it is.
+      yield* TestClock.adjust("31 minutes");
+      world.refreshed.length = 0;
+      assert.strictEqual(
+        (yield* start("stale", [withUsage(claude, 10, EPOCH), withUsage(codex, 10, EPOCH)])).kind,
+        "no-headroom",
+      );
+      assert.sameMembers(world.refreshed, ["claude", "codex"]);
+      yield* Ref.set(world.onRefresh, [withUsage(claude, 10, "1970-01-01T00:31:00.000Z"), codex]);
+      assert.strictEqual((yield* crew.startMissionTask(missionTask("fresh"))).kind, "started");
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+});
+
 const editIsolatedTask = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const git = yield* GitVcs.GitVcsDriver;
@@ -857,6 +999,68 @@ describe("isolated crew tasks", () => {
         assert.isFalse(yield* fs.exists(`${worktree.path}.patch`));
         yield* service.close;
       }).pipe(Effect.scoped, Effect.provide(GitTestLayer)),
+  );
+
+  it.effect("does not start while no session slot is free", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      yield* Ref.set(
+        world.providers,
+        PROVIDERS.map((entry) => withUsage(entry, 10, EPOCH)),
+      );
+      const service = yield* world.start.pipe(
+        Effect.provideService(ProviderCapacity, {
+          makeRoom: () => Effect.void,
+          admitCrew: () => Effect.void,
+          tryAdmitCrew: Effect.succeed(false),
+        }),
+      );
+      const started = yield* service.crew.startMissionTask(missionTask("mission-task-1"));
+      assert.include(started.kind === "no-headroom" ? started.reason : "", "session slot");
+      assert.isFalse((yield* world.issued).some((command) => command.type === "thread.create"));
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+});
+
+describe("a mission's crew task after a restart", () => {
+  it.effect("is still the mission's, and says the restart ended it", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      const saved: typeof CrewTaskRecoveryState.Type = {
+        version: 1,
+        taskId: "mission-task-1",
+        leadThreadId: LEAD,
+        leadTurnId: null,
+        role: "worker",
+        subject: "Mission work",
+        owner: "mission",
+        // The restart came before the member's turn was recorded.
+        attempts: [{ model: "m" }],
+        report: null,
+        collected: false,
+        ended: false,
+        auditState: "none",
+      };
+      yield* world.store.saveTask({
+        task_id: saved.taskId,
+        lead_thread_id: LEAD,
+        record_json: yield* encodeTask(saved),
+        updated_at: NOW,
+      });
+      yield* world.setShell(LEAD, {
+        latestTurn: { ...leadShell(LEAD).latestTurn!, state: "completed", completedAt: NOW },
+      });
+      const service = yield* world.start;
+      assert.deepInclude(yield* service.crew.missionTaskOutcome("mission-task-1"), {
+        kind: "ended",
+        status: "interrupted",
+        restarted: true,
+      });
+      yield* world.sessionReady(LEAD);
+      assert.isFalse((yield* world.issued).some((command) => command.type === "thread.turn.start"));
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   );
 });
 

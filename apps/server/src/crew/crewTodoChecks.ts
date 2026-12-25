@@ -69,6 +69,8 @@ export const makeCrewTodoChecks = Effect.gen(function* () {
         cwd: input.cwd,
         timeout: input.timeout ?? TODO_COMMAND_TIMEOUT,
         timeoutBehavior: "timedOutResult",
+        // A command that ignores being asked would hold up whoever stopped it, without end.
+        forceKillAfter: "5 seconds",
         outputMode: "truncate",
         maxOutputBytes: OUTPUT_LIMIT_BYTES,
         onStdoutChunk: (chunk) => {

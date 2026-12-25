@@ -254,9 +254,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     if (command.type === "thread.auto-archive") {
       return Queue.offer(archivedThreadIds, command.threadId).pipe(Effect.as({ sequence: 1 }));
     }
-    if (command.type === "thread.session.stop") {
-      return Effect.succeed({ sequence: 1 });
-    }
     if (command.type !== "thread.auto-settle") {
       return Effect.die(new Error(`Unexpected command: ${command.type}`));
     }
@@ -322,7 +319,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       latestSequence: Effect.succeed(0),
     }),
     Layer.succeed(ServerSettingsService, serverSettings),
-    Layer.mock(TerminalManager)({ close: () => Effect.void }),
     Layer.succeed(ServerActivation, Deferred.await(activation)),
     Layer.succeed(Crypto.Crypto, testCrypto),
     FileSystem.layerNoop({

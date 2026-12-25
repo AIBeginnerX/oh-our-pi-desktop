@@ -3,6 +3,7 @@ import { AuthSessionId, EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -806,6 +807,25 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
         Effect.scoped,
         Effect.provide(Layer.merge(makeSessionStoreLayer(), TestClock.layer())),
       ),
+  );
+
+  it.effect("awaitRevoked ignores other sessions and sees earlier and later revocations", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const watched = yield* sessions.issue({ subject: "watched" });
+      const other = yield* sessions.issue({ subject: "other" });
+      const waiting = yield* sessions
+        .awaitRevoked(watched.sessionId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+
+      yield* sessions.revoke(other.sessionId);
+      // Revoked before anyone waited: no change is coming, so the stored row must answer.
+      yield* sessions.awaitRevoked(other.sessionId);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+
+      yield* sessions.revoke(watched.sessionId);
+      yield* Fiber.join(waiting);
+    }).pipe(Effect.scoped, Effect.provide(makeSessionStoreLayer())),
   );
 
   it.effect("records client connection metadata without clearing prior values", () =>

@@ -3,13 +3,18 @@ import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
 import type { PullRequestCapabilities, PullRequestViewerPermissions } from "@t3tools/contracts";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import { ForgejoCli, type ForgejoApiInput } from "../sourceControl/ForgejoCli.ts";
+import {
+  ForgejoCli,
+  type ForgejoApiInput,
+  type ForgejoCliError,
+} from "../sourceControl/ForgejoCli.ts";
 import { parseDiffFileRevisions } from "./bitbucketDiffRevisions.ts";
 import {
   PullRequestProviderError,
   type ProviderChangeRequestDetail,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
+  type PullRequestProviderFailure,
 } from "./PullRequestProvider.ts";
 import {
   ForgejoPullRequest,
@@ -63,6 +68,16 @@ const issuePath = (input: ProviderRepositoryRef & { readonly number: number }) =
 const reviewCommentId = (review: typeof ForgejoReview.Type) =>
   /#issuecomment-([1-9]\d*)$/.exec(review.html_url ?? "")?.[1];
 
+export function forgejoProviderFailure(error: ForgejoCliError): PullRequestProviderFailure {
+  if (error.reason === "missing-cli") return { reason: "missing-tool" };
+  if (error.reason === "authentication") return { reason: "unauthenticated" };
+  if (error.reason === "rate-limit") return { reason: "rate-limited" };
+  if (error.reason === "forbidden" || error.reason === "not-found") {
+    return { reason: "failed", permanent: true };
+  }
+  return { reason: "failed" };
+}
+
 export const make = Effect.gen(function* () {
   const cli = yield* ForgejoCli;
   const failure = (operation: string, detail: string, cause?: unknown) =>
@@ -82,14 +97,7 @@ export const make = Effect.gen(function* () {
             operation: input.path,
             detail: error.detail,
             cause: error,
-            reason:
-              error.reason === "missing-cli"
-                ? "missing-tool"
-                : error.reason === "authentication"
-                  ? "unauthenticated"
-                  : error.reason === "rate-limit"
-                    ? "rate-limited"
-                    : "failed",
+            ...forgejoProviderFailure(error),
           }),
       ),
     );

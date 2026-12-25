@@ -553,16 +553,35 @@ export function workflowAgentStatus(entry: ClaudeWorkflowAgentEntry): RuntimeTas
   }
 }
 
-export function summarizeToolRequest(toolName: string, input: Record<string, unknown>): string {
+const DISPLAY_COMMAND_MAX_CHARS = 400;
+const APPROVAL_COMMAND_MAX_CHARS = 20_000;
+
+// `forApproval` keeps the command whole up to a hard cap, because the user
+// approves exactly what this string shows. Display-only summaries stay short.
+export function summarizeToolRequest(
+  toolName: string,
+  input: Record<string, unknown>,
+  options?: { readonly forApproval?: boolean },
+): string {
   const imagePath = readToolImagePath(toolName, input);
   if (imagePath) {
     return imagePath;
   }
 
   const commandValue = input.command ?? input.cmd;
-  const command = typeof commandValue === "string" ? commandValue : undefined;
-  if (command && command.trim().length > 0) {
-    return `${toolName}: ${command.trim().slice(0, 400)}`;
+  const command = typeof commandValue === "string" ? commandValue.trim() : undefined;
+  if (command && command.length > 0) {
+    if (options?.forApproval) {
+      if (command.length <= APPROVAL_COMMAND_MAX_CHARS) {
+        return `${toolName}: ${command}`;
+      }
+      const omitted = command.length - APPROVAL_COMMAND_MAX_CHARS;
+      return `${toolName}: ${command.slice(0, APPROVAL_COMMAND_MAX_CHARS)}… [${omitted} characters omitted]`;
+    }
+    if (command.length <= DISPLAY_COMMAND_MAX_CHARS) {
+      return `${toolName}: ${command}`;
+    }
+    return `${toolName}: ${command.slice(0, DISPLAY_COMMAND_MAX_CHARS)}…`;
   }
 
   // For agent/subagent tools, prefer the human-readable description or prompt

@@ -91,6 +91,7 @@ export const SEARCH_VISIBILITY_TTL = Duration.minutes(10);
 export const STALE_DETAIL_WINDOW = Duration.minutes(10);
 
 export const isPullRequestProviderError = Schema.is(PullRequestProviderError);
+const isPullRequestOperationError = Schema.is(PullRequestOperationError);
 
 export const LIST_CACHE_CAPACITY = 64;
 
@@ -323,6 +324,15 @@ export function toPullRequestError(
     isProviderUnusable(error)
       ? toUnavailableError(error)
       : new PullRequestOperationError({ operation, detail: error.detail, cause: error });
+}
+
+/** The host said the change request is missing or refused, as opposed to a read that broke. */
+export function isPermanentPullRequestFailure(error: unknown): boolean {
+  return (
+    isPullRequestOperationError(error) &&
+    isPullRequestProviderError(error.cause) &&
+    error.cause.permanent === true
+  );
 }
 
 export function withRateLimitBackoff(

@@ -4,6 +4,7 @@ import {
   EventId,
   type OrchestrationEvent,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -17,12 +18,20 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import { checkpointRefForThreadTurn } from "../../checkpointing/Utils.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
+import { ProjectionProjectRepositoryLive } from "../../persistence/Layers/ProjectionProjects.ts";
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
+import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   ProviderService,
@@ -129,6 +138,7 @@ describe("ThreadDeletionReactor drain", () => {
         Layer.provide(Layer.succeed(OrchestrationEngineService, engine)),
         Layer.provide(Layer.succeed(ProjectionSnapshotQuery, unusedSnapshotQuery)),
         Layer.provide(Layer.succeed(CheckpointStore.CheckpointStore, unusedCheckpointStore)),
+        Layer.provide(SqlitePersistenceMemory),
       );
 
       yield* Effect.scoped(
@@ -259,6 +269,7 @@ describe("ThreadDeletionReactor checkpoint refs", () => {
         Layer.provide(Layer.succeed(OrchestrationEngineService, engine)),
         Layer.provide(Layer.succeed(ProjectionSnapshotQuery, query)),
         Layer.provide(RealCheckpointStoreLayer),
+        Layer.provide(SqlitePersistenceMemory),
       );
       yield* Effect.gen(function* () {
         const reactor = yield* ThreadDeletionReactor;
@@ -295,5 +306,234 @@ describe("ThreadDeletionReactor checkpoint refs", () => {
       });
       expect(yield* refsOf(cwd)).toEqual(otherThreadRefs);
     }).pipe(Effect.provide(RealCheckpointStoreLayer), Effect.scoped),
+  );
+
+  // Deletions committed by an earlier server process: they are in the database,
+  // and the domain event stream of this process never carries them.
+  const RestartLayer = Layer.mergeAll(
+    OrchestrationEventStoreLive,
+    ProjectionThreadRepositoryLive,
+    ProjectionProjectRepositoryLive,
+  ).pipe(Layer.provideMerge(SqlitePersistenceMemory), Layer.provideMerge(RealCheckpointStoreLayer));
+
+  const projectThread = (threadId: ThreadId, deletedAt: string | null) =>
+    Effect.gen(function* () {
+      const threads = yield* ProjectionThreadRepository;
+      yield* threads.upsert({
+        threadId,
+        projectId,
+        title: "Thread",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        latestTurnId: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        unsettledAt: null,
+        snoozedUntil: null,
+        snoozedAt: null,
+        pinnedAt: null,
+        latestUserMessageAt: null,
+        pendingApprovalCount: 0,
+        pendingUserInputCount: 0,
+        hasActionableProposedPlan: 0,
+        deletedAt,
+      });
+    });
+
+  // Commits a deletion at a chosen sequence, with its projected tombstone.
+  const commitDeletion = (threadId: ThreadId, sequence: number) =>
+    Effect.gen(function* () {
+      const events = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const stored = yield* events.append({
+        eventId: EventId.make(`evt-restart-${sequence}`),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        type: "thread.deleted",
+        occurredAt: now,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        payload: { threadId, deletedAt: now },
+      });
+      yield* sql`
+        UPDATE orchestration_events SET sequence = ${sequence} WHERE sequence = ${stored.sequence}
+      `;
+      yield* projectThread(threadId, now);
+    });
+
+  const commitProject = (workspaceRoot: string) =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectionProjectRepository;
+      yield* projects.upsert({
+        projectId,
+        title: "Project",
+        workspaceRoot,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        scripts: [],
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      });
+    });
+
+  // One server process over the shared database, stopped when `use` returns.
+  const runServer = <A, E, R>(
+    input: {
+      readonly head: number;
+      readonly onTerminalClose: (threadId: string) => Effect.Effect<void>;
+    },
+    use: (reactor: ThreadDeletionReactor["Service"]) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const reactor = yield* ThreadDeletionReactor;
+      yield* reactor.start();
+      return yield* use(reactor);
+    }).pipe(
+      Effect.provide(
+        ThreadDeletionReactorLive.pipe(
+          Layer.provide(
+            Layer.succeed(ProviderService, {
+              stopSession: () => Effect.void,
+            } as unknown as ProviderServiceShape),
+          ),
+          Layer.provide(
+            Layer.succeed(TerminalManager.TerminalManager, {
+              close: ({ threadId }: { readonly threadId: string }) =>
+                input.onTerminalClose(threadId),
+            } as unknown as TerminalManager.TerminalManager["Service"]),
+          ),
+          Layer.provide(
+            Layer.succeed(OrchestrationEngineService, {
+              latestSequence: Effect.succeed(input.head),
+              streamDomainEvents: Stream.never,
+            } as unknown as OrchestrationEngineShape),
+          ),
+          Layer.provide(Layer.succeed(ProjectionSnapshotQuery, unusedSnapshotQuery)),
+        ),
+      ),
+      Effect.scoped,
+    );
+
+  effectIt.effect("cleans a deletion from before the restart and keeps a re-created thread", () =>
+    Effect.gen(function* () {
+      const cwd = yield* seedRepo;
+      yield* commitProject(cwd);
+      yield* commitDeletion(otherThread, 1);
+      yield* projectThread(otherThread, null);
+      yield* commitDeletion(deletedThread, 2);
+
+      const closed: Array<string> = [];
+      const reached = yield* Deferred.make<void>();
+      yield* runServer(
+        {
+          head: 2,
+          onTerminalClose: (threadId) =>
+            Effect.sync(() => closed.push(threadId)).pipe(
+              Effect.andThen(
+                threadId === deletedThread ? Deferred.succeed(reached, undefined) : Effect.void,
+              ),
+            ),
+        },
+        (reactor) => Deferred.await(reached).pipe(Effect.andThen(reactor.drainThrough(2))),
+      );
+
+      expect(closed).toEqual([deletedThread]);
+      expect(yield* refsOf(cwd)).toEqual(otherThreadRefs);
+    }).pipe(Effect.provide(RestartLayer), Effect.scoped),
+  );
+
+  effectIt.effect("retries a cleanup the restart cut off and does not repeat finished ones", () =>
+    Effect.gen(function* () {
+      const cwd = yield* seedRepo;
+      yield* commitProject(cwd);
+      yield* commitDeletion(deletedThread, 1);
+
+      // The first process stops in the middle of the cleanup.
+      const firstReached = yield* Deferred.make<void>();
+      yield* runServer(
+        {
+          head: 1,
+          onTerminalClose: () =>
+            Deferred.succeed(firstReached, undefined).pipe(Effect.andThen(Effect.never)),
+        },
+        () => Deferred.await(firstReached),
+      );
+      expect(yield* refsOf(cwd)).toHaveLength(4);
+
+      // Far enough ahead that the scan saves its position in between.
+      yield* commitDeletion(otherThread, 20_000);
+      const runUntilOtherThread = Effect.gen(function* () {
+        const closed: Array<string> = [];
+        const reached = yield* Deferred.make<void>();
+        yield* runServer(
+          {
+            head: 20_000,
+            onTerminalClose: (threadId) =>
+              Effect.sync(() => closed.push(threadId)).pipe(
+                Effect.andThen(
+                  threadId === otherThread
+                    ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+                    : Effect.void,
+                ),
+              ),
+          },
+          () => Deferred.await(reached),
+        );
+        return closed;
+      });
+      expect(yield* runUntilOtherThread).toEqual([deletedThread, otherThread]);
+      expect(yield* refsOf(cwd)).toEqual(otherThreadRefs);
+      expect(yield* runUntilOtherThread).toEqual([otherThread]);
+    }).pipe(Effect.provide(RestartLayer), Effect.scoped),
+  );
+
+  effectIt.effect("fences a thread created again while old deletions are being cleaned", () =>
+    Effect.gen(function* () {
+      const lastThread = ThreadId.make("thread-deletion-refs-last");
+      yield* commitDeletion(deletedThread, 1);
+      yield* commitDeletion(otherThread, 2);
+      yield* commitDeletion(lastThread, 3);
+
+      const closed: Array<string> = [];
+      const firstReached = yield* Deferred.make<void>();
+      const releaseFirst = yield* Deferred.make<void>();
+      const lastReached = yield* Deferred.make<void>();
+      yield* runServer(
+        {
+          head: 3,
+          onTerminalClose: (threadId) =>
+            Effect.gen(function* () {
+              closed.push(threadId);
+              if (threadId === deletedThread) {
+                yield* Deferred.succeed(firstReached, undefined);
+                yield* Deferred.await(releaseFirst);
+              }
+              if (threadId === lastThread) yield* Deferred.succeed(lastReached, undefined);
+            }),
+        },
+        (reactor) =>
+          Effect.gen(function* () {
+            yield* Deferred.await(firstReached);
+            yield* projectThread(otherThread, null);
+            const drained = yield* Effect.forkChild(reactor.drainThrough(3));
+            for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
+            expect(drained.pollUnsafe()).toBeUndefined();
+            yield* Deferred.succeed(releaseFirst, undefined);
+            yield* Fiber.join(drained);
+            yield* Deferred.await(lastReached);
+          }),
+      );
+      expect(closed).toEqual([deletedThread, lastThread]);
+    }).pipe(Effect.provide(RestartLayer), Effect.scoped),
   );
 });

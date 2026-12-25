@@ -631,6 +631,53 @@ layer("GitHubPullRequestCli.layer", (it) => {
     }),
   );
 
+  it.effect("names a repository GitHub refused, but not one whose field was unreadable", () =>
+    Effect.gen(function* () {
+      // `gh pr view` says only that it failed; the batch carries GitHub's own error types.
+      const answer = encodeJson({
+        data: { s0: null, s1: null, s2: { pullRequest: null }, s3: null },
+        errors: [
+          { type: "NOT_FOUND", path: ["s0"] },
+          { type: "FORBIDDEN", path: ["s1"] },
+          { type: "FORBIDDEN", path: ["s2", "pullRequest", "commits"] },
+          { type: "INTERNAL", path: ["s3"] },
+        ],
+      });
+      mockedExecute.mockImplementation((input) =>
+        input.acceptExit?.({ exitCode: 1, stdout: answer }) === true
+          ? Effect.succeed({ ...output(answer), exitCode: ChildProcessSpawner.ExitCode(1) })
+          : Effect.fail(
+              new GitHubCli.GitHubCliCommandError({
+                command: "gh",
+                cwd: "/w",
+                cause: new Error("gh failed"),
+              }),
+            ),
+      );
+      const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
+      const reads = yield* Effect.forEach(
+        [1, 2, 3, 4],
+        (number) =>
+          cli
+            .getPullRequestSummary({
+              cwd: "/w",
+              repository: `acme/repo-${number}`,
+              host: "github.com",
+              number,
+            })
+            .pipe(Effect.flip),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      const errors = yield* Fiber.join(reads);
+      expect(
+        errors.map((error) =>
+          error._tag === "GitHubPullRequestRefusedError" ? error.reason : error._tag,
+        ),
+      ).toEqual(["not-found", "forbidden", "GitHubCliCommandError", "GitHubCliCommandError"]);
+    }),
+  );
+
   it.effect("reads a pull request the batch said nothing about on its own", () =>
     Effect.gen(function* () {
       mockedExecute

@@ -89,6 +89,7 @@ export type ProviderIntentEvent = Extract<
       | "thread.user-input-response-requested"
       | "thread.session-stop-requested"
       | "thread.settled"
+      | "thread.archived"
       | "thread.session-set";
   }
 >;

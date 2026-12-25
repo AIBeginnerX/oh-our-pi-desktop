@@ -417,6 +417,13 @@ export class SessionStore extends Context.Service<
     readonly isLive: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
+    /**
+     * Completes once the session is revoked, at once if it already was. Lets a connection that
+     * outlives its authentication end with its session.
+     */
+    readonly awaitRevoked: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<void, SessionCredentialInternalError>;
     readonly revoke: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
@@ -1016,6 +1023,23 @@ export const make = Effect.gen(function* () {
     Effect.mapError((cause) => new ActiveSessionsListError({ cause })),
   );
 
+  const awaitRevoked: SessionStore["Service"]["awaitRevoked"] = Effect.fn(
+    "SessionStore.awaitRevoked",
+  )(
+    function* (sessionId) {
+      // Subscribe before reading the row, so a revocation in between is seen by one or the other.
+      const changes = yield* PubSub.subscribe(changesPubSub);
+      const row = yield* authSessions.getById({ sessionId });
+      if (Option.isNone(row) || row.value.revokedAt !== null) return;
+      while (true) {
+        const change = yield* PubSub.take(changes);
+        if (change.type === "clientRemoved" && change.sessionId === sessionId) return;
+      }
+    },
+    Effect.scoped,
+    Effect.mapError((cause) => new ActiveSessionsListError({ cause })),
+  );
+
   const revoke: SessionStore["Service"]["revoke"] = Effect.fn("SessionStore.revoke")(
     function* (sessionId) {
       const revokedAt = yield* DateTime.now;
@@ -1083,6 +1107,7 @@ export const make = Effect.gen(function* () {
       return Stream.fromPubSub(changesPubSub);
     },
     isLive,
+    awaitRevoked,
     revoke,
     revokeAllExcept,
     markConnected,

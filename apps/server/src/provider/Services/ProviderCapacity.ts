@@ -15,6 +15,11 @@ export interface ProviderCapacityShape {
    * `onWait` runs once, when the caller starts to wait.
    */
   readonly admitCrew: (input: { readonly onWait?: Effect.Effect<void> }) => Effect.Effect<void>;
+  /**
+   * Takes room for a crew session if there is some right now. For work no lead waits on, which
+   * must not start without room, and comes back later instead of standing in line.
+   */
+  readonly tryAdmitCrew: Effect.Effect<boolean>;
 }
 
 export class ProviderCapacity extends Context.Service<ProviderCapacity, ProviderCapacityShape>()(

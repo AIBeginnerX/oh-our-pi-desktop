@@ -1490,6 +1490,7 @@ const decodeSummaries = decodeJsonResult(
       Schema.NullOr(
         Schema.Array(
           Schema.Struct({
+            type: Schema.optional(Schema.Unknown),
             path: Schema.optional(
               Schema.NullOr(Schema.Array(Schema.Union([Schema.String, Schema.Number]))),
             ),
@@ -1575,6 +1576,27 @@ export function decodePullRequestSummariesJson(
     });
   }
   return Result.succeed(summaries);
+}
+
+export type GitHubPullRequestRefusal = "not-found" | "forbidden";
+
+/**
+ * The positions whose repository or pull request GitHub said is missing or off limits. An error
+ * under a deeper field is about that field alone, so it is not one of these.
+ */
+export function decodePullRequestSummaryRefusalsJson(
+  raw: string,
+): ReadonlyMap<number, GitHubPullRequestRefusal> {
+  const refusals = new Map<number, GitHubPullRequestRefusal>();
+  const decoded = decodeSummaries(raw);
+  if (!Result.isSuccess(decoded)) return refusals;
+  for (const { type, path } of decoded.success.errors ?? []) {
+    const index = /^s(\d+)$/.exec(String(path?.[0]))?.[1];
+    if (index === undefined || path == null || path.length > 2) continue;
+    if (type === "NOT_FOUND") refusals.set(Number(index), "not-found");
+    else if (type === "FORBIDDEN") refusals.set(Number(index), "forbidden");
+  }
+  return refusals;
 }
 
 export interface GitHubPullRequestCore extends GitHubPullRequestDetail {

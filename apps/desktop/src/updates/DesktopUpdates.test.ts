@@ -976,6 +976,8 @@ const runLocalPackage = <E>(
     /** The bundled config, or a function of the fixture when it names the fixture's folders. */
     readonly config?: string | ((fixture: LocalPackageFixture) => string);
     readonly writeConfig?: boolean;
+    /** The running app's path, when it names the fixture's folders. */
+    readonly appPath?: (fixture: LocalPackageFixture) => string;
     readonly harness?: UpdatesHarnessOptions;
   } = {},
 ) =>
@@ -987,7 +989,11 @@ const runLocalPackage = <E>(
           typeof options.config === "function" ? options.config(fixture) : options.config;
         yield* Effect.promise(() => fixture.writeConfig(config));
       }
-      const harness = makeHarness({ ...options.harness, local: fixture });
+      const harness = makeHarness({
+        ...options.harness,
+        local: fixture,
+        ...(options.appPath === undefined ? {} : { appPath: options.appPath(fixture) }),
+      });
       yield* Effect.gen(function* () {
         const updates = yield* DesktopUpdates.DesktopUpdates;
         yield* updates.configure;
@@ -1219,6 +1225,49 @@ describe("DesktopUpdates local package mode", () => {
             folderKind: "google-drive",
           }),
       },
+    ),
+  );
+
+  it.effect("reports an in-place install once the app bundle is replaceable by this user", () =>
+    runLocalPackage(
+      ({ fixture, updates }) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(fixture.root, "Applications", "OOP.app"), {
+              recursive: true,
+            }),
+          );
+          yield* Effect.promise(() => fixture.publish({ version: "1.2.4" }));
+          yield* updates.check("manual");
+
+          const download = yield* updates.download;
+          assert.equal(download.state.status, "downloaded");
+          assert.isTrue(download.state.installInPlace);
+        }),
+      {
+        appPath: (fixture) =>
+          NodePath.join(
+            fixture.root,
+            "Applications",
+            "OOP.app",
+            "Contents",
+            "Resources",
+            "app.asar",
+          ),
+      },
+    ),
+  );
+
+  it.effect("reports no in-place install when the running app is not in a bundle", () =>
+    runLocalPackage(({ fixture, updates }) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(() => fixture.publish({ version: "1.2.4" }));
+        yield* updates.check("manual");
+
+        const download = yield* updates.download;
+        assert.equal(download.state.status, "downloaded");
+        assert.isFalse(download.state.installInPlace);
+      }),
     ),
   );
 

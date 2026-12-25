@@ -4,6 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
@@ -83,20 +84,26 @@ const makeProviderCapacity = (options?: ProviderCapacityLiveOptions) =>
         ),
       );
 
+    const tryAdmit = reap().pipe(
+      // A failed look must not block crew work.
+      Effect.catchCause(() => Effect.succeed(true)),
+      Effect.tap((fits) =>
+        fits
+          ? Clock.currentTimeMillis.pipe(
+              Effect.flatMap((now) =>
+                Ref.update(reservations, (all) => [...all, now + RESERVATION_MS]),
+              ),
+            )
+          : Effect.void,
+      ),
+    );
+
+    // Room that frees up belongs to whoever stands in line for it.
+    const tryAdmitCrew = admissionQueue
+      .withPermitsIfAvailable(1)(tryAdmit)
+      .pipe(Effect.map(Option.getOrElse(() => false)));
+
     const admitCrew: ProviderCapacityShape["admitCrew"] = ({ onWait }) => {
-      const tryAdmit = reap().pipe(
-        // A failed look must not block crew work.
-        Effect.catchCause(() => Effect.succeed(true)),
-        Effect.tap((fits) =>
-          fits
-            ? Clock.currentTimeMillis.pipe(
-                Effect.flatMap((now) =>
-                  Ref.update(reservations, (all) => [...all, now + RESERVATION_MS]),
-                ),
-              )
-            : Effect.void,
-        ),
-      );
       const waitForRoom = Effect.gen(function* () {
         let notified = false;
         while (!(yield* tryAdmit)) {
@@ -124,7 +131,7 @@ const makeProviderCapacity = (options?: ProviderCapacityLiveOptions) =>
     };
 
     yield* Effect.logInfo("provider.capacity.ready", { budget });
-    return { makeRoom, admitCrew } satisfies ProviderCapacityShape;
+    return { makeRoom, admitCrew, tryAdmitCrew } satisfies ProviderCapacityShape;
   });
 
 export const makeProviderCapacityLive = (options?: ProviderCapacityLiveOptions) =>

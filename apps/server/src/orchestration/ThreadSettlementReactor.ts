@@ -20,7 +20,6 @@ import * as Stream from "effect/Stream";
 import * as GitManager from "../git/GitManager.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { TerminalManager } from "../terminal/Manager.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -88,7 +87,6 @@ export const make = Effect.gen(function* () {
   const pullRequests = yield* PullRequestService.PullRequestService;
   const crypto = yield* Crypto.Crypto;
   const fileSystem = yield* FileSystem.FileSystem;
-  const terminals = yield* TerminalManager;
 
   const sweep = Effect.fn("ThreadSettlementReactor.sweep")(function* (
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
@@ -350,39 +348,13 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const uuid = yield* crypto.randomUUIDv4;
           // Rejected when the thread changed after the snapshot or no longer qualifies.
+          // The provider reactor stops the session and closes terminals on thread.archived.
           yield* engine.dispatch({
             type: "thread.auto-archive",
             commandId: CommandId.make(`server:auto-archive:${thread.id}:${uuid}`),
             threadId: thread.id,
             snapshotSequence: snapshot.snapshotSequence,
           });
-          // Same cleanup as a manual archive (see the archive handling in ws.ts): the thread
-          // leaves view, so its idle provider session stops and its terminals close.
-          if (thread.session !== null && thread.session.status !== "stopped") {
-            yield* engine
-              .dispatch({
-                type: "thread.session.stop",
-                commandId: CommandId.make(`server:auto-archive-stop:${thread.id}:${uuid}`),
-                threadId: thread.id,
-                createdAt: DateTime.formatIso(yield* DateTime.now),
-              })
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("failed to stop provider session after auto-archive", {
-                    threadId: thread.id,
-                    cause: Cause.pretty(cause),
-                  }),
-                ),
-              );
-          }
-          yield* terminals.close({ threadId: thread.id }).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("failed to close thread terminals after auto-archive", {
-                threadId: thread.id,
-                error: error.message,
-              }),
-            ),
-          );
         }).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),

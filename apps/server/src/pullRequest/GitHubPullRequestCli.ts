@@ -51,6 +51,7 @@ import {
   decodePullRequestDetailJson,
   decodePullRequestCoreJson,
   type GitHubPullRequestCore,
+  type GitHubPullRequestRefusal,
   type GitHubPullRequestSummary,
   decodePullRequestPreviewJson,
   decodePullRequestFilesJson,
@@ -62,6 +63,7 @@ import {
   decodePullRequestStacksJson,
   decodePullRequestStatsJson,
   decodePullRequestSummariesJson,
+  decodePullRequestSummaryRefusalsJson,
   decodeReactionSubjectScopeJson,
   decodeReviewerCandidatesJson,
   decodeLabelCandidatesJson,
@@ -142,6 +144,27 @@ export class GitHubPullRequestReadError extends Schema.TaggedError<GitHubPullReq
 
   override get message(): string {
     return `GitHub CLI failed in ${this.operation}: ${this.detail}`;
+  }
+}
+
+/** GitHub named the repository or pull request as missing, or as off limits to this account. */
+export class GitHubPullRequestRefusedError extends Schema.TaggedError<GitHubPullRequestRefusedError>()(
+  "GitHubPullRequestRefusedError",
+  {
+    command: Schema.Literal("gh"),
+    cwd: Schema.String,
+    reason: Schema.Literals(["not-found", "forbidden"]),
+    cause: Schema.Defect(),
+  },
+) {
+  get detail(): string {
+    return this.reason === "not-found"
+      ? "The repository or pull request was not found, or this account cannot see it."
+      : "GitHub denied this account access to the pull request.";
+  }
+
+  override get message(): string {
+    return `GitHub CLI failed in getPullRequestSummary: ${this.detail}`;
   }
 }
 
@@ -366,6 +389,7 @@ export type GitHubPullRequestCliError =
   | GitHubStackActionError
   | GitHubCli.GitHubCliError
   | GitHubPullRequestReadError
+  | GitHubPullRequestRefusedError
   | GitHubDiffCursorError
   | GitHubDiffCommitError
   | GitHubDiffRevisionsUnavailableError
@@ -1921,17 +1945,25 @@ export const make = Effect.gen(function* () {
         (entry) => buildPullRequestSummariesGraphQlQuery([entry.request]) !== null,
       );
       const query = buildPullRequestSummariesGraphQlQuery(batchable.map((entry) => entry.request));
-      const batched =
+      const nothing: {
+        readonly summaries: ReadonlyMap<number, GitHubPullRequestSummary>;
+        readonly refusals: ReadonlyMap<number, GitHubPullRequestRefusal>;
+      } = { summaries: new Map(), refusals: new Map() };
+      const batched: Effect.Effect<typeof nothing, GitHubPullRequestCliError> =
         query === null
-          ? Effect.succeed(new Map<number, GitHubPullRequestSummary>())
+          ? Effect.succeed(nothing)
           : graphqlRead({
               cwd: first.request.cwd,
               host: first.request.host,
               operation: "getPullRequestSummary",
               query,
-              decode: decodePullRequestSummariesJson,
+              decode: (raw) =>
+                Result.map(decodePullRequestSummariesJson(raw), (summaries) => ({
+                  summaries,
+                  refusals: decodePullRequestSummaryRefusalsJson(raw),
+                })),
               // A partial answer with nothing in it may be a rate limit; let that fail as one.
-              usablePartial: (summaries) => summaries.size > 0,
+              usablePartial: ({ summaries, refusals }) => summaries.size > 0 || refusals.size > 0,
             });
       return batched.pipe(
         // Unreadable batches fall back individually; partial responses retain answered aliases.
@@ -1944,10 +1976,10 @@ export const make = Effect.gen(function* () {
             ),
           (cause) =>
             Effect.logDebug("batched pull request summary read failed", { cause }).pipe(
-              Effect.as(new Map<number, GitHubPullRequestSummary>()),
+              Effect.as(nothing),
             ),
         ),
-        Effect.flatMap((summaries) => {
+        Effect.flatMap(({ summaries, refusals }) => {
           const unanswered = entries.filter((entry) => {
             const summary = summaries.get(batchable.indexOf(entry));
             if (summary === undefined) return true;
@@ -1958,6 +1990,18 @@ export const make = Effect.gen(function* () {
             unanswered,
             (entry) =>
               viewPullRequestSummary(entry.request).pipe(
+                // `gh pr view` does not say why it failed; the batch already did.
+                Effect.mapError((error) => {
+                  const reason = refusals.get(batchable.indexOf(entry));
+                  return reason !== undefined && error._tag === "GitHubCliCommandError"
+                    ? new GitHubPullRequestRefusedError({
+                        command: "gh",
+                        cwd: entry.request.cwd,
+                        reason,
+                        cause: error,
+                      })
+                    : error;
+                }),
                 Effect.exit,
                 Effect.map((exit) => entry.completeUnsafe(exit)),
               ),

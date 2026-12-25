@@ -449,6 +449,7 @@ describe("ProviderCommandReactor", () => {
     );
     const pruneWorktrees = vi.fn((_: { readonly cwd: string }) => Effect.void);
     const closeIdleTerminals = vi.fn((_: { readonly threadId: string }) => Effect.void);
+    const closeTerminals = vi.fn((_: { readonly threadId: string }) => Effect.void);
     const createWorktree = vi.fn(
       (input: { readonly refName: string; readonly path: string | null }) =>
         Effect.succeed({ worktree: { path: input.path ?? "", refName: input.refName } }),
@@ -852,7 +853,9 @@ describe("ProviderCommandReactor", () => {
             generateThreadTitle,
           }),
         ),
-        Layer.provideMerge(Layer.mock(TerminalManager)({ closeIdle: closeIdleTerminals })),
+        Layer.provideMerge(
+          Layer.mock(TerminalManager)({ closeIdle: closeIdleTerminals, close: closeTerminals }),
+        ),
         Layer.provideMerge(serverSettingsLayer),
       )
       // Split only to stay under the .pipe overload limit; the provision order
@@ -1075,6 +1078,7 @@ describe("ProviderCommandReactor", () => {
       pruneWorktrees,
       createWorktree,
       closeIdleTerminals,
+      closeTerminals,
       refreshStatus,
       generateBranchName,
       generateThreadTitle,
@@ -6303,6 +6307,197 @@ describe("ProviderCommandReactor", () => {
         expect(harness.closeIdleTerminals).toHaveBeenCalledTimes(1);
       }),
   );
+
+  describe("archive cleanup", () => {
+    const threadId = ThreadId.make("thread-1");
+    const now = "2026-01-01T00:00:00.000Z";
+    type ArchiveHarness = Awaited<ReturnType<typeof createHarness>>;
+    type HarnessInput = NonNullable<Parameters<typeof createHarness>[0]>;
+
+    // Dispatches straight to the engine, so no WebSocket client takes part.
+    const createArchiveHarness = (input?: HarnessInput) =>
+      Effect.gen(function* () {
+        const terminalsClosed = yield* Deferred.make<void>();
+        const commands: Array<string> = [];
+        const harness = yield* Effect.promise(() =>
+          createHarness({
+            ...input,
+            failDispatch: (command) => {
+              commands.push(command.type);
+              return input?.failDispatch?.(command);
+            },
+          }),
+        );
+        harness.closeTerminals.mockImplementation(() =>
+          Deferred.succeed(terminalsClosed, undefined).pipe(Effect.asVoid),
+        );
+        return { harness, terminalsClosed, commands };
+      });
+
+    const setSession = (harness: ArchiveHarness, status: "ready" | "stopped") =>
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-archive-session-${status}`),
+        threadId,
+        session: {
+          threadId,
+          status,
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex_work"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      });
+
+    const archive = (harness: ArchiveHarness) =>
+      harness.engine.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("cmd-archive"),
+        threadId,
+      });
+
+    const readThread = (harness: ArchiveHarness) =>
+      Effect.promise(() => harness.readModel()).pipe(
+        Effect.map((readModel) => readModel.threads.find((entry) => entry.id === threadId)),
+      );
+
+    effectIt.effect("stops the provider session and closes terminals after an archive", () =>
+      Effect.gen(function* () {
+        const sessionStopped = yield* Deferred.make<void>();
+        const { harness, terminalsClosed } = yield* createArchiveHarness({
+          stopSessionEffect: () => Deferred.succeed(sessionStopped, undefined).pipe(Effect.asVoid),
+        });
+        yield* setSession(harness, "ready");
+
+        yield* archive(harness);
+        yield* Deferred.await(terminalsClosed);
+        yield* Deferred.await(sessionStopped);
+        yield* Effect.promise(() => harness.drain());
+
+        expect(harness.stopSession).toHaveBeenCalledExactlyOnceWith({ threadId });
+        expect(harness.closeTerminals).toHaveBeenCalledExactlyOnceWith({ threadId });
+        const thread = yield* readThread(harness);
+        expect(thread?.archivedAt).not.toBeNull();
+        expect(thread?.session?.status).toBe("stopped");
+        expect(thread?.session?.providerInstanceId).toBe(ProviderInstanceId.make("codex_work"));
+      }),
+    );
+
+    effectIt.effect("cleans up after an automatic archive", () =>
+      Effect.gen(function* () {
+        const sessionStopped = yield* Deferred.make<void>();
+        const { harness, terminalsClosed } = yield* createArchiveHarness({
+          stopSessionEffect: () => Deferred.succeed(sessionStopped, undefined).pipe(Effect.asVoid),
+          // The session outlives the settlement, so the archive has one to stop.
+          failDispatch: (command) =>
+            command.commandId.startsWith("session-stop-for-settle:")
+              ? Effect.die(new Error("simulated settle stop defect"))
+              : undefined,
+        });
+        yield* setSession(harness, "ready");
+        yield* harness.engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cmd-settle-before-auto-archive"),
+          threadId,
+        });
+        yield* Effect.promise(() => harness.drain());
+        const { snapshotSequence } = yield* Effect.promise(() => harness.readModel());
+
+        yield* harness.engine.dispatch({
+          type: "thread.auto-archive",
+          commandId: CommandId.make("cmd-auto-archive"),
+          threadId,
+          snapshotSequence,
+        });
+        yield* Deferred.await(terminalsClosed);
+        yield* Deferred.await(sessionStopped);
+        yield* Effect.promise(() => harness.drain());
+
+        expect(harness.stopSession).toHaveBeenCalledExactlyOnceWith({ threadId });
+        expect((yield* readThread(harness))?.session?.status).toBe("stopped");
+      }),
+    );
+
+    for (const session of ["missing", "stopped"] as const) {
+      effectIt.effect(`archive sends no session stop when the session is ${session}`, () =>
+        Effect.gen(function* () {
+          const { harness, terminalsClosed, commands } = yield* createArchiveHarness();
+          if (session === "stopped") yield* setSession(harness, "stopped");
+
+          yield* archive(harness);
+          yield* Deferred.await(terminalsClosed);
+          yield* Effect.promise(() => harness.drain());
+
+          expect(harness.closeTerminals).toHaveBeenCalledExactlyOnceWith({ threadId });
+          expect(commands).not.toContain("thread.session.stop");
+          expect(harness.stopSession).not.toHaveBeenCalled();
+        }),
+      );
+    }
+
+    for (const failure of ["fails", "defects"] as const) {
+      effectIt.effect(`archive still closes terminals when the session stop ${failure}`, () =>
+        Effect.gen(function* () {
+          const { harness, terminalsClosed, commands } = yield* createArchiveHarness({
+            failDispatch: (command) =>
+              command.type !== "thread.session.stop"
+                ? undefined
+                : failure === "defects"
+                  ? Effect.die(new Error("simulated archive stop defect"))
+                  : Effect.fail(
+                      new PersistenceSqlError({
+                        operation: "OrchestrationEventStore.append:query",
+                        detail: "simulated archive stop failure",
+                      }),
+                    ),
+          });
+          yield* setSession(harness, "ready");
+
+          yield* archive(harness);
+          yield* Deferred.await(terminalsClosed);
+          yield* Effect.promise(() => harness.drain());
+
+          expect(commands).toContain("thread.session.stop");
+          expect((yield* readThread(harness))?.archivedAt).not.toBeNull();
+        }),
+      );
+    }
+
+    effectIt.effect("keeps the session and terminals when the archive is undone first", () =>
+      Effect.gen(function* () {
+        const { harness, commands } = yield* createArchiveHarness();
+        const reactorBusy = yield* Deferred.make<void>();
+        const releaseReactor = yield* Deferred.make<void>();
+        harness.closeIdleTerminals.mockImplementationOnce(() =>
+          Deferred.succeed(reactorBusy, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseReactor)),
+          ),
+        );
+        yield* harness.engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cmd-settle-to-hold-reactor"),
+          threadId,
+        });
+        yield* Deferred.await(reactorBusy);
+        yield* setSession(harness, "ready");
+        yield* archive(harness);
+        yield* harness.engine.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("cmd-unarchive"),
+          threadId,
+        });
+        yield* Deferred.succeed(releaseReactor, undefined);
+        yield* Effect.promise(() => harness.drain());
+
+        expect(harness.closeTerminals).not.toHaveBeenCalled();
+        expect(commands).not.toContain("thread.session.stop");
+        expect(harness.stopSession).not.toHaveBeenCalled();
+      }),
+    );
+  });
 
   const memoryNow = "2026-01-01T00:00:00.000Z";
   type MemoryHarness = Awaited<ReturnType<typeof createHarness>>;

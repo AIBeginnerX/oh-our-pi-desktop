@@ -418,6 +418,38 @@ describe("desktop update UI helpers", () => {
       "Install update 1.1.0 and restart OOP?\n\nAny running tasks will be interrupted. Make sure you're ready before continuing.",
     );
   });
+
+  it("describes an in-place local package install without the Installer or password", () => {
+    expect(
+      getDesktopUpdateInstallConfirmationMessage({
+        installMode: "local-package",
+        installInPlace: true,
+        availableVersion: "1.1.0",
+        downloadedVersion: "1.1.0",
+      }),
+    ).toBe(
+      "Install OOP 1.1.0?\n\nOOP will quit, replace itself in place, and reopen. Running tasks will be interrupted.",
+    );
+  });
+
+  it("keeps the Installer copy for a local package that is not replaced in place", () => {
+    const message = getDesktopUpdateInstallConfirmationMessage({
+      installMode: "local-package",
+      installInPlace: false,
+      availableVersion: "1.1.0",
+      downloadedVersion: "1.1.0",
+    });
+    expect(message).toContain("macOS Installer will ask for your administrator password");
+  });
+
+  it("keeps the Installer copy when the desktop does not report installInPlace", () => {
+    const message = getDesktopUpdateInstallConfirmationMessage({
+      installMode: "local-package",
+      availableVersion: "1.1.0",
+      downloadedVersion: "1.1.0",
+    });
+    expect(message).toContain("macOS Installer will ask for your administrator password");
+  });
 });
 
 describe("canCheckForUpdate", () => {
