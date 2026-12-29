@@ -97,6 +97,7 @@ import {
 } from "./provider/Layers/ProviderEventLoggers.ts";
 import { ProviderService } from "./provider/Services/ProviderService.ts";
 import { ProviderAuthService } from "./provider/Services/ProviderAuthService.ts";
+import { crewThreadCreationCommandId } from "./crew/crewLogic.ts";
 import { ProviderInstanceRegistry } from "./provider/Services/ProviderInstanceRegistry.ts";
 import * as ProviderSessionDirectory from "./provider/Services/ProviderSessionDirectory.ts";
 import type {
@@ -478,6 +479,7 @@ const observeStartupRecord = (
 const seedThreadWithRunningTurn = (
   engine: OrchestrationEngineService["Service"],
   threadId: ThreadId,
+  creation: { readonly commandId?: CommandId; readonly parentThreadId?: ThreadId } = {},
 ) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make(`project-${String(threadId)}`);
@@ -492,6 +494,7 @@ const seedThreadWithRunningTurn = (
     yield* engine.dispatch({
       type: "thread.create",
       commandId: CommandId.make(`${String(threadId)}-create`),
+      ...creation,
       threadId,
       projectId,
       title: "Startup continuations",
@@ -1350,6 +1353,62 @@ it.effect(
       }).pipe(Effect.provide(supply));
     }),
 );
+
+for (const scenario of [
+  { name: "a crew member marked at shutdown", marked: true, legacy: false },
+  { name: "a crew member a crash cut off", marked: false, legacy: false },
+  { name: "a crew member from before threads named their lead", marked: true, legacy: true },
+] as const) {
+  it.effect(`leaves ${scenario.name} to its crew instead of continuing it`, () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("continuations-crew-member");
+      const { handles, supply } = makeSupplyLayer({ continueAfterRestart: true });
+
+      return yield* Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
+        const query = yield* ProjectionSnapshotQuery;
+        const continuations = yield* RestartContinuations.RestartContinuations;
+
+        yield* seedThreadWithRunningTurn(
+          engine,
+          threadId,
+          scenario.legacy
+            ? { commandId: crewThreadCreationCommandId(threadId) }
+            : { parentThreadId: ThreadId.make("continuations-crew-lead") },
+        );
+        yield* directory.upsert({
+          threadId,
+          provider: codexDriver,
+          providerInstanceId: instanceId,
+          status: "running",
+          resumeCursor: { threadId },
+          runtimePayload: {
+            activeTurnId: interruptedTurnIdFor(threadId),
+            ...(scenario.marked
+              ? { continueAfterServerUpdate: interruptedTurnIdFor(threadId) }
+              : {}),
+          },
+        });
+
+        yield* ServerRuntimeStartup.reconcileProviderSessions;
+
+        assert.equal(continuations.current(threadId), undefined);
+        assert.equal(handles.counts.sendTurn, 0);
+        const thread = yield* readModelThread(query, threadId);
+        // What crew recovery reads to tell a restart from a stop by hand.
+        assert.strictEqual(thread?.session?.status, "interrupted");
+        assert.strictEqual(thread?.session?.lastError, ORPHANED_PROVIDER_SESSION_ERROR);
+        const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+        assert.equal(binding.status, "stopped");
+        assert.notEqual(
+          payloadRecord(binding.runtimePayload).continueAfterServerUpdate,
+          interruptedTurnIdFor(threadId),
+        );
+      }).pipe(Effect.provide(supply));
+    }),
+  );
+}
 
 it.effect("takes the conservative settle when the pending read fails (S2)", () =>
   Effect.gen(function* () {

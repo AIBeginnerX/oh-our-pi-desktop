@@ -1,4 +1,6 @@
 import type {
+  CommandId,
+  MessageId,
   ModelSelection,
   PreviewAnnotationPayload,
   ProviderInteractionMode,
@@ -38,6 +40,12 @@ export interface QueuedMessageSendSettings {
   promptEffort: string | null;
 }
 
+/** The ids of a turn start whose outcome the server never confirmed. */
+export interface UnconfirmedTurnStart {
+  commandId: CommandId;
+  messageId: MessageId;
+}
+
 /**
  * A composer submission held back while the thread's turn is running. It
  * carries the full draft snapshot so the send path can dispatch it later with
@@ -72,6 +80,13 @@ export interface QueuedComposerMessage {
    * user pressing send. It waits for Send now instead of leaving on its own.
    */
   holdUntilUserAction?: boolean;
+  /**
+   * Set when the connection was lost during this message's turn start. The next
+   * send repeats these ids, so the server runs the message once even if the
+   * first request arrived. An edit goes through the composer and queues a new
+   * message without them.
+   */
+  unconfirmedTurnStart?: UnconfirmedTurnStart;
   /**
    * Set while a send is under way; the row stays until it settles. Stop can
    * still take a "preparing" message back (uploads, thread settings), but not
@@ -115,9 +130,10 @@ interface QueuedMessageStoreState {
   /**
    * Moves a message whose send failed back to the head, held for user action.
    * The queue keeps its order and nothing behind it overtakes. False when
-   * Stop already took the message back.
+   * Stop already took the message back. `unconfirmed` carries the ids to send
+   * again when the server may already have the message.
    */
-  failSend: (threadKey: string, id: string) => boolean;
+  failSend: (threadKey: string, id: string, unconfirmed?: UnconfirmedTurnStart) => boolean;
   /** Removes one message without touching the others' anchors. Null when gone or sending. */
   remove: (threadKey: string, id: string) => QueuedComposerMessage | null;
   /** Removes and returns every message for the thread that is not already on the wire. */
@@ -207,17 +223,24 @@ export const useQueuedMessageStore = create<QueuedMessageStoreState>()((set, get
         queue.filter((message) => message.id !== id),
       );
     },
-    failSend: (threadKey, id) => {
+    failSend: (threadKey, id, unconfirmed) => {
       const queue = queueOf(threadKey);
       const entry = queue.find((message) => message.id === id);
       if (!entry) return false;
-      const { sending: _sending, ...rest } = entry;
-      // This send never reached the server, so only an earlier one is worth
+      const { sending: _sending, unconfirmedTurnStart: _unconfirmed, ...rest } = entry;
+      // This send is held for the user, so only an earlier one is worth
       // waiting for.
       const dispatch = get().lastDispatchByThreadKey[threadKey];
       update(
         threadKey,
-        [{ ...rest, holdUntilUserAction: true }, ...queue.filter((message) => message.id !== id)],
+        [
+          {
+            ...rest,
+            holdUntilUserAction: true,
+            ...(unconfirmed ? { unconfirmedTurnStart: unconfirmed } : {}),
+          },
+          ...queue.filter((message) => message.id !== id),
+        ],
         dispatch?.messageId !== id
           ? undefined
           : dispatch.previous && { messageId: null, thread: dispatch.previous, previous: null },

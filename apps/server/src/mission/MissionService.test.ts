@@ -513,6 +513,20 @@ describe.concurrent("a mission after a restart", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("runs a task again when its crew says the restart ended the member", () =>
+    Effect.gen(function* () {
+      let runs = 0;
+      const world = yield* makeWorld((input, write) =>
+        (runs += 1) === 1
+          ? Effect.succeed(ended("failed", { restarted: true }))
+          : writesItsFile(input, write),
+      );
+      yield* world.mission.start(plan([taskInput("one.txt")]));
+      const { tasks } = yield* world.until(({ mission }) => mission.status === "finished");
+      assert.deepInclude(tasks[0], { status: "merged", attempts: 1, restarts: 1 });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("stays paused", () =>
     Effect.gen(function* () {
       const gate = yield* makeGate;

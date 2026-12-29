@@ -29,6 +29,9 @@ interrupted, and threads without saved provider resume state need a new message.
 Threads interrupted while a tool was running or while waiting for your answer, or
 whose recent activity cannot be checked, are not resumed automatically; check the
 workspace, then send a message to continue.
+Crew and mission member threads are not resumed either: a mission tries the task
+again, and unfinished changes in a crew task's own worktree are kept and reported
+to the brain.
 If you previously enabled continuation for updates, enable this setting once
 to allow recovery without a connected client.
 

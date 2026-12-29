@@ -389,16 +389,17 @@ export const make = Effect.gen(function* () {
               String(pull.number),
             ],
           });
-        if (input.force) {
-          // tea leaves an existing PR branch at its old tip. Keep dirty files safe
-          // while bringing the selected branch to the PR revision we fetched.
-          yield* process.run({
-            operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
-            command: "git",
-            cwd: input.cwd,
-            args: ["reset", "--keep", pull.head.sha],
-          });
-        }
+        // tea leaves an existing PR branch at its old tip. Keep dirty files safe while bringing
+        // the selected branch to the PR revision we fetched. Without force, local commits stay
+        // too: Git refuses when the branch has diverged.
+        yield* process.run({
+          operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
+          command: "git",
+          cwd: input.cwd,
+          args: input.force
+            ? ["reset", "--keep", pull.head.sha]
+            : ["merge", "--ff-only", pull.head.sha],
+        });
       }).pipe(mapError("checkoutChangeRequest", input.cwd)),
   });
 });

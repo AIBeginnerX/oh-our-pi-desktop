@@ -13,30 +13,6 @@ export function parseBranchAb(value: string): { ahead: number; behind: number } 
   };
 }
 
-export function parseNumstatEntries(
-  stdout: string,
-): Array<{ path: string; insertions: number; deletions: number }> {
-  const entries: Array<{ path: string; insertions: number; deletions: number }> = [];
-  for (const line of stdout.split(/\r?\n/g)) {
-    if (line.trim().length === 0) continue;
-    const [addedRaw, deletedRaw, ...pathParts] = line.split("\t");
-    const rawPath =
-      pathParts.length > 1 ? (pathParts.at(-1) ?? "").trim() : pathParts.join("\t").trim();
-    if (rawPath.length === 0) continue;
-    const added = Number.parseInt(addedRaw ?? "0", 10);
-    const deleted = Number.parseInt(deletedRaw ?? "0", 10);
-    const renameArrowIndex = rawPath.indexOf(" => ");
-    const normalizedPath =
-      renameArrowIndex >= 0 ? rawPath.slice(renameArrowIndex + " => ".length).trim() : rawPath;
-    entries.push({
-      path: normalizedPath.length > 0 ? normalizedPath : rawPath,
-      insertions: Number.isFinite(added) ? added : 0,
-      deletions: Number.isFinite(deleted) ? deleted : 0,
-    });
-  }
-  return entries;
-}
-
 // -z preserves tabs/newlines in paths and gives renames two separate path fields.
 export function parseReviewNumstat(stdout: string): ReviewDiffFileStat[] {
   const fields = stdout.split("\0");
@@ -57,26 +33,47 @@ export function parseReviewNumstat(stdout: string): ReviewDiffFileStat[] {
   return files;
 }
 
-export function parsePorcelainPath(line: string): string | null {
-  if (line.startsWith("? ") || line.startsWith("! ")) {
-    const simple = line.slice(2).trim();
-    return simple.length > 0 ? simple : null;
-  }
+const PORCELAIN_FIELDS_BEFORE_PATH: Readonly<Record<string, number>> = {
+  "1": 8,
+  "2": 9,
+  u: 10,
+  "?": 1,
+  "!": 1,
+};
 
-  if (!(line.startsWith("1 ") || line.startsWith("2 ") || line.startsWith("u "))) {
-    return null;
+/**
+ * Changed paths from `git status --porcelain=2 -z`, relative to the repository root. A rename is
+ * listed as its new path; `renamedFrom` has its old one.
+ */
+export function parsePorcelainPaths(stdout: string): {
+  paths: string[];
+  renamedFrom: Map<string, string>;
+} {
+  const records = stdout.split("\0");
+  const paths: string[] = [];
+  const renamedFrom = new Map<string, string>();
+  for (let index = 0; index < records.length; index++) {
+    const fields = records[index]!.split(" ");
+    const fieldsBeforePath = PORCELAIN_FIELDS_BEFORE_PATH[fields[0]!];
+    if (fieldsBeforePath === undefined) continue;
+    const path = fields.slice(fieldsBeforePath).join(" ");
+    paths.push(path);
+    // A rename or copy is followed by its original path in a record of its own.
+    if (fields[0] === "2") {
+      const previousPath = records[++index]!;
+      if (fields[8]!.startsWith("R")) renamedFrom.set(path, previousPath);
+    }
   }
+  return { paths, renamedFrom };
+}
 
-  const tabIndex = line.indexOf("\t");
-  if (tabIndex >= 0) {
-    const fromTab = line.slice(tabIndex + 1);
-    const [filePath] = fromTab.split("\t");
-    return filePath?.trim().length ? filePath.trim() : null;
-  }
-
-  const parts = line.trim().split(/\s+/g);
-  const filePath = parts.at(-1) ?? "";
-  return filePath.length > 0 ? filePath : null;
+/** Rewrites a path from the repository root to start at `prefix`, from `rev-parse --show-prefix`. */
+export function relativeToPrefix(prefix: string, path: string): string {
+  const parents = prefix.split("/").slice(0, -1);
+  const segments = path.split("/");
+  let shared = 0;
+  while (shared < parents.length && parents[shared] === segments[shared]) shared++;
+  return "../".repeat(parents.length - shared) + segments.slice(shared).join("/") || "./";
 }
 
 export function filterBranchesForListQuery(

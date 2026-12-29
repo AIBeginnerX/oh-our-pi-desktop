@@ -66,6 +66,9 @@ pub const TURN_WINDOW: u32 = 20;
 pub const RECENT_THREADS: usize = 4;
 /// Lines one wheel notch moves.
 const WHEEL_LINES: usize = 3;
+/// How long an approval or a question is on screen, with nobody typing, before Enter or a number
+/// answers it: what is typed as the panel comes up was meant for the message box.
+const PANEL_GRACE: Duration = Duration::from_millis(500);
 /// How long the header keeps a tip before the next one.
 pub const TIP_EVERY_MS: i64 = 20_000;
 
@@ -296,6 +299,11 @@ pub struct App {
     pub modal: Option<Modal>,
     pub approval_cursor: usize,
     pub question: QuestionState,
+    /// The request Ctrl-Y opened over a half-typed message; its panel has the keys until it is
+    /// answered or left with Esc.
+    answering: Option<String>,
+    /// The request whose panel is up, and since when it was not typed into (see `PANEL_GRACE`).
+    panel_up: Option<(String, Instant)>,
     pub view: View,
     pub notice: Option<String>,
     shell_retry_notice: Option<String>,
@@ -328,6 +336,16 @@ pub struct App {
     pub tick: usize,
     /// Messages typed while the agent works; sent one at a time as each turn ends.
     pub queue: VecDeque<String>,
+    /// The queue waits for Enter on an empty box: the thread ended in an error, a message could not
+    /// be sent, or the thread was left and come back to.
+    pub queue_held: bool,
+    /// The waiting messages of the threads that are not on screen, by `draft_key`.
+    queues: HashMap<String, VecDeque<String>>,
+    /// Queued messages by the message id they were sent with, until the server takes them. One it
+    /// did not take stays until it is sent again, in case only the reply was lost.
+    queue_sent: HashMap<String, submission::QueuedSend>,
+    /// The session error (its time) the user let the queue go on after.
+    error_passed: Option<String>,
     /// Lines the conversation is scrolled up from its end; 0 follows the end. A `Cell` because the
     /// drawing, which knows the real line count, corrects it.
     pub scroll: Cell<usize>,
@@ -472,6 +490,8 @@ impl App {
             modal: None,
             approval_cursor: 0,
             question: QuestionState::default(),
+            answering: None,
+            panel_up: None,
             view: View::default(),
             notice: None,
             shell_retry_notice: None,
@@ -488,6 +508,10 @@ impl App {
             quit: false,
             tick: 0,
             queue: VecDeque::new(),
+            queue_held: false,
+            queues: HashMap::new(),
+            queue_sent: HashMap::new(),
+            error_passed: None,
             scroll: Cell::new(0),
             scroll_max: Cell::new(0),
             page: Cell::new(10),
@@ -781,6 +805,23 @@ impl App {
             .find(|p| !self.answered.contains(&p.request_id) && !p.questions.is_empty())
     }
 
+    /// The request the agent waits on: an approval first, else a question.
+    pub fn waiting_request(&self) -> Option<String> {
+        self.approval()
+            .map(|p| p.request_id)
+            .or_else(|| self.pending_input().map(|p| p.request_id))
+    }
+
+    /// The request whose panel is in the message box's place and has the keys. A half-typed
+    /// message keeps the box, and its keys, until Ctrl-Y asks for the panel.
+    pub fn request_panel(&self) -> Option<String> {
+        if self.focus != Focus::Composer {
+            return None;
+        }
+        self.waiting_request()
+            .filter(|id| self.input.is_empty() || self.answering.as_ref() == Some(id))
+    }
+
     /// Models matching the picker's filter.
     pub fn filtered_models(&self, filter: &str) -> Vec<crate::state::ModelChoice> {
         let wanted = filter.to_lowercase();
@@ -805,7 +846,18 @@ impl App {
         self.react(msg);
         crate::assistant_panel::stop_when_hidden(self);
         crate::composer::sync(self);
+        self.note_panel();
         self.refresh_pet();
+    }
+
+    /// Notes when a request's panel comes up, with no list or screen over it.
+    fn note_panel(&mut self) {
+        let up = self
+            .request_panel()
+            .filter(|_| self.modal.is_none() && self.screen.is_none());
+        if self.panel_up.as_ref().map(|(id, _)| id) != up.as_ref() {
+            self.panel_up = up.map(|id| (id, Instant::now()));
+        }
     }
 
     fn react(&mut self, msg: Msg) {
@@ -905,6 +957,7 @@ impl App {
                         self.input.take(true);
                         self.park_conversation();
                         self.leave_thread();
+                        self.queue.clear();
                         self.side_settings.remove(&id);
                         self.pinned_flow = None;
                         self.panel_scroll.set(0);
@@ -933,6 +986,9 @@ impl App {
                 sent,
             } => match result {
                 Ok(()) => {
+                    if let Some(id) = sent {
+                        self.queue_sent.remove(&id);
+                    }
                     if let Some((id, epoch)) = open
                         && self.thread_view_epoch == epoch
                         && matches!(self.active, Active::Draft(_))
@@ -950,6 +1006,9 @@ impl App {
                         self.answered.remove(&request);
                     }
                     self.awaiting = None;
+                    if let Some(id) = &sent {
+                        self.queued_send_failed(id);
+                    }
                     // Only the send that failed gives up its fresh start; another command's
                     // failure (an approval reply) leaves it.
                     if sent.is_some() && self.sent.as_ref().map(|(id, _)| id) == sent.as_ref() {
@@ -981,6 +1040,11 @@ impl App {
     /// The thread changed: clear a panel that was answered elsewhere, send the next queued message
     /// once the agent is idle.
     fn after_thread_update(&mut self) {
+        self.drop_arrived();
+        let error = self.session_error();
+        if error.is_some() && error != self.error_passed && !self.queue.is_empty() {
+            self.queue_held = true;
+        }
         self.ring_for_update();
         crate::cmd_history::on_thread(self);
         crate::usage_footer::on_thread(self);
@@ -996,17 +1060,7 @@ impl App {
             }
             return;
         }
-        if !self.conv.busy()
-            && self.approval().is_none()
-            && self.pending_input().is_none()
-            && !crate::cmd_history::undo_active(self)
-            && !crate::cmd_attach::blocks_queue(self)
-            && self.has_connection()
-            && let Some(text) = self.queue.pop_front()
-            && self.send(&text)
-        {
-            self.awaiting = Some(self.tick);
-        }
+        self.send_next_queued();
     }
 
     /// `notify`: asks the notifier whether this update of the open thread is worth a bell.
@@ -1030,7 +1084,7 @@ impl App {
             thread_id: &id,
             busy,
             pending_key,
-            queue_goes_on: !self.queue.is_empty() && !busy,
+            queue_goes_on: !self.queue.is_empty() && !self.queue_held && !busy,
             notify: self.settings.notify,
         };
         if self.notifier.observe(&update) {
@@ -1118,7 +1172,6 @@ impl App {
         }
         self.abort_thread();
         self.modal = None;
-        self.queue.clear();
         self.awaiting = None;
         self.sent = None;
         self.model_override = None;
@@ -1127,6 +1180,7 @@ impl App {
         self.scroll.set(0);
         self.total.set((0, 0));
         self.approval_cursor = 0;
+        self.answering = None;
         self.question = QuestionState::default();
     }
 
@@ -1156,7 +1210,12 @@ impl App {
 
     pub(crate) fn open_thread(&mut self, id: &str) {
         self.park_conversation();
+        // The thread on screen opened again: a message on its way still holds back the next one.
+        let awaiting = self
+            .awaiting
+            .filter(|_| self.thread_id().as_deref() == Some(id));
         self.leave_thread();
+        self.awaiting = awaiting;
         self.visited.insert(id.to_string(), now_ms());
         self.switch_to(Active::Thread(id.to_string()));
         // A thread left lately comes back as it was and catches up from its last sequence; one the
@@ -1196,6 +1255,7 @@ impl App {
         if let Some(saved) = draft_key(&next).and_then(|key| self.drafts.remove(&key)) {
             self.input.restore(saved);
         }
+        self.switch_queue(&next);
         self.keep_side_setting(&next);
         self.active = next;
     }

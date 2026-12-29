@@ -550,7 +550,7 @@ async fn esc_stops_a_running_turn_and_enter_queues_until_it_ends() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_approval_takes_the_keys_and_answers_once() {
     let mut app = open_thread();
     thread_event(
@@ -561,6 +561,7 @@ async fn an_approval_takes_the_keys_and_answers_once() {
         "payload": {"requestId": "r1", "requestKind": "command", "detail": "rm -rf build"}, "createdAt": "2026-01-01T00:00:02.000Z"}}),
     );
     assert_eq!(app.state_key(), "state.waiting");
+    let_the_panel_settle().await;
     type_text(&mut app, "x");
     assert!(
         app.input.is_empty(),
@@ -584,7 +585,7 @@ async fn an_approval_takes_the_keys_and_answers_once() {
     assert_eq!(app.log.len(), 1, "a second Enter does not answer again");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_question_collects_its_answers_and_sends_them_together() {
     let mut app = open_thread();
     thread_event(
@@ -597,6 +598,7 @@ async fn a_question_collects_its_answers_and_sends_them_together() {
             {"id": "tags", "header": "T", "question": "Tags?", "multiSelect": true, "options": [{"label": "a", "description": ""}, {"label": "b", "description": ""}]}]},
         "createdAt": "2026-01-01T00:00:02.000Z"}}),
     );
+    let_the_panel_settle().await;
     app.handle(key(KeyCode::Down));
     app.handle(key(KeyCode::Enter));
     assert!(app.log.is_empty(), "the second question is still open");
@@ -610,6 +612,184 @@ async fn a_question_collects_its_answers_and_sends_them_together() {
         command["answers"],
         json!({"color": "blue", "tags": ["a", "b"]})
     );
+}
+
+fn ask_approval(app: &mut App, sequence: u64, request: &str) {
+    thread_event(
+        app,
+        sequence,
+        "thread.activity-appended",
+        json!({"activity": {"id": request, "tone": "approval", "kind": "approval.requested", "summary": "s",
+        "payload": {"requestId": request, "requestKind": "command", "detail": "rm -rf build"}, "createdAt": "2026-01-01T00:00:02.000Z"}}),
+    );
+}
+
+/// Long enough that a panel no longer counts as having just come up.
+async fn let_the_panel_settle() {
+    tokio::time::advance(Duration::from_millis(500)).await;
+}
+
+/// Thread t1 with a turn running and a server to send to.
+async fn working_thread() -> (
+    App,
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    let mut app = open_thread();
+    let (rpc, peer) = crate::wire::fake_socket().await;
+    app.rpc = Some(rpc);
+    thread_event(
+        &mut app,
+        6,
+        "thread.session-set",
+        json!({"session": {"status": "running", "activeTurnId": "turn-9", "updatedAt": "x"}}),
+    );
+    (app, peer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approval_that_arrives_mid_sentence_leaves_the_keys_to_the_message() {
+    let (mut app, _peer) = working_thread().await;
+    type_text(&mut app, "please keep ");
+    ask_approval(&mut app, 7, "r1");
+    let_the_panel_settle().await;
+    type_text(&mut app, "2 jk");
+    assert!(app.log.is_empty(), "typing answered: {:?}", app.log);
+    assert_eq!(app.input.text(), "please keep 2 jk");
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "Enter answered: {:?}", app.log);
+    assert_eq!(app.queue, ["please keep 2 jk"]);
+    // The box is empty now, so the panel comes up: a second Enter is still the message's.
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "a double Enter answered: {:?}", app.log);
+    let_the_panel_settle().await;
+    app.handle(key(KeyCode::Char('2')));
+    assert_eq!(app.log.last().unwrap()["decision"], "acceptForSession");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_y_answers_an_approval_over_a_draft_and_esc_goes_back_to_it() {
+    let (mut app, _peer) = working_thread().await;
+    type_text(&mut app, "please keep ");
+    ask_approval(&mut app, 7, "r1");
+    let ctrl_y = || key_with(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    app.handle(ctrl_y());
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Esc));
+    assert_eq!(app.focus, Focus::Composer);
+    type_text(&mut app, "2");
+    assert!(app.log.is_empty(), "Esc left the panel: {:?}", app.log);
+    assert_eq!(app.input.text(), "please keep 2");
+
+    app.handle(ctrl_y());
+    app.handle(key(KeyCode::Char('3')));
+    let command = app.log.last().unwrap();
+    assert_eq!(
+        (command["requestId"].as_str(), command["decision"].as_str()),
+        (Some("r1"), Some("decline"))
+    );
+    assert_eq!(app.input.text(), "please keep 2");
+    // The next request does not inherit the answer key.
+    ask_approval(&mut app, 8, "r2");
+    let_the_panel_settle().await;
+    type_text(&mut app, "1");
+    assert_eq!(app.log.len(), 1);
+    assert_eq!(app.input.text(), "please keep 21");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panel_that_just_came_up_ignores_the_keys_that_answer() {
+    let (mut app, _peer) = working_thread().await;
+    ask_approval(&mut app, 7, "r1");
+    app.handle(key(KeyCode::Enter));
+    app.handle(key(KeyCode::Char('1')));
+    tokio::time::advance(Duration::from_millis(499)).await;
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "{:?}", app.log);
+    let_the_panel_settle().await;
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.log.last().unwrap()["decision"], "accept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn typing_on_after_a_panel_came_up_does_not_answer_it() {
+    let (mut app, _peer) = working_thread().await;
+    ask_approval(&mut app, 7, "r1");
+    for ch in "rename v1 to v2".chars() {
+        app.handle(key(KeyCode::Char(ch)));
+        tokio::time::advance(Duration::from_millis(200)).await;
+    }
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "typing answered: {:?}", app.log);
+    // Half a second without typing, and the panel's own keys answer; the arrows do not delay it.
+    let_the_panel_settle().await;
+    app.handle(key(KeyCode::Down));
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.log.last().unwrap()["decision"], "acceptForSession");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_typed_into_a_question_that_just_came_up_is_sent_after_a_pause() {
+    let (mut app, _peer) = working_thread().await;
+    thread_event(
+        &mut app,
+        7,
+        "thread.activity-appended",
+        json!({"activity": {"id": "q", "tone": "info", "kind": "user-input.requested", "summary": "s",
+        "payload": {"requestId": "q1", "questions": [
+            {"id": "color", "header": "C", "question": "Which?", "options": [{"label": "red", "description": ""}]}]},
+        "createdAt": "2026-01-01T00:00:02.000Z"}}),
+    );
+    for ch in "run the tests".chars() {
+        app.handle(key(KeyCode::Char(ch)));
+        tokio::time::advance(Duration::from_millis(200)).await;
+    }
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "typing answered: {:?}", app.log);
+    let_the_panel_settle().await;
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(
+        app.log.last().unwrap()["answers"],
+        json!({"color": "run the tests"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_that_arrives_mid_sentence_leaves_the_keys_to_the_message() {
+    let (mut app, _peer) = working_thread().await;
+    let ask = |app: &mut App, sequence, request: &str| {
+        thread_event(
+            app,
+            sequence,
+            "thread.activity-appended",
+            json!({"activity": {"id": request, "tone": "info", "kind": "user-input.requested", "summary": "s",
+            "payload": {"requestId": request, "questions": [
+                {"id": "color", "header": "C", "question": "Which?", "options": [{"label": "red", "description": ""}]}]},
+            "createdAt": "2026-01-01T00:00:02.000Z"}}),
+        );
+    };
+    type_text(&mut app, "please ");
+    ask(&mut app, 7, "q1");
+    let_the_panel_settle().await;
+    type_text(&mut app, "wait");
+    app.on_paste(" here");
+    assert_eq!(app.input.text(), "please wait here");
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "{:?}", app.log);
+    assert_eq!(app.queue, ["please wait here"]);
+    // An empty box: the panel has the keys, but the Enter just pressed twice is not an answer.
+    app.handle(key(KeyCode::Enter));
+    assert!(app.log.is_empty(), "{:?}", app.log);
+    let_the_panel_settle().await;
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.log.last().unwrap()["answers"], json!({"color": "red"}));
+
+    type_text(&mut app, "draft");
+    ask(&mut app, 8, "q2");
+    app.handle(key_with(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    type_text(&mut app, "blue");
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.log.last().unwrap()["answers"], json!({"color": "blue"}));
+    assert_eq!(app.input.text(), "draft");
 }
 
 #[tokio::test]
@@ -652,6 +832,210 @@ async fn model_mode_and_effort_pickers_change_the_next_turn() {
     );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(path.parent().unwrap());
+}
+
+fn session(app: &mut App, sequence: u64, status: &str) {
+    thread_event(
+        app,
+        sequence,
+        "thread.session-set",
+        json!({"session": {"status": status, "updatedAt": format!("at-{sequence}")}}),
+    );
+}
+
+/// Thread t1 with a turn running, a server to send to, and `messages` waiting for the turn's end.
+async fn queued(messages: &[&str]) -> (App, impl Sized) {
+    let mut app = open_thread();
+    let (rpc, peer) = crate::wire::fake_socket().await;
+    app.rpc = Some(rpc);
+    session(&mut app, 6, "running");
+    for message in messages {
+        type_text(&mut app, message);
+        app.handle(key(KeyCode::Enter));
+    }
+    assert_eq!(app.queue, messages);
+    (app, peer)
+}
+
+/// The text of every message sent so far.
+fn sent_texts(app: &App) -> Vec<&str> {
+    app.log
+        .iter()
+        .filter(|c| c["type"] == "thread.turn.start")
+        .filter_map(|c| c["message"]["text"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn stopping_the_turn_puts_waiting_messages_back_in_front_of_what_is_typed() {
+    let ctrl_c = key_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for stop in [key(KeyCode::Esc), ctrl_c] {
+        let (mut app, _peer) = queued(&["first", "second"]).await;
+        type_text(&mut app, "half typed");
+        app.handle(key(KeyCode::Left));
+        app.handle(stop);
+        assert_eq!(app.log.last().unwrap()["type"], "thread.turn.interrupt");
+        assert!(!app.quit);
+        assert_eq!(app.input.text(), "first\n\nsecond\n\nhalf typed");
+        assert!(app.queue.is_empty());
+        session(&mut app, 7, "ready");
+        assert!(sent_texts(&app).is_empty());
+        type_text(&mut app, "-");
+        assert_eq!(app.input.text(), "first\n\nsecond\n\nhalf type-d");
+    }
+}
+
+#[tokio::test]
+async fn ctrl_c_quits_when_the_turn_does_not_stop_and_when_nothing_runs() {
+    let ctrl_c = || key_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let (mut app, _peer) = queued(&[]).await;
+    app.handle(ctrl_c());
+    assert!(!app.quit);
+    app.handle(ctrl_c());
+    assert!(app.quit, "a second press while it is stopping");
+
+    let (mut app, _peer) = queued(&[]).await;
+    session(&mut app, 7, "ready");
+    app.handle(ctrl_c());
+    assert!(app.quit, "nothing runs");
+
+    let (mut app, _peer) = queued(&[]).await;
+    app.handle(Msg::Link(LinkStatus::Reconnecting(String::new())));
+    app.handle(ctrl_c());
+    assert!(app.quit, "no server to stop the turn on");
+}
+
+#[tokio::test]
+async fn an_error_stops_the_queue_until_enter_on_an_empty_box() {
+    let (mut app, _peer) = queued(&["first", "second"]).await;
+    session(&mut app, 7, "error");
+    assert!(sent_texts(&app).is_empty());
+    assert_eq!(app.queue, ["first", "second"]);
+
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(sent_texts(&app), ["first"]);
+    // The thread still reports the old error until the turn starts; that is not a new one.
+    thread_event(&mut app, 8, "thread.meta-updated", json!({"title": "t"}));
+    session(&mut app, 9, "running");
+    session(&mut app, 10, "ready");
+    assert_eq!(sent_texts(&app), ["first", "second"]);
+}
+
+#[tokio::test]
+async fn waiting_messages_stay_with_their_thread_and_wait_for_enter_on_return() {
+    let (mut app, _peer) = queued(&["first", "second"]).await;
+    app.start_draft("p1");
+    assert!(app.queue.is_empty(), "the queue is not the draft's");
+    app.open_thread("t1");
+    session(&mut app, 7, "ready");
+    assert!(sent_texts(&app).is_empty());
+    assert_eq!(app.queue, ["first", "second"]);
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(sent_texts(&app), ["first"]);
+    assert_eq!(app.queue, ["second"]);
+}
+
+#[tokio::test]
+async fn up_on_an_empty_box_takes_the_newest_waiting_message_back() {
+    let (mut app, _peer) = queued(&["first", "second"]).await;
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.input.text(), "second");
+    assert_eq!(app.queue, ["first"]);
+    type_text(&mut app, "!");
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.queue, ["first", "second!"]);
+    // With something typed Up is the history's, as ever.
+    type_text(&mut app, "x");
+    app.handle(key(KeyCode::Up));
+    assert_eq!(app.input.text(), "second!");
+    assert_eq!(app.queue, ["first", "second!"]);
+}
+
+#[tokio::test]
+async fn a_waiting_message_that_could_not_be_sent_goes_back_first_and_stops_the_queue() {
+    let refused = |app: &App| Msg::Dispatched {
+        result: Err("refused".into()),
+        open: None,
+        answered: None,
+        sent: app.log.last().unwrap()["message"]["messageId"]
+            .as_str()
+            .map(str::to_string),
+    };
+    let (mut app, _peer) = queued(&["first", "second"]).await;
+    session(&mut app, 7, "ready");
+    assert_eq!(app.queue, ["second"]);
+    app.handle(refused(&app));
+    assert_eq!(app.notice.as_deref(), Some("refused"));
+    assert_eq!(app.queue, ["first", "second"]);
+    session(&mut app, 8, "ready");
+    assert_eq!(sent_texts(&app), ["first"], "the queue waits");
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(sent_texts(&app), ["first", "first"]);
+
+    // The answer comes after the thread was left: the message is there on return.
+    let late = refused(&app);
+    app.start_draft("p1");
+    app.handle(late);
+    assert!(app.queue.is_empty());
+    app.open_thread("t1");
+    assert_eq!(app.queue, ["first", "second"]);
+
+    // The reply was lost but the message arrived: it is not sent a second time.
+    app.handle(key(KeyCode::Enter));
+    assert_eq!(app.queue, ["second"]);
+    let lost = refused(&app);
+    let id = app.log.last().unwrap()["message"]["messageId"].clone();
+    thread_event(
+        &mut app,
+        9,
+        "thread.message-sent",
+        json!({"messageId": id, "role": "user", "text": "first", "streaming": false,
+            "createdAt": "2026-01-01T00:00:09.000Z", "updatedAt": "2026-01-01T00:00:09.000Z"}),
+    );
+    app.handle(lost);
+    assert_eq!(app.queue, ["second"]);
+}
+
+#[tokio::test]
+async fn opening_the_thread_on_screen_again_does_not_stop_its_queue() {
+    let (mut app, _peer) = queued(&["first", "second"]).await;
+    app.open_thread("t1");
+    session(&mut app, 7, "ready");
+    assert_eq!(sent_texts(&app), ["first"]);
+    // "first" is on its way: opening the thread again must not let "second" overtake it.
+    app.open_thread("t1");
+    session(&mut app, 8, "ready");
+    assert_eq!(sent_texts(&app), ["first"]);
+    session(&mut app, 9, "running");
+    session(&mut app, 10, "ready");
+    assert_eq!(sent_texts(&app), ["first", "second"]);
+}
+
+#[tokio::test]
+async fn a_message_given_back_leaves_the_queue_when_it_turns_out_to_have_arrived() {
+    let (mut app, _peer) = queued(&["first", "first"]).await;
+    session(&mut app, 7, "ready");
+    let id = app.log.last().unwrap()["message"]["messageId"].clone();
+    app.handle(Msg::Dispatched {
+        result: Err("the reply was lost".into()),
+        open: None,
+        answered: None,
+        sent: id.as_str().map(str::to_string),
+    });
+    assert_eq!(app.queue, ["first", "first"]);
+    let echo = |app: &mut App, sequence| {
+        thread_event(
+            app,
+            sequence,
+            "thread.message-sent",
+            json!({"messageId": id, "role": "user", "text": "first", "streaming": false,
+                "createdAt": "2026-01-01T00:00:09.000Z", "updatedAt": "2026-01-01T00:00:09.000Z"}),
+        );
+    };
+    echo(&mut app, 8);
+    assert_eq!(app.queue, ["first"], "the one that was not sent stays");
+    echo(&mut app, 9);
+    assert_eq!(app.queue, ["first"]);
 }
 
 fn project_event(app: &mut App, id: &str, root: &str) {

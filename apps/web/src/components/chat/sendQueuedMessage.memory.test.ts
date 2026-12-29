@@ -4,8 +4,16 @@
 // current-state changes, including a capability drop behind an awaited
 // send-preparation barrier.
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  OrchestrationDispatchCommandError,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { resolveProjectMemoryReferences } from "@t3tools/shared/composerContextReferences";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/unstable/reactivity";
+import { RpcClientError } from "effect/unstable/rpc";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
@@ -32,6 +40,7 @@ import {
   readProjectMemorySendHold,
   restoreComposerDraftAfterDirectSendFailure,
   sendQueuedMessage,
+  withoutDeliveredQueuedMessages,
 } from "./sendQueuedMessage";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { newMessageId } from "../../lib/utils";
@@ -43,6 +52,7 @@ const { io, ENV_A } = await vi.hoisted(async () => ({
     upload: vi.fn(),
     toast: vi.fn(),
     shell: null as Record<string, unknown> | null,
+    thread: null as Record<string, unknown> | null,
     config: {} as unknown,
     onUploadsAwaited: () => {},
   },
@@ -70,7 +80,7 @@ vi.mock("../../state/threads", () => ({
 }));
 vi.mock("../../state/entities", () => ({
   readThreadShell: () => io.shell,
-  readThread: () => null,
+  readThread: () => io.thread,
 }));
 vi.mock("../ui/toast", () => ({
   toastManager: { add: (...args: unknown[]) => io.toast(...args) },
@@ -634,5 +644,220 @@ describe("sendQueuedMessage with project memory references", () => {
       .map((record) => ("payload" in record ? record.payload : undefined));
     expect(memoryPayloads).toEqual([{ memoryId: "mem-1", selectedVersion: 2 }]);
     expect(useQueuedMessageStore.getState().queuesByThreadKey[threadKey]).toBeUndefined();
+  });
+});
+
+/** The socket closed while the turn start waited for its answer. */
+const connectionLost = () =>
+  AsyncResult.failure(
+    Cause.fail(
+      new RpcClientError.RpcClientError({
+        reason: new RpcClientError.RpcClientDefect({
+          message: "Socket closed",
+          cause: new Error("SocketCloseError: 1006"),
+        }),
+      }),
+    ),
+  );
+
+const serverRefused = (causeName?: string) =>
+  AsyncResult.failure(
+    Cause.fail(
+      new OrchestrationDispatchCommandError({
+        message: "Failed to dispatch orchestration command",
+        ...(causeName ? { cause: Object.assign(new Error("refused"), { name: causeName }) } : {}),
+      }),
+    ),
+  );
+
+describe("sendQueuedMessage after an unconfirmed turn start", () => {
+  beforeEach(() => {
+    useQueuedMessageStore.setState({ queuesByThreadKey: {}, lastDispatchByThreadKey: {} });
+    io.run.mockReset();
+    io.run.mockResolvedValue(AsyncResult.success(undefined));
+    io.toast.mockReset();
+    io.shell = null;
+    io.thread = null;
+    io.config = supportedConfig();
+  });
+
+  const sentIds = () =>
+    io.run.mock.calls
+      .filter((call) => call[1] === "start")
+      .map((call) => {
+        const { input } = call[2] as {
+          input: { commandId?: string; message: { messageId: string } };
+        };
+        return { commandId: input.commandId, messageId: input.message.messageId };
+      });
+  const heldMessage = () => {
+    const held = useQueuedMessageStore.getState().queuesByThreadKey[threadKey]?.[0];
+    if (!held) throw new Error("the message left the queue");
+    return held;
+  };
+
+  it("sends the same command again when the connection dropped or the send was interrupted", async () => {
+    io.run.mockResolvedValueOnce(connectionLost());
+    io.run.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    const message = useQueuedMessageStore.getState().enqueue(threadKey, makeMessage());
+
+    await sendQueuedMessage(threadRef, message.id);
+    expect(heldMessage()).toMatchObject({ prompt: "follow up", holdUntilUserAction: true });
+    expect(io.toast.mock.calls[0]?.[0]).toMatchObject({
+      description:
+        "The connection was lost before the server confirmed it. Send now will not run it twice.",
+    });
+    await sendQueuedMessage(threadRef, message.id);
+    await sendQueuedMessage(threadRef, message.id);
+
+    const [first, second, third] = sentIds();
+    expect(first?.commandId).toEqual(expect.any(String));
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    expect(useQueuedMessageStore.getState().queuesByThreadKey[threadKey]).toBeUndefined();
+  });
+
+  it("uses new ids once the message was taken back to the composer and queued again", async () => {
+    io.run.mockResolvedValueOnce(connectionLost());
+    const message = useQueuedMessageStore.getState().enqueue(threadKey, makeMessage());
+    await sendQueuedMessage(threadRef, message.id);
+
+    expect(useQueuedMessageStore.getState().remove(threadKey, message.id)).not.toBeNull();
+    const edited = useQueuedMessageStore
+      .getState()
+      .enqueue(threadKey, makeMessage({ prompt: "edited follow up" }));
+    await sendQueuedMessage(threadRef, edited.id);
+
+    const [first, second] = sentIds();
+    expect(second?.commandId).not.toBe(first?.commandId);
+    expect(second?.messageId).not.toBe(first?.messageId);
+  });
+
+  it("uses new ids after the server refused the turn", async () => {
+    io.run.mockResolvedValueOnce(serverRefused());
+    const message = useQueuedMessageStore.getState().enqueue(threadKey, makeMessage());
+
+    await sendQueuedMessage(threadRef, message.id);
+    expect(io.toast.mock.calls[0]?.[0]).toMatchObject({
+      description: "Failed to dispatch orchestration command",
+    });
+    await sendQueuedMessage(threadRef, message.id);
+
+    const [first, second] = sentIds();
+    expect(second?.commandId).not.toBe(first?.commandId);
+    expect(second?.messageId).not.toBe(first?.messageId);
+  });
+
+  it("keeps an unconfirmed command's ids until the server reports that command rejected", async () => {
+    io.run.mockResolvedValueOnce(connectionLost());
+    // Refused before the receipt lookup: says nothing about the first attempt.
+    io.run.mockResolvedValueOnce(serverRefused("OrchestrationCommandStateUnavailableError"));
+    io.run.mockResolvedValueOnce(serverRefused("OrchestrationCommandPreviouslyRejectedError"));
+    const message = useQueuedMessageStore.getState().enqueue(threadKey, makeMessage());
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await sendQueuedMessage(threadRef, message.id);
+    }
+
+    const [first, second, third, fourth] = sentIds();
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    expect(fourth?.commandId).not.toBe(first?.commandId);
+    expect(fourth?.messageId).not.toBe(first?.messageId);
+  });
+
+  it("drops a delivered message from the ones Stop or Cancel puts back in the composer", async () => {
+    io.run.mockResolvedValueOnce(connectionLost());
+    const { enqueue, drain } = useQueuedMessageStore.getState();
+    const delivered = enqueue(threadKey, makeMessage({ prompt: "delivered" }));
+    enqueue(threadKey, makeMessage({ prompt: "waiting" }));
+    await sendQueuedMessage(threadRef, delivered.id);
+    const messages = drain(threadKey);
+
+    // Still unknown: the text must come back.
+    expect(withoutDeliveredQueuedMessages(threadRef, messages)).toEqual(messages);
+
+    io.thread = { messages: [{ id: sentIds()[0]?.messageId }] };
+    expect(
+      withoutDeliveredQueuedMessages(threadRef, messages).map((message) => message.prompt),
+    ).toEqual(["waiting"]);
+  });
+
+  it("keeps the ids when the retry fails before its turn start", async () => {
+    io.run.mockResolvedValueOnce(connectionLost());
+    const message = useQueuedMessageStore.getState().enqueue(threadKey, makeMessage());
+    await sendQueuedMessage(threadRef, message.id);
+
+    // The mode change is another command; its rejection says nothing about the turn.
+    io.shell = {
+      modelSelection: message.sendSettings.modelSelection,
+      branch: null,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    };
+    io.run.mockResolvedValueOnce(serverRefused("OrchestrationCommandInvariantError"));
+    await sendQueuedMessage(threadRef, message.id);
+    expect(io.run.mock.lastCall?.[1]).toBe("runtime");
+    await sendQueuedMessage(threadRef, message.id);
+
+    const [first, second] = sentIds();
+    expect(second).toEqual(first);
+  });
+});
+
+describe("dispatchDirectThreadTurnMessage after an unconfirmed turn start", () => {
+  beforeEach(() => {
+    io.run.mockReset();
+    io.thread = null;
+    io.config = supportedConfig();
+  });
+
+  const messageId = newMessageId();
+  const dispatch = (
+    overrides: Partial<Parameters<typeof dispatchDirectThreadTurnMessage>[0]> = {},
+  ) =>
+    dispatchDirectThreadTurnMessage({
+      environmentId: ENV_A,
+      threadId: ThreadId.make("thread-a"),
+      instanceId: CLAUDE_INSTANCE,
+      outgoingMessageText: "do it",
+      dispatchContext: undefined,
+      attachments: [],
+      modelSelection: { instanceId: CLAUDE_INSTANCE, model: "claude" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      messageId,
+      createdAt: "2026-10-12T00:00:00.000Z",
+      titleSeed: "do it",
+      ...overrides,
+    });
+
+  it("succeeds when the message already reached the thread", async () => {
+    io.run.mockResolvedValue(connectionLost());
+    io.thread = { messages: [{ id: messageId }] };
+    await expect(dispatch()).resolves.toBeUndefined();
+  });
+
+  it("does not trust a bootstrap message, which the server saves before a setup it can roll back", async () => {
+    io.run.mockResolvedValue(connectionLost());
+    io.thread = { messages: [{ id: messageId }] };
+    await expect(dispatch({ bootstrap: { runSetupScript: true } })).rejects.toThrow(
+      "it may already have been delivered",
+    );
+  });
+
+  it("fails with a delivery warning while the outcome is unknown", async () => {
+    io.thread = { messages: [{ id: "another-message" }] };
+    for (const failure of [connectionLost(), AsyncResult.failure(Cause.interrupt())]) {
+      io.run.mockResolvedValueOnce(failure);
+      await expect(dispatch()).rejects.toThrow(
+        "The connection was lost before the server confirmed this message, so it may already have been delivered. Check the thread before sending it again.",
+      );
+    }
+  });
+
+  it("passes a server refusal through unchanged", async () => {
+    io.run.mockResolvedValue(serverRefused());
+    await expect(dispatch()).rejects.toThrow("Failed to dispatch orchestration command");
   });
 });

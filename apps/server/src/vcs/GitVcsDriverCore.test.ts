@@ -331,7 +331,7 @@ it.effect("uses stable diagnostics for every parsed non-repository command", () 
 
     assert.deepStrictEqual(commands, [
       { args: ["rev-parse", "--git-path", "index"], lcAll: "C" },
-      { args: ["status", "--porcelain=2", "--branch"], lcAll: "C" },
+      { args: ["status", "--porcelain=2", "--branch", "-z"], lcAll: "C" },
       { args: ["rev-parse", "--abbrev-ref", "HEAD"], lcAll: "C" },
       { args: ["rev-parse", "--git-common-dir"], lcAll: "C" },
     ]);
@@ -381,6 +381,97 @@ it.effect("re-reads origin remote status after cache TTL expiry and bypassed inv
     const afterExpiry = yield* driver.statusDetailsLocal(cwd);
     assert.equal(afterExpiry.hasOriginRemote, true);
   }).pipe(Effect.provide(TestLayer)),
+);
+
+it.effect("keeps commits that were only ever on the local branch a checkout tracks", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const runGit = (args: ReadonlyArray<string>) =>
+      driver
+        .execute({ operation: "GitVcsDriver.test.localUpstream", cwd, args })
+        .pipe(Effect.map((result) => result.stdout.trim()));
+    yield* driver.initRepo({ cwd });
+    yield* runGit(["config", "user.email", "test@test.com"]);
+    yield* runGit(["config", "user.name", "Test"]);
+    yield* runGit(["commit", "--allow-empty", "-m", "first"]);
+    yield* runGit(["checkout", "-b", "local-base"]);
+    yield* runGit(["commit", "--allow-empty", "-m", "never pushed"]);
+    const unpushedCommit = yield* runGit(["rev-parse", "HEAD"]);
+    yield* runGit(["checkout", "-b", "feature", "--track", "local-base"]);
+    // The local base moves on, so only its reflog still names the commit.
+    yield* runGit(["branch", "-f", "local-base", "HEAD~1"]);
+    const targetCommit = yield* runGit(["commit-tree", "-p", "HEAD~1", "-m", "pr", "HEAD^{tree}"]);
+
+    const result = yield* driver.refreshCheckedOutBranch({ cwd, targetCommit });
+
+    assert.deepStrictEqual(result, {
+      headCommit: unpushedCommit,
+      moved: false,
+      onTarget: false,
+    });
+    assert.equal(yield* runGit(["rev-parse", "HEAD"]), unpushedCommit);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("fetches the pull request commit even when a status fetch lands in between", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const cwd = yield* makeTmpDir();
+      const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+      const path = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pullRequestFetched = yield* Ref.make(false);
+      const unrelatedCommit = yield* Ref.make("");
+      const interleavingSpawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return yield* Effect.die("expected a standard Git command");
+          }
+          // What the background status fetch leaves behind in the shared FETCH_HEAD.
+          if (yield* Ref.get(pullRequestFetched)) {
+            yield* fileSystem
+              .writeFileString(
+                path.join(cwd, ".git", "FETCH_HEAD"),
+                `${yield* Ref.get(unrelatedCommit)}\t\tbranch 'other' of origin\n`,
+              )
+              .pipe(Effect.orDie);
+          }
+          if (command.args.some((arg) => arg.includes("refs/pull/7/head"))) {
+            yield* Ref.set(pullRequestFetched, true);
+          }
+          const handle = yield* delegate.spawn(command);
+          yield* handle.exitCode;
+          return handle;
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, interleavingSpawner),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        driver
+          .execute({ operation: "GitVcsDriver.test.pullRequestFetch", cwd, args })
+          .pipe(Effect.map((result) => result.stdout.trim()));
+
+      yield* driver.initRepo({ cwd });
+      yield* runGit(["init", "--bare", remote]);
+      yield* runGit(["config", "user.email", "test@test.com"]);
+      yield* runGit(["config", "user.name", "Test"]);
+      yield* runGit(["remote", "add", "origin", remote]);
+      yield* runGit(["commit", "--allow-empty", "-m", "unrelated"]);
+      yield* Ref.set(unrelatedCommit, yield* runGit(["rev-parse", "HEAD"]));
+      yield* runGit(["commit", "--allow-empty", "-m", "pull request"]);
+      const pullRequestCommit = yield* runGit(["rev-parse", "HEAD"]);
+      yield* runGit(["push", "origin", "HEAD:refs/heads/seven"]);
+      yield* runGit(["--git-dir", remote, "update-ref", "refs/pull/7/head", "seven"]);
+      yield* Ref.set(pullRequestFetched, false);
+
+      yield* driver.fetchPullRequestBranch({ cwd, prNumber: 7, branch: "pr-seven" });
+
+      assert.equal(yield* runGit(["rev-parse", "pr-seven"]), pullRequestCommit);
+    }),
+  ).pipe(Effect.provide(ServerConfigLayer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
 
 it.effect("coalesces concurrent ref pages into one repository snapshot", () =>
@@ -2184,6 +2275,57 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("reports exact paths for Korean, spaced, renamed, and untracked files", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "한글.txt", "하나\n");
+        yield* writeTextFile(cwd, "my file.txt", "one\n");
+        yield* writeTextFile(cwd, "mode only.sh", "true\n");
+        yield* writeTextFile(cwd, "docs/old name.txt", "1\n2\n3\n4\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "add files"]);
+        yield* writeTextFile(cwd, "한글.txt", "하나\n둘\n");
+        yield* writeTextFile(cwd, "my file.txt", "one\ntwo\n");
+        yield* git(cwd, ["update-index", "--chmod=+x", "mode only.sh"]);
+        yield* git(cwd, ["mv", "docs/old name.txt", "docs/새 이름.txt"]);
+        yield* writeTextFile(cwd, "새 폴더/a.txt", "a\n");
+        yield* writeTextFile(cwd, "새 파일.txt", "new\n");
+
+        const status = yield* (yield* GitVcsDriver.GitVcsDriver).statusDetails(cwd);
+
+        assert.sameDeepMembers(
+          [...status.workingTree.files],
+          [
+            { path: "한글.txt", insertions: 1, deletions: 0 },
+            { path: "my file.txt", insertions: 1, deletions: 0 },
+            { path: "mode only.sh", insertions: 0, deletions: 0 },
+            { path: "docs/새 이름.txt", insertions: 0, deletions: 0 },
+            { path: "새 폴더/", insertions: 0, deletions: 0 },
+            { path: "새 파일.txt", insertions: 0, deletions: 0 },
+          ],
+        );
+      }),
+    );
+
+    it.effect("reports Korean paths on unborn HEAD", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.initRepo({ cwd });
+        yield* writeTextFile(cwd, "첫 파일.txt", "하나\n");
+        yield* git(cwd, ["add", "."]);
+        yield* writeTextFile(cwd, "첫 파일.txt", "하나\n둘\n");
+
+        const status = yield* driver.statusDetails(cwd);
+
+        assert.deepStrictEqual(
+          [...status.workingTree.files],
+          [{ path: "첫 파일.txt", insertions: 2, deletions: 0 }],
+        );
+      }),
+    );
+
     it.effect("reports staged file counts on unborn HEAD without failing", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -2889,6 +3031,120 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
   });
 
   describe("commit context", () => {
+    const startConflictedMerge = Effect.fn("startConflictedMerge")(function* (command: string) {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(cwd, "notes.md", "base\n");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "base"]);
+      yield* git(cwd, ["checkout", "-b", "incoming"]);
+      yield* writeTextFile(cwd, "notes.md", "incoming\n");
+      yield* git(cwd, ["commit", "-am", "incoming"]);
+      const incoming = yield* git(cwd, ["rev-parse", "HEAD"]);
+      yield* git(cwd, ["checkout", initialBranch]);
+      yield* writeTextFile(cwd, "notes.md", "current\n");
+      yield* git(cwd, ["commit", "-am", "current"]);
+      // Reverting an older commit conflicts too, so every operation stops half way.
+      yield* git(cwd, [command, command === "revert" ? "HEAD~1" : "incoming"]).pipe(Effect.flip);
+      yield* writeTextFile(cwd, "other.txt", "other\n");
+      return { cwd, incoming };
+    });
+
+    for (const [command, stateRef, label] of [
+      ["merge", "MERGE_HEAD", "merge"],
+      ["cherry-pick", "CHERRY_PICK_HEAD", "cherry-pick"],
+      ["revert", "REVERT_HEAD", "revert"],
+    ] as const) {
+      it.effect(`refuses to commit selected files while a ${label} is in progress`, () =>
+        Effect.gen(function* () {
+          const { cwd } = yield* startConflictedMerge(command);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const stateBefore = yield* git(cwd, ["rev-parse", stateRef]);
+          const indexBefore = yield* git(cwd, ["ls-files", "--stage"]);
+
+          const error = yield* driver.prepareCommitContext(cwd, ["other.txt"]).pipe(Effect.flip);
+
+          assert.include(error.message, `${label}`);
+          assert.include(error.message, "Commit all files");
+          assert.equal(yield* git(cwd, ["rev-parse", stateRef]), stateBefore);
+          assert.equal(yield* git(cwd, ["ls-files", "--stage"]), indexBefore);
+        }),
+      );
+    }
+
+    it.effect("explains how to finish a rebase that stopped on a merge", () =>
+      Effect.gen(function* () {
+        const { cwd } = yield* startConflictedMerge("merge");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, "notes.md", "resolved\n");
+        yield* git(cwd, ["add", "notes.md"]);
+        yield* git(cwd, ["commit", "-m", "Merge incoming"]);
+        // Replaying the merge conflicts again, this time inside the rebase.
+        yield* git(cwd, ["rebase", "--rebase-merges", "--force-rebase", "HEAD~2"]).pipe(
+          Effect.flip,
+        );
+        yield* git(cwd, ["rev-parse", "MERGE_HEAD"]);
+
+        const error = yield* driver.prepareCommitContext(cwd, ["other.txt"]).pipe(Effect.flip);
+
+        assert.include(error.message, "A rebase is in progress");
+        assert.include(error.message, "git rebase --continue");
+        assert.notInclude(error.message, "to finish it");
+      }),
+    );
+
+    it.effect("checks only the selected files for markers left by a stash conflict", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, "notes.md", "base\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "base"]);
+        yield* writeTextFile(cwd, "notes.md", "stashed\n");
+        yield* git(cwd, ["stash"]);
+        yield* writeTextFile(cwd, "notes.md", "current\n");
+        yield* git(cwd, ["commit", "-am", "current"]);
+        yield* git(cwd, ["stash", "pop"]).pipe(Effect.flip);
+        yield* writeTextFile(cwd, "other.txt", "other\n");
+
+        const error = yield* driver.prepareCommitContext(cwd, ["notes.md"]).pipe(Effect.flip);
+        assert.include(error.message, "conflict markers left in notes.md");
+
+        const context = yield* driver.prepareCommitContext(cwd, ["other.txt"]);
+        assert.equal(context?.stagedSummary, "A\tother.txt");
+      }),
+    );
+
+    it.effect("refuses to commit all files while conflict markers remain", () =>
+      Effect.gen(function* () {
+        const { cwd } = yield* startConflictedMerge("merge");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const indexBefore = yield* git(cwd, ["ls-files", "--stage"]);
+
+        const error = yield* driver.prepareCommitContext(cwd).pipe(Effect.flip);
+
+        assert.include(error.message, "conflict markers");
+        assert.include(error.message, "notes.md");
+        assert.equal(yield* git(cwd, ["ls-files", "--stage"]), indexBefore);
+      }),
+    );
+
+    it.effect("commits all files as a merge once the conflicts are resolved in an editor", () =>
+      Effect.gen(function* () {
+        const { cwd, incoming } = yield* startConflictedMerge("merge");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        // A Markdown heading underline is not a leftover conflict marker.
+        yield* writeTextFile(cwd, "notes.md", "License\n=======\nresolved\n");
+
+        const context = yield* driver.prepareCommitContext(cwd);
+        assert.include(context?.stagedSummary ?? "", "notes.md");
+        yield* driver.commit(cwd, "Merge incoming", "");
+
+        assert.equal(yield* git(cwd, ["rev-parse", "HEAD^2"]), incoming);
+      }),
+    );
+
     it.effect("stages selected files and commits only those files", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -2929,6 +3185,204 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         assert.include(status, "?? selected1.txt");
       }),
     );
+
+    for (const subdirectory of ["", "패키지"]) {
+      it.effect(
+        `commits a listed file from ${subdirectory ? "a project subdirectory" : "the root"}`,
+        () =>
+          Effect.gen(function* () {
+            const root = yield* makeTmpDir();
+            yield* initRepoWithCommit(root);
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const path = yield* Path.Path;
+            const cwd = path.join(root, subdirectory);
+            yield* writeTextFile(cwd, "한글.txt", "하나\n");
+            yield* writeTextFile(cwd, "my file.txt", "one\n");
+            yield* writeTextFile(cwd, "old name.txt", "1\n2\n3\n4\n");
+            yield* git(root, ["add", "."]);
+            yield* git(root, ["commit", "-m", "add files"]);
+            yield* writeTextFile(cwd, "한글.txt", "둘\n");
+            yield* writeTextFile(cwd, "my file.txt", "two\n");
+            yield* git(cwd, ["mv", "old name.txt", "새 이름.txt"]);
+            yield* writeTextFile(cwd, "새 폴더/a.txt", "a\n");
+
+            const listed = (yield* driver.statusDetails(cwd)).workingTree.files.map(
+              (file) => file.path,
+            );
+            // Clients open these paths from the project folder, so they are relative to it.
+            assert.sameMembers(listed, ["새 이름.txt", "한글.txt", "my file.txt", "새 폴더/"]);
+            for (const [name, expected] of [
+              // The list shows a rename as one file, so committing it takes the old path along.
+              ["새 이름.txt", ["R100\told name.txt\t새 이름.txt"]],
+              ["한글.txt", ["M\t한글.txt"]],
+              ["my file.txt", ["M\tmy file.txt"]],
+              ["새 폴더/", ["A\t새 폴더/a.txt"]],
+            ] as const) {
+              yield* driver.prepareCommitContext(cwd, [name]);
+              yield* driver.commit(cwd, `Commit ${name}`, "");
+              const committed = yield* git(cwd, [
+                "-c",
+                "core.quotePath=false",
+                "show",
+                "--format=",
+                "--name-status",
+                "--find-renames",
+                "--relative",
+                "HEAD",
+              ]);
+              assert.deepStrictEqual(committed.split("\n"), [...expected]);
+            }
+            assert.equal(yield* git(root, ["status", "--porcelain"]), "");
+          }),
+      );
+    }
+
+    it.effect("commits a project subdirectory that is untracked as a whole", () =>
+      Effect.gen(function* () {
+        const root = yield* makeTmpDir();
+        yield* initRepoWithCommit(root);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const path = yield* Path.Path;
+        const cwd = path.join(root, "app");
+        yield* writeTextFile(cwd, "a.txt", "a\n");
+
+        const listed = (yield* driver.statusDetails(cwd)).workingTree.files.map(
+          (file) => file.path,
+        );
+        assert.deepStrictEqual(listed, ["./"]);
+
+        const context = yield* driver.prepareCommitContext(cwd, listed);
+        assert.equal(context?.stagedSummary, "A\tapp/a.txt");
+      }),
+    );
+
+    it.effect("commits listed files that sit outside the project subdirectory", () =>
+      Effect.gen(function* () {
+        const root = yield* makeTmpDir();
+        yield* initRepoWithCommit(root);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const path = yield* Path.Path;
+        const cwd = path.join(root, "packages", "앱");
+        yield* writeTextFile(cwd, "inside.txt", "inside\n");
+        yield* writeTextFile(root, "packages/old.txt", "1\n2\n3\n");
+        yield* git(root, ["add", "."]);
+        yield* git(root, ["commit", "-m", "add files"]);
+        yield* git(root, ["mv", "packages/old.txt", "packages/new.txt"]);
+        yield* writeTextFile(root, "root.txt", "root\n");
+
+        const listed = (yield* driver.statusDetails(cwd)).workingTree.files.map(
+          (file) => file.path,
+        );
+        assert.sameMembers(listed, ["../new.txt", "../../root.txt"]);
+
+        const context = yield* driver.prepareCommitContext(cwd, listed);
+        assert.equal(
+          context?.stagedSummary,
+          "R100\tpackages/old.txt\tpackages/new.txt\nA\troot.txt",
+        );
+      }),
+    );
+
+    for (const { title, change, listed, staged } of [
+      {
+        title: "a new file took the old name",
+        change: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["mv", "a.ts", "b.ts"]);
+            yield* writeTextFile(cwd, "a.ts", "unselected\n");
+          }),
+        listed: ["a.ts", "b.ts"],
+        staged: "A\tb.ts",
+      },
+      {
+        title: "the old name is listed as deleted",
+        change: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["mv", "a.ts", "b.ts"]);
+            yield* git(cwd, ["reset", "--", "a.ts"]);
+          }),
+        listed: ["a.ts", "b.ts"],
+        staged: "A\tb.ts",
+      },
+      {
+        title: "the new file was rewritten until the list shows both names",
+        change: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["mv", "a.ts", "b.ts"]);
+            yield* writeTextFile(cwd, "b.ts", "something\nelse\nentirely\nnow\n");
+          }),
+        listed: ["a.ts", "b.ts"],
+        staged: "A\tb.ts",
+      },
+      {
+        title: "an ignored file took the old name",
+        change: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["mv", "a.ts", "b.ts"]);
+            yield* writeTextFile(cwd, ".git/info/exclude", "a.ts\n");
+            yield* writeTextFile(cwd, "a.ts", "private\n");
+          }),
+        listed: ["b.ts"],
+        staged: "R100\ta.ts\tb.ts",
+      },
+    ]) {
+      it.effect(`commits only the selected side of a rename when ${title}`, () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* writeTextFile(cwd, "a.ts", "1\n2\n3\n");
+          yield* git(cwd, ["add", "."]);
+          yield* git(cwd, ["commit", "-m", "add a"]);
+          yield* change(cwd);
+          const files = (yield* driver.statusDetails(cwd)).workingTree.files;
+          assert.sameMembers(
+            files.map((file) => file.path),
+            listed,
+          );
+
+          const context = yield* driver.prepareCommitContext(cwd, ["b.ts"]);
+
+          assert.equal(context?.stagedSummary, staged);
+        }),
+      );
+    }
+
+    for (const { title, untracked, staged } of [
+      {
+        title: "takes the old path along when its folder only holds other untracked files",
+        untracked: "old/notes.txt",
+        staged: "R100\told/a.ts\tnew/a.ts",
+      },
+      {
+        title: "leaves the old path alone when it is in a listed untracked folder",
+        untracked: "old/a.ts",
+        staged: "A\tnew/a.ts",
+      },
+    ]) {
+      it.effect(`${title} while committing a rename`, () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* writeTextFile(cwd, "old/a.ts", "1\n2\n3\n");
+          yield* writeTextFile(cwd, "new/keep.ts", "keep\n");
+          yield* git(cwd, ["add", "."]);
+          yield* git(cwd, ["commit", "-m", "add files"]);
+          yield* git(cwd, ["mv", "old/a.ts", "new/a.ts"]);
+          yield* writeTextFile(cwd, untracked, "untracked\n");
+          const files = (yield* driver.statusDetails(cwd)).workingTree.files;
+          assert.sameMembers(
+            files.map((file) => file.path),
+            ["new/a.ts", "old/"],
+          );
+
+          const context = yield* driver.prepareCommitContext(cwd, ["new/a.ts"]);
+
+          assert.equal(context?.stagedSummary, staged);
+        }),
+      );
+    }
   });
 
   describe("remote operations", () => {

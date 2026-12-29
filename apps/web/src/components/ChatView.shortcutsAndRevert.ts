@@ -47,6 +47,7 @@ import { type ChatComposerHandle } from "./chat/ChatComposer";
 import { prepareRevertedMessageAttachments, waitForRevertedMessage } from "./ChatView.logic";
 import { readPreparedConnection } from "../state/session";
 import { tierCanOperate } from "./chat/runtimeModeCeiling.logic";
+import { withoutDeliveredQueuedMessages } from "./chat/sendQueuedMessage";
 import { shortcutCommandNeedsOperate } from "./environmentOperate.logic";
 import { recallableComposerPrompt } from "./chat/composerPromptHistory";
 import {
@@ -776,7 +777,7 @@ export function useChatViewShortcutsAndRevert({
     const { compatible: compatibleMessages, conflicts: heldConflicts } =
       partitionQueuedRestoreByMemoryConflict(
         draftBeforeRestore?.projectMemoryReferences ?? [],
-        messages,
+        activeThreadRef ? withoutDeliveredQueuedMessages(activeThreadRef, messages) : messages,
       );
     if (heldConflicts.length > 0 && activeThreadKey) {
       enqueueHeldQueuedMemoryConflicts(activeThreadKey, heldConflicts);

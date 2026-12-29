@@ -101,8 +101,7 @@ fn active(app: &App) -> bool {
     app.focus == Focus::Composer
         && app.modal.is_none()
         && app.screen.is_none()
-        && app.approval().is_none()
-        && app.pending_input().is_none()
+        && app.request_panel().is_none()
 }
 
 // --- the command list ---------------------------------------------------------------------
@@ -237,9 +236,10 @@ fn copy(app: &mut App) -> bool {
     true
 }
 
-/// Ctrl-C: with a selection in the box it copies, otherwise it is the quit key as ever.
+/// Ctrl-C: with a selection in the box it copies, while a turn runs it stops the turn, otherwise
+/// it is the quit key as ever.
 pub fn ctrl_c(app: &mut App) {
-    if !(active(app) && copy(app)) {
+    if !(active(app) && copy(app) || app.stop_turn()) {
         app.quit = true;
     }
 }

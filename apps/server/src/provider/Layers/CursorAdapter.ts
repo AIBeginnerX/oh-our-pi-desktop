@@ -1053,6 +1053,27 @@ export function makeCursorAdapter(
           ctx.preparingPrompts += 1;
           preparing = true;
         }
+        let completed = false;
+        const makeCompletion = Effect.fnUntraced(function* (
+          stopReason: EffectAcpSchema.StopReason,
+        ) {
+          const tokenUsage = acpTurnTokenUsageFromPromptResponses(
+            ctx.turns.find((turn) => turn.id === turnId)?.items ?? [],
+            { hasSubagents: false, completed: stopReason !== "cancelled" },
+          );
+          return {
+            type: "turn.completed",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: input.threadId,
+            turnId,
+            payload: {
+              state: stopReason === "cancelled" ? "cancelled" : "completed",
+              stopReason: stopReason ?? null,
+              ...(tokenUsage ? { tokenUsage } : {}),
+            },
+          } satisfies ProviderRuntimeEvent;
+        });
 
         return yield* Effect.gen(function* () {
           const turnModelSelection =
@@ -1274,25 +1295,11 @@ export function makeCursorAdapter(
           // in flight or pending must leave the merged turn running. Its
           // completion is kept so the turn still ends if the remaining prompt
           // leaves without completing it (a refused steer); see `ensuring`.
-          const tokenUsage = acpTurnTokenUsageFromPromptResponses(
-            ctx.turns.find((turn) => turn.id === turnId)?.items ?? [],
-            { hasSubagents: false, completed: result.stopReason !== "cancelled" },
-          );
-          const completion = {
-            type: "turn.completed",
-            ...(yield* makeEventStamp()),
-            provider: PROVIDER,
-            threadId: input.threadId,
-            turnId,
-            payload: {
-              state: result.stopReason === "cancelled" ? "cancelled" : "completed",
-              stopReason: result.stopReason ?? null,
-              ...(tokenUsage ? { tokenUsage } : {}),
-            },
-          } satisfies ProviderRuntimeEvent;
+          const completion = yield* makeCompletion(result.stopReason);
           if (ctx.promptsInFlight === 1) {
             ctx.pendingCompletion = undefined;
-            yield* offerRuntimeEvent(completion);
+            completed = true;
+            PubSub.publishUnsafe(runtimeEventPubSub, completion);
           } else {
             ctx.pendingCompletion = completion;
           }
@@ -1310,6 +1317,15 @@ export function makeCursorAdapter(
           Effect.catchCause((cause) =>
             isShuttingDown() ? Effect.interrupt : Effect.failCause(cause),
           ),
+          // Stop interrupts the send before it calls `interruptTurn`, so the
+          // prompt's own cancelled response never gets here. Leave the turn a
+          // cancelled completion for the last prompt out to publish below.
+          Effect.onInterrupt(() =>
+            Effect.gen(function* () {
+              if (completed || ctx.stopped || ctx.activeTurnId !== turnId) return;
+              ctx.pendingCompletion = yield* makeCompletion("cancelled");
+            }),
+          ),
           Effect.ensuring(
             Effect.sync(() => {
               if (preparing && ctx.preparingTurnId === turnId) {
@@ -1320,6 +1336,8 @@ export function makeCursorAdapter(
               if (ctx.promptsInFlight === 0 && !isShuttingDown()) {
                 ctx.session = { ...ctx.session, status: "ready" };
                 if (ctx.pendingCompletion) {
+                  const { activeTurnId: _activeTurnId, ...readySession } = ctx.session;
+                  ctx.session = readySession;
                   PubSub.publishUnsafe(runtimeEventPubSub, ctx.pendingCompletion);
                   ctx.pendingCompletion = undefined;
                 }

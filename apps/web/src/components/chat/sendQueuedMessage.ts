@@ -1,24 +1,29 @@
 import { t } from "../../i18n";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { StartThreadTurnInput } from "@t3tools/client-runtime/operations";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
   runAtomCommand,
   squashAtomCommandFailure,
   type AtomCommand,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  MessageId,
-  ModelSelection,
-  OrchestrationMessageContext,
-  ProviderInteractionMode,
-  ProviderInstanceId,
-  RuntimeMode,
-  ScopedThreadRef,
-  ThreadId,
+import {
+  EnvironmentAuthorizationError,
+  type EnvironmentId,
+  type MessageId,
+  type ModelSelection,
+  OrchestrationDispatchCommandError,
+  type OrchestrationMessageContext,
+  type ProviderInteractionMode,
+  type ProviderInstanceId,
+  type RuntimeMode,
+  RuntimeModeCeilingError,
+  type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { serializeLegacyContextMessage } from "@t3tools/shared/composerContextLegacySend";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
+import * as Schema from "effect/Schema";
 
 import {
   buildMessageContext,
@@ -42,10 +47,11 @@ import {
   releaseDraftAttachments,
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
-import { newMessageId } from "../../lib/utils";
+import { newCommandId, newMessageId } from "../../lib/utils";
 import {
   latestCompletedToolActivityId,
   PROJECT_MEMORY_INLINE_UNSUPPORTED_MESSAGE,
+  type QueuedComposerMessage,
   useQueuedMessageStore,
 } from "../../queuedMessageStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -69,6 +75,62 @@ async function run<W, A, E>(command: AtomCommand<W, A, E>, input: W): Promise<A>
   const result = await runAtomCommand(appAtomRegistry, command, input, { reportFailure: false });
   if (result._tag === "Failure") throw squashAtomCommandFailure(result);
   return result.value;
+}
+
+const isDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+
+/** Never sent, or answered by the server. */
+const isSettledTurnStartError = Schema.is(
+  Schema.Union([
+    EnvironmentRpcUnavailableError,
+    OrchestrationDispatchCommandError,
+    RuntimeModeCeilingError,
+    EnvironmentAuthorizationError,
+  ]),
+);
+
+/**
+ * True when the server decided against this command id, now or on an earlier
+ * attempt. Other refusals can happen before the server looks the id up, so
+ * they do not tell whether an earlier attempt went through.
+ */
+function wasTurnStartCommandRejected(error: unknown): boolean {
+  const cause = isDispatchCommandError(error) ? error.cause : undefined;
+  return (
+    cause instanceof Error &&
+    (cause.name === "OrchestrationCommandPreviouslyRejectedError" ||
+      cause.name === "OrchestrationCommandInvariantError")
+  );
+}
+
+function threadHasMessage(threadRef: ScopedThreadRef, messageId: MessageId): boolean {
+  return readThread(threadRef)?.messages.some((message) => message.id === messageId) === true;
+}
+
+/**
+ * Settles a failed turn start whose text would return to the composer. Null
+ * means the message is already in the thread, so the send succeeded. Otherwise
+ * the error to report: a lost connection says the message may have arrived,
+ * because sending the restored text again would run it twice.
+ *
+ * With a bootstrap the server saves the message before the worktree setup and
+ * deletes the thread if that setup fails, so the message being there does not
+ * prove the send succeeded.
+ */
+export function reconcileFailedTurnStart(
+  threadRef: ScopedThreadRef,
+  messageId: MessageId,
+  error: unknown,
+  hasBootstrap: boolean,
+): unknown {
+  if (isSettledTurnStartError(error)) return error;
+  if (!hasBootstrap && threadHasMessage(threadRef, messageId)) return null;
+  return new Error(
+    t(
+      "The connection was lost before the server confirmed this message, so it may already have been delivered. Check the thread before sending it again.",
+    ),
+    { cause: error },
+  );
 }
 
 export const PROJECT_MEMORY_SEND_DISABLED_MESSAGE =
@@ -226,10 +288,20 @@ export async function dispatchDirectThreadTurnMessage(
     createdAt: input.createdAt,
     ...(input.bootstrap !== undefined ? { bootstrap: input.bootstrap } : {}),
   };
-  await run(threadEnvironment.startTurn, {
-    environmentId: input.environmentId,
-    input: turnInput,
-  });
+  try {
+    await run(threadEnvironment.startTurn, {
+      environmentId: input.environmentId,
+      input: turnInput,
+    });
+  } catch (error) {
+    const failure = reconcileFailedTurnStart(
+      scopeThreadRef(input.environmentId, input.threadId),
+      input.messageId,
+      error,
+      input.bootstrap !== undefined,
+    );
+    if (failure !== null) throw failure;
+  }
 }
 
 /** Restores the composer draft after a held or failed direct send (ChatView failure path). */
@@ -265,11 +337,45 @@ export function restoreComposerDraftAfterDirectSendFailure(input: {
   }
 }
 
+/** True when a send that lost its connection turns out to have reached the thread. */
+function wasQueuedMessageDelivered(
+  threadRef: ScopedThreadRef,
+  message: QueuedComposerMessage,
+): boolean {
+  const sent = message.unconfirmedTurnStart;
+  return sent !== undefined && threadHasMessage(threadRef, sent.messageId);
+}
+
+function releaseSentAttachments(message: QueuedComposerMessage, useUploads: boolean): void {
+  if (useUploads) releaseDraftAttachments([...message.images, ...message.files]);
+  for (const image of message.images) revokeBlobPreviewUrl(image.previewUrl);
+}
+
+const supportsAttachmentUploads = (environmentId: EnvironmentId) =>
+  appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
+    .attachmentUploads === true;
+
+/**
+ * The messages to put back in the composer after Stop or Cancel. One that is
+ * already in the thread stays out, because sending it again would run it twice.
+ */
+export function withoutDeliveredQueuedMessages(
+  threadRef: ScopedThreadRef,
+  messages: ReadonlyArray<QueuedComposerMessage>,
+): ReadonlyArray<QueuedComposerMessage> {
+  return messages.filter((message) => {
+    if (!wasQueuedMessageDelivered(threadRef, message)) return true;
+    releaseSentAttachments(message, supportsAttachmentUploads(threadRef.environmentId));
+    return false;
+  });
+}
+
 /**
  * Sends one queued message as a turn on its thread. `QueuedMessageSender`
  * calls it when the head message is due, and Send now calls it directly. It
  * reads nothing from the composer, so it works for threads that are not on
- * screen. A failed send stays at the head of the queue, held for Send now.
+ * screen. A failed send stays at the head of the queue, held for Send now. If
+ * the server may already have it, Send now repeats the same command.
  */
 export async function sendQueuedMessage(
   threadRef: ScopedThreadRef,
@@ -287,7 +393,19 @@ export async function sendQueuedMessage(
     latestCompletedToolActivityId(readThread(threadRef)?.activities ?? []),
   );
   if (!message) return;
+  // A repeat would only return the old receipt, and with no new thread event
+  // the messages behind this one would wait forever.
+  if (wasQueuedMessageDelivered(threadRef, message)) {
+    queue.finishSend(threadKey, message.id);
+    releaseSentAttachments(message, supportsAttachmentUploads(environmentId));
+    return;
+  }
   const { sendSettings } = message;
+  const turnStart = message.unconfirmedTurnStart ?? {
+    commandId: newCommandId(),
+    messageId: newMessageId(),
+  };
+  let turnStartSent = false;
   const attachments = [...message.images, ...message.files];
   const readConfig = () => appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
   const assertFilesAllowed = () => {
@@ -338,7 +456,7 @@ export async function sendQueuedMessage(
     );
 
     assertFilesAllowed();
-    const useUploads = readConfig()?.environment.capabilities.attachmentUploads === true;
+    const useUploads = supportsAttachmentUploads(environmentId);
     if (useUploads && attachments.length > 0) {
       for (const attachment of attachments) {
         startAttachmentUpload({ environmentId, image: attachment, draftTarget: threadRef });
@@ -430,12 +548,14 @@ export async function sendQueuedMessage(
     // carry the payload in the text instead. Memory never reaches this branch:
     // the hold above refuses it first, so only non-memory context flattens.
     const inlineContext = readConfig()?.environment.capabilities.inlineMessageContext === true;
+    turnStartSent = true;
     await run(threadEnvironment.startTurn, {
       environmentId,
       input: {
+        commandId: turnStart.commandId,
         threadId,
         message: {
-          messageId: newMessageId(),
+          messageId: turnStart.messageId,
           role: "user",
           text:
             context !== undefined && !inlineContext
@@ -451,15 +571,24 @@ export async function sendQueuedMessage(
       },
     });
     queue.finishSend(threadKey, message.id);
-    if (useUploads) releaseDraftAttachments(attachments);
-    for (const image of message.images) revokeBlobPreviewUrl(image.previewUrl);
+    releaseSentAttachments(message, useUploads);
   } catch (error) {
-    if (!queue.failSend(threadKey, message.id)) return;
+    const connectionLost = turnStartSent && !isSettledTurnStartError(error);
+    const unconfirmed =
+      connectionLost ||
+      (message.unconfirmedTurnStart && !(turnStartSent && wasTurnStartCommandRejected(error)))
+        ? turnStart
+        : undefined;
+    if (!queue.failSend(threadKey, message.id, unconfirmed)) return;
     const title = readThreadShell(threadRef)?.title;
     toastManager.add({
       type: "error",
       title: title ? `Queued message not sent in "${title}"` : "Queued message not sent",
-      description: requestFailureMessage(error, "Use Send now to try again."),
+      description: connectionLost
+        ? t(
+            "The connection was lost before the server confirmed it. Send now will not run it twice.",
+          )
+        : requestFailureMessage(error, "Use Send now to try again."),
     });
   }
 }

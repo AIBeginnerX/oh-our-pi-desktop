@@ -2303,7 +2303,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
           Effect.catchCause((cause) =>
             isShuttingDown() ? Effect.interrupt : Effect.failCause(cause),
           ),
-          Effect.ensuring(
+          Effect.onExit((exit) =>
             Effect.gen(function* () {
               if ((yield* Ref.get(promptSettled)) || isShuttingDown()) {
                 return;
@@ -2361,11 +2361,22 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
               }
 
               const errorMessage = yield* Ref.get(promptFailureMessageRef);
+              // Stop interrupts the send before it calls `interruptTurn`; that
+              // ends the turn as cancelled, not failed.
+              const interrupted =
+                errorMessage === undefined &&
+                Exit.isFailure(exit) &&
+                Cause.hasInterruptsOnly(exit.cause);
               yield* withThreadLock(
                 input.threadId,
-                settlePromptInFlight(input.threadId, prepared.turnId, prepared.acpSessionId, {
-                  errorMessage: errorMessage ?? `${LABEL} prompt request failed.`,
-                }),
+                settlePromptInFlight(
+                  input.threadId,
+                  prepared.turnId,
+                  prepared.acpSessionId,
+                  interrupted
+                    ? { completedStopReason: "cancelled" }
+                    : { errorMessage: errorMessage ?? `${LABEL} prompt request failed.` },
+                ),
               );
             }).pipe(Effect.ignore),
           ),

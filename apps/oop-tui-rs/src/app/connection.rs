@@ -53,6 +53,9 @@ impl App {
         self.leave_thread();
         self.recent.clear();
         self.drafts.clear();
+        self.queue.clear();
+        self.queues.clear();
+        self.queue_sent.clear();
         self.attachments = Default::default();
         self.side_settings.clear();
         self.visited.clear();

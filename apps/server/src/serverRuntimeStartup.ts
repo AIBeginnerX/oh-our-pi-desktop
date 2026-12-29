@@ -20,6 +20,7 @@ import {
   WorktreeSetupSnapshot,
   worktreeSetupActivityId,
 } from "@t3tools/contracts";
+import { isCrewMemberThread } from "@t3tools/shared/crew";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
@@ -565,6 +566,8 @@ const hasUnfinishedToolCall = (
  * Decides whether an interrupted turn may be continued by prompting again.
  * `uncertain`: a tool outcome is unknown or the turn was waiting for the user.
  * `unverified`: the projection could not show either way, so nothing is assumed.
+ * `crew member`: never continued here. Its crew reads the settled session to learn of the
+ * restart, and a continued turn would run on with nobody collecting it.
  * For Claude, a safety event the provider reported but the projection never recorded is also
  * `uncertain`. Other providers record no observations and are never asked.
  */
@@ -609,9 +612,10 @@ const checkInterruptedTurn = Effect.fnUntraced(function* (
   if (claude && (yield* observations.hasUnprojected({ threadId, turnId }))) {
     return "uncertain" as const;
   }
-  return detail.value.activities.length >= TOOL_ACTIVITY_READ_LIMIT
-    ? ("unverified" as const)
-    : ("safe" as const);
+  if (detail.value.activities.length >= TOOL_ACTIVITY_READ_LIMIT) {
+    return "unverified" as const;
+  }
+  return isCrewMemberThread(detail.value) ? ("crew member" as const) : ("safe" as const);
 });
 
 const settleOrphanedProviderSessions = Effect.fnUntraced(function* (unresolved: ThreadId[]) {
@@ -812,11 +816,11 @@ const settleOrphanedProviderSessions = Effect.fnUntraced(function* (unresolved: 
       );
       if (turnSafety !== "safe") {
         // Uncertain or unverified, the check could not prove no tool was
-        // running, so the settle keeps "error".
+        // running, so the settle keeps "error". A crew member's session simply ended.
         if (
           !(yield* settle(
             turnSafety === "uncertain" ? INTERRUPTED_WORK_ERROR : ORPHANED_PROVIDER_SESSION_ERROR,
-            "error",
+            turnSafety === "crew member" ? "interrupted" : "error",
           ))
         ) {
           unresolved.push(thread.id);

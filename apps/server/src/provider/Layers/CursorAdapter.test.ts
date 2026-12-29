@@ -1434,6 +1434,177 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
       yield* adapter.stopSession(threadId);
     }),
   );
+  // Stop reaches the adapter in the command reactor's order: it interrupts the
+  // sends first and calls interruptTurn once they are gone.
+  const startStoppableSession = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    env: Record<string, string>,
+  ) {
+    const adapter = yield* CursorAdapter;
+    const settings = yield* ServerSettingsService;
+    const tempDir = yield* Effect.promise(() =>
+      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cursor-acp-stop-")),
+    );
+    const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
+    const wrapperPath = yield* Effect.promise(() =>
+      makeMockAgentWrapper({ T3_ACP_REQUEST_LOG_PATH: requestLogPath, ...env }),
+    );
+    yield* settings.updateSettings({ providers: { cursor: { binaryPath: wrapperPath } } });
+
+    const events = yield* adapter.streamEvents.pipe(
+      Stream.filter((event) => event.threadId === threadId),
+      Stream.takeUntil((event) => event.type === "session.exited"),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* adapter.startSession({ threadId, cwd: process.cwd(), runtimeMode: "full-access" });
+
+    return {
+      adapter,
+      /** Every turn end the session reported, read once it has been stopped. */
+      turnEnds: Fiber.join(events).pipe(
+        Effect.map((all) =>
+          Array.from(all).flatMap((event) =>
+            event.type === "turn.completed" ? [[event.turnId, event.payload.state]] : [],
+          ),
+        ),
+      ),
+      session: adapter
+        .listSessions()
+        .pipe(Effect.map((sessions) => sessions.find((entry) => entry.threadId === threadId))),
+      /** Waits until the agent has received this many prompts. */
+      promptsReceived: (count: number) =>
+        Effect.gen(function* () {
+          const received = (requests: ReadonlyArray<Record<string, unknown>>) =>
+            requests.filter((entry) => entry.method === "session/prompt").length;
+          while (received(yield* Effect.promise(() => readJsonLines(requestLogPath))) < count) {
+            yield* Effect.sleep("10 millis");
+          }
+        }).pipe(Effect.timeout("10 seconds")),
+    };
+  });
+
+  it.effect("cancels the turn once when Stop interrupts the send before interruptTurn", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("cursor-stop-interrupted-send");
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1" },
+      );
+
+      const send = yield* adapter
+        .sendTurn({ threadId, input: "hang forever", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+      const stoppedTurnId = (yield* session)?.activeTurnId;
+      assert.isDefined(stoppedTurnId);
+
+      yield* Fiber.interrupt(send);
+      yield* adapter.interruptTurn(threadId);
+      const stopped = yield* session;
+      assert.equal(stopped?.status, "ready");
+      assert.isUndefined(stopped?.activeTurnId);
+
+      // The follow-up opens its own turn, and the stopped one never settles again.
+      const followUp = yield* adapter.sendTurn({ threadId, input: "continue", attachments: [] });
+      yield* adapter.stopSession(threadId);
+      assert.deepEqual(yield* turnEnds, [
+        [stoppedTurnId, "cancelled"],
+        [followUp.turnId, "completed"],
+      ]);
+    }).pipe(TestClock.withLive),
+  );
+
+  it.effect("cancels a steered turn once when Stop interrupts both of its sends", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("cursor-stop-steered-sends");
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1" },
+      );
+
+      const first = yield* adapter
+        .sendTurn({ threadId, input: "hang forever", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+      const stoppedTurnId = (yield* session)?.activeTurnId;
+      const steer = yield* adapter
+        .sendTurn({ threadId, input: "do this too", attachments: [] })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+
+      yield* Fiber.interruptAll([steer, first]);
+      yield* adapter.interruptTurn(threadId);
+
+      const followUp = yield* adapter.sendTurn({ threadId, input: "continue", attachments: [] });
+      yield* adapter.stopSession(threadId);
+      assert.deepEqual(yield* turnEnds, [
+        [stoppedTurnId, "cancelled"],
+        [followUp.turnId, "completed"],
+      ]);
+    }).pipe(TestClock.withLive),
+  );
+
+  it.effect("cancels a steered turn whose first prompt had already answered", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("cursor-stop-after-first-answer");
+      // The first prompt answers after the delay; the second one hangs.
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        {
+          T3_ACP_PROMPT_DELAY_MS: "300",
+          T3_ACP_EMIT_STALE_XAI_PROMPT_COMPLETE_BEFORE_SECOND_HANG: "1",
+        },
+      );
+
+      const first = yield* adapter
+        .sendTurn({ threadId, input: "answer this", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+      const steer = yield* adapter
+        .sendTurn({ threadId, input: "then hang", attachments: [] })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const { turnId } = yield* Fiber.join(first);
+      yield* promptsReceived(2);
+
+      yield* Fiber.interrupt(steer);
+      yield* adapter.interruptTurn(threadId);
+      assert.isUndefined((yield* session)?.activeTurnId);
+
+      yield* adapter.stopSession(threadId);
+      assert.deepEqual(yield* turnEnds, [[turnId, "cancelled"]]);
+    }).pipe(TestClock.withLive),
+  );
+
+  it.effect("keeps the running turn for runStopAll when shutdown interrupts the send", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("cursor-interrupt-during-shutdown");
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_PROMPT_FOREVER: "1" },
+      );
+      const send = yield* adapter
+        .sendTurn({ threadId, input: "keep working", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+
+      serverShuttingDown = true;
+      yield* Fiber.interrupt(send);
+
+      const running = yield* session;
+      assert.equal(running?.status, "running");
+      assert.isDefined(running?.activeTurnId);
+      yield* adapter.stopAll();
+      assert.deepEqual(yield* turnEnds, []);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          serverShuttingDown = false;
+        }),
+      ),
+      TestClock.withLive,
+    ),
+  );
+
   it.effect("stopping a session settles pending approval waits", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;

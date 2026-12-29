@@ -1163,6 +1163,29 @@ fn an_approval_replaces_the_composer_with_its_choices() {
 }
 
 #[test]
+fn an_approval_over_a_draft_leaves_the_message_on_screen_and_names_its_key() {
+    let mut app = open_conversation();
+    app.input.set("half a sentence");
+    app.conv.apply(&json!({"kind": "event", "event": {"sequence": 3, "type": "thread.activity-appended", "payload": {"activity": {
+        "id": "a", "tone": "approval", "kind": "approval.requested", "summary": "s", "createdAt": "2026-01-01T00:00:03.000Z",
+        "payload": {"requestId": "r", "requestKind": "command", "detail": "rm -rf build"}}}}}));
+    for width in [140, 60] {
+        let rows = screen(&app, width, 40);
+        assert!(rows.iter().any(|r| r.contains("half a sentence")));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(tr("panel.approval")) && r.contains("Ctrl-Y")),
+            "{rows:#?}"
+        );
+        assert!(rows.last().unwrap().contains("Ctrl-Y"), "{rows:#?}");
+    }
+    chord(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    let rows = screen(&app, 140, 40);
+    assert!(rows.iter().any(|r| r.contains("rm -rf build")));
+    assert!(rows.last().unwrap().contains("Esc"));
+}
+
+#[test]
 fn scrolling_back_shows_older_lines_and_says_how_to_return() {
     let mut app = open_conversation();
     let messages: Vec<Value> = (0..60)
@@ -1190,6 +1213,19 @@ fn scrolling_back_shows_older_lines_and_says_how_to_return() {
             .any(|r| r.contains("line number 59")),
         "back at the end it follows again"
     );
+}
+
+#[test]
+fn the_composer_says_when_the_queue_is_paused() {
+    let mut app = open_conversation();
+    app.queue.push_back("later".into());
+    let title = |app: &App, key: &str| {
+        let text = format!("1 {}", tr(key));
+        screen(app, 140, 40).iter().any(|r| r.contains(&text))
+    };
+    assert!(!title(&app, "composer.queueHeld"));
+    app.queue_held = true;
+    assert!(title(&app, "composer.queueHeld"));
 }
 
 #[test]

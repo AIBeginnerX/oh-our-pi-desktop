@@ -144,9 +144,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if tasks > 0 {
         crate::tasks_pane::draw(frame, tasks_area, app);
     }
-    if app.approval().is_some() && app.focus == Focus::Composer {
+    let panel = app.request_panel().is_some();
+    if panel && app.approval().is_some() {
         draw_approval(frame, bottom_area, app);
-    } else if app.pending_input().is_some() && app.focus == Focus::Composer {
+    } else if panel {
         draw_question(frame, bottom_area, app);
     } else {
         draw_composer(frame, bottom_area, app);
@@ -1187,7 +1188,7 @@ fn highlight_selection(
 /// Rows the bottom area takes: the panel the agent waits on, or the composer.
 fn bottom_height(app: &App, main: Rect) -> u16 {
     let w = usize::from(main.width.saturating_sub(2));
-    if app.focus == Focus::Composer {
+    if app.request_panel().is_some() {
         if let Some(pending) = app.approval() {
             let detail = wrap(&sanitize(&pending.detail), w).len().min(3);
             let rows = 1 + detail + app.approval_options(&pending).len();
@@ -1221,12 +1222,32 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App) {
     let border = Style::new().fg(if focused { t.brand } else { t.border });
     let mut title = tr("composer.title").to_string();
     if !app.queue.is_empty() {
-        title = format!("{}· {} {} ", title, app.queue.len(), tr("composer.queued"));
+        let state = tr(if app.queue_held {
+            "composer.queueHeld"
+        } else {
+            "composer.queued"
+        });
+        title = format!("{}· {} {state} ", title, app.queue.len());
     }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
         .title(title);
+    // The agent waits for an answer while a message is half-typed: the border names the key.
+    let request = if !focused {
+        None
+    } else if app.approval().is_some() {
+        Some(tr("panel.approval"))
+    } else {
+        app.pending_input().map(|_| tr("panel.question"))
+    };
+    let block = match request {
+        Some(what) => block.title_bottom(Line::styled(
+            format!(" {what} · Ctrl-Y "),
+            Style::new().fg(t.warning).add_modifier(Modifier::BOLD),
+        )),
+        None => block,
+    };
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(line) = crate::cmd_attach::line(app) {
@@ -1465,10 +1486,12 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             Some(Modal::Pick(pick)) if pick.typed.is_some() => "hint.folderPicker",
             _ => "hint.picker",
         })
-    } else if app.focus == Focus::Composer && app.approval().is_some() {
-        tr("hint.approval")
-    } else if app.focus == Focus::Composer && app.pending_input().is_some() {
-        tr("hint.question")
+    } else if app.focus == Focus::Composer && app.waiting_request().is_some() {
+        tr(match app.request_panel() {
+            None => "hint.requestWaits",
+            Some(_) if app.approval().is_some() => "hint.approval",
+            Some(_) => "hint.question",
+        })
     } else if app.focus == Focus::List {
         tr("hint.list")
     } else if app.conv.busy() {

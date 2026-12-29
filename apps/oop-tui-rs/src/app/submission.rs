@@ -1,12 +1,22 @@
 //! Composer submission, turn preferences, and sending.
 
-use super::{Active, App, json};
+use super::{Active, App, Focus, draft_key, json};
+use crate::cmd_attach::File;
 use crate::commands::{self, Bootstrap, Ctx, Turn};
 use crate::i18n::tr;
 use crate::settings;
 use crate::state::{Choice, first_usable_model, model_name, usable_models, with_option};
 use crate::text::new_id;
 use serde_json::Value;
+
+/// A queued message that was sent.
+pub(super) struct QueuedSend {
+    thread: String,
+    text: String,
+    files: Vec<File>,
+    /// The send failed and the message is back at the front of its queue.
+    returned: bool,
+}
 
 impl App {
     pub(super) fn pick_model(&mut self, instance_id: &str, model: &str) {
@@ -85,7 +95,217 @@ impl App {
         self.notice = Some(tr("notice.stopping").into());
         self.notifier.stop_requested(&id);
         let command = commands::turn_interrupt(&Ctx::fresh(), &id, turn.as_deref());
-        self.dispatch(command, None, None);
+        if !self.dispatch(command, None, None) {
+            return;
+        }
+        if self.memory_edit.is_some() {
+            // The box holds a saved memory, not a message.
+            self.queue_held = !self.queue.is_empty();
+        } else {
+            self.return_queue();
+        }
+    }
+
+    /// Ctrl-C in the message box or a panel over it stops a running turn, as Esc does. False when
+    /// there is none to stop, or it was already asked to: Ctrl-C then quits.
+    pub(crate) fn stop_turn(&mut self) -> bool {
+        let stops = self.focus == Focus::Composer
+            && self.modal.is_none()
+            && self.screen.is_none()
+            && self.conv.busy()
+            && self.has_connection()
+            && self
+                .thread_id()
+                .is_some_and(|id| !self.notifier.stopping(&id));
+        if stops {
+            self.interrupt();
+        }
+        stops
+    }
+
+    // --- the queue --------------------------------------------------------------------------
+
+    /// When the thread's session is in an error, the time of it.
+    pub(super) fn session_error(&self) -> Option<String> {
+        self.conv
+            .session()
+            .filter(|s| s.status == "error")
+            .map(|s| s.updated_at.clone())
+    }
+
+    /// Sends the oldest waiting message, once the agent is idle and nothing holds the queue.
+    pub(super) fn send_next_queued(&mut self) {
+        if self.queue_held
+            || self.conv.busy()
+            || self.approval().is_some()
+            || self.pending_input().is_some()
+            || crate::cmd_history::undo_active(self)
+            || crate::cmd_attach::blocks_queue(self)
+            || !self.has_connection()
+        {
+            return;
+        }
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        let Some(text) = self.queue.pop_front() else {
+            return;
+        };
+        self.front_leaves();
+        let uploads = crate::cmd_attach::before_send(self, &text, Some(thread.clone()));
+        if uploads && crate::cmd_attach::blocks_queue(self) {
+            // The end of the upload sends the message or gives it back.
+            return;
+        }
+        if !uploads && self.send(&text) {
+            self.awaiting = Some(self.tick);
+            self.track_queued(thread, text, Vec::new());
+        } else {
+            self.give_back(thread, text, Vec::new());
+        }
+    }
+
+    /// Remembers the queued message just sent, to give it back if the server does not take it.
+    pub(crate) fn track_queued(&mut self, thread: String, text: String, files: Vec<File>) {
+        if let Some((id, _)) = &self.sent {
+            let send = QueuedSend {
+                thread,
+                text,
+                files,
+                returned: false,
+            };
+            self.queue_sent.insert(id.clone(), send);
+        }
+    }
+
+    /// Puts a queued message that was not sent back at the front of its thread's queue, and stops
+    /// that queue.
+    pub(crate) fn give_back(&mut self, thread: String, text: String, files: Vec<File>) {
+        crate::cmd_attach::keep_with_queue(self, &thread, files);
+        if self.thread_id().as_ref() == Some(&thread) {
+            self.queue.push_front(text);
+            self.queue_held = true;
+        } else {
+            self.queues.entry(thread).or_default().push_front(text);
+        }
+    }
+
+    /// The front message leaves the queue on screen, with its files if it was given back with any.
+    fn front_leaves(&mut self) {
+        crate::cmd_attach::release_from_queue(self);
+        let here = self.thread_id();
+        self.queue_sent
+            .retain(|_, send| !send.returned || Some(&send.thread) != here.as_ref());
+    }
+
+    /// The server did not take a message: a queued one goes back to its queue, and what waits
+    /// behind any failed one stays put.
+    pub(super) fn queued_send_failed(&mut self, message_id: &str) {
+        let here = self.sent.as_ref().is_some_and(|(id, _)| id == message_id);
+        if here && !self.queue.is_empty() {
+            self.queue_held = true;
+        }
+        let Some(send) = self.queue_sent.get_mut(message_id) else {
+            return;
+        };
+        send.returned = true;
+        let (thread, text) = (send.thread.clone(), send.text.clone());
+        let files = std::mem::take(&mut send.files);
+        self.give_back(thread, text, files);
+        self.drop_arrived();
+    }
+
+    /// Only the reply to a message was lost: it was given back, but it is in the conversation, so
+    /// it leaves the queue.
+    pub(super) fn drop_arrived(&mut self) {
+        let here = self.thread_id();
+        let messages = &self.conv.thread.messages;
+        let Some(id) = self
+            .queue_sent
+            .iter()
+            .find(|(id, send)| {
+                send.returned
+                    && Some(&send.thread) == here.as_ref()
+                    && messages.iter().any(|m| m.id == **id)
+            })
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        let send = self.queue_sent.remove(&id);
+        if self.queue.front() == send.as_ref().map(|s| &s.text) {
+            self.queue.pop_front();
+            crate::cmd_attach::drop_from_queue(self);
+            self.queue_held &= !self.queue.is_empty();
+        }
+    }
+
+    /// Enter on an empty box: a queue that was stopped goes on.
+    fn resume_queue(&mut self) {
+        self.drop_arrived();
+        if self.queue.is_empty() {
+            return;
+        }
+        if !self.has_connection() {
+            self.notice = Some(tr("notice.offline").into());
+            return;
+        }
+        self.queue_held = false;
+        self.error_passed = self.session_error();
+        self.notice = Some(if crate::cmd_attach::upload_failed(self) {
+            tr("notice.queueNeedsFiles").into()
+        } else {
+            tr("notice.queued").into()
+        });
+        if self.awaiting.is_none() {
+            self.send_next_queued();
+        }
+    }
+
+    /// Up on an empty box: the newest waiting message comes back to be edited. False when there is
+    /// none, or the box is in use.
+    pub(crate) fn take_back_queued(&mut self) -> bool {
+        if !self.input.is_empty() || self.memory_edit.is_some() {
+            return false;
+        }
+        let Some(text) = self.queue.pop_back() else {
+            return false;
+        };
+        self.input.paste(&text);
+        if self.queue.is_empty() {
+            self.front_leaves();
+            self.queue_held = false;
+        }
+        true
+    }
+
+    /// Puts every waiting message back in the box, in order and in front of what is typed there.
+    /// Returns how many there were.
+    pub(crate) fn return_queue(&mut self) -> usize {
+        let count = self.queue.len();
+        self.front_leaves();
+        while let Some(text) = self.queue.pop_back() {
+            self.input.prepend(&text);
+        }
+        self.queue_held = false;
+        count
+    }
+
+    /// The queue goes with its thread: the one being left keeps its messages, and the one being
+    /// entered gets its own back, stopped.
+    pub(super) fn switch_queue(&mut self, next: &Active) {
+        if *next == self.active {
+            return;
+        }
+        let left = std::mem::take(&mut self.queue);
+        if let Some(key) = draft_key(&self.active).filter(|_| !left.is_empty()) {
+            self.queues.insert(key, left);
+        }
+        self.queue = draft_key(next)
+            .and_then(|key| self.queues.remove(&key))
+            .unwrap_or_default();
+        self.queue_held = !self.queue.is_empty();
+        self.error_passed = None;
     }
 
     // --- sending ----------------------------------------------------------------------------
@@ -129,6 +349,7 @@ impl App {
         let text = self.input.text();
         let mut trimmed = text.trim().to_string();
         if trimmed.is_empty() {
+            self.resume_queue();
             return;
         }
         let word = trimmed.split_whitespace().next().unwrap_or_default();
@@ -175,7 +396,14 @@ impl App {
                 }
                 self.queue.push_back(trimmed);
                 self.input.take(true);
-                self.notice = Some(tr("notice.queued").into());
+                self.notice = Some(
+                    tr(if self.queue_held {
+                        "notice.queueHeld"
+                    } else {
+                        "notice.queued"
+                    })
+                    .into(),
+                );
             }
             _ => {
                 if self.send(&trimmed) {
@@ -242,7 +470,7 @@ impl App {
 
     /// Builds and sends one user message to the open thread or, from a draft, starts the thread.
     pub(crate) fn send(&mut self, text: &str) -> bool {
-        if crate::cmd_attach::before_send(self, text) {
+        if crate::cmd_attach::before_send(self, text, None) {
             return false;
         }
         if let Some(refusal) = crate::cmd_history::sending_blocked(self) {

@@ -1,6 +1,36 @@
 {
   "versions": [
     {
+      "version": "0.0.175",
+      "date": "2026-12-29",
+      "highlights": [
+        {
+          "en": "Terminal app: typing a message no longer answers an approval or a question that appears meanwhile. Your text stays in the box and Ctrl-Y opens the request. With an empty box the request still opens by itself.",
+          "ko": "터미널 앱: 메시지를 쓰는 중에 승인 요청이나 질문이 나타나도, 치던 글자가 답으로 처리되지 않습니다. 쓰던 글은 입력창에 남고, Ctrl-Y로 요청을 엽니다. 입력창이 비어 있으면 전처럼 요청이 바로 열립니다."
+        },
+        {
+          "en": "Terminal app: Ctrl-C now stops a running turn, and pressing it again quits. Stopping a turn puts waiting messages back in the message box instead of sending them, and an error pauses the queue until you press Enter on an empty box.",
+          "ko": "터미널 앱: 작업 중에 Ctrl-C를 누르면 작업이 멈추고, 한 번 더 누르면 종료됩니다. 작업을 멈추면 대기 중이던 메시지는 전송되지 않고 입력창으로 돌아옵니다. 오류가 나면 대기열이 멈추고, 빈 입력창에서 Enter를 누르면 다시 이어집니다."
+        },
+        {
+          "en": "Opening a pull request no longer discards local work. Uncommitted edits and commits you have not pushed stay, and OOP tells you when it could not move a branch to the latest commits.",
+          "ko": "풀 리퀘스트를 열 때 로컬 작업을 덮어쓰지 않습니다. 커밋하지 않은 수정과 푸시하지 않은 커밋이 그대로 남고, 브랜치를 최신 커밋으로 옮기지 못하면 알려 줍니다."
+        },
+        {
+          "en": "Commits: files with Korean names, spaces or a new name are listed correctly and can be committed by selection. During a merge OOP refuses to commit only some of the files, which used to lose the merge, and it refuses files that still have conflict markers.",
+          "ko": "커밋: 이름에 한글이나 공백이 있거나 이름을 바꾼 파일이 제대로 표시되고, 골라서 커밋할 수 있습니다. 병합 중에 일부 파일만 커밋하면 병합 기록이 사라지던 문제가 있어 이제 막으며, 충돌 표시가 남은 파일도 커밋하지 않습니다."
+        },
+        {
+          "en": "Crew and missions: a mission task cut off by a restart is tried again instead of waiting for you, and unfinished changes of an isolated crew task are kept.",
+          "ko": "Crew와 임무: 재시작으로 끊긴 임무 작업은 사용자를 기다리지 않고 다시 시도합니다. 격리된 Crew 작업의 끝나지 않은 변경도 보존됩니다."
+        },
+        {
+          "en": "Fixes: Stop ends Cursor, Grok, ZCode and MiniMax Code turns as cancelled, instead of leaving them running or showing an error. If the connection drops while a waiting message is being sent, sending it again no longer runs it twice. For a message you sent directly, OOP warns that it may already have been delivered.",
+          "ko": "수정: Cursor, Grok, ZCode, MiniMax Code에서 정지를 누르면 계속 실행 중으로 남거나 오류로 표시되지 않고 취소로 끝납니다. 대기 메시지를 보내는 중에 연결이 끊겨도 다시 보낼 때 두 번 실행되지 않습니다. 직접 보낸 메시지는 이미 전달됐을 수 있다고 알려 줍니다."
+        }
+      ]
+    },
+    {
       "version": "0.0.174",
       "date": "2026-12-26",
       "highlights": [

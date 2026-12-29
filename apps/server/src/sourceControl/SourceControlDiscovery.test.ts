@@ -1443,7 +1443,7 @@ it.effect(
 );
 
 it.effect(
-  "checks out fj pull refs and preserves existing branches and dirty files until forced",
+  "checks out fj pull refs, fast-forwards existing branches, and preserves local work until forced",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1590,9 +1590,37 @@ it.effect(
           cwd,
           args: ["rev-parse", "HEAD"],
         })).stdout.trim(),
-        base,
+        head,
       );
-      assert.strictEqual(yield* fs.exists(path.join(cwd, "feature.txt")), false);
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(cwd, "base.txt")),
+        "uncommitted work\n",
+      );
+      // A diverged branch holds a commit nothing else does, so only a forced checkout moves it.
+      for (const args of [
+        ["reset", "--soft", "main"],
+        ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "unpushed work"],
+      ])
+        yield* git.run({ operation: "test.setup", command: "git", cwd, args });
+      const unpushed = (yield* git.run({
+        operation: "test.setup",
+        command: "git",
+        cwd,
+        args: ["rev-parse", "HEAD"],
+      })).stdout.trim();
+      const refused = yield* provider
+        .checkoutChangeRequest({ cwd, reference: "42" })
+        .pipe(Effect.flip);
+      assert.strictEqual(refused._tag, "SourceControlProviderError");
+      assert.strictEqual(
+        (yield* git.run({
+          operation: "test.verify",
+          command: "git",
+          cwd,
+          args: ["rev-parse", "HEAD"],
+        })).stdout.trim(),
+        unpushed,
+      );
       yield* provider.checkoutChangeRequest({
         cwd,
         reference: "42",
@@ -1620,7 +1648,12 @@ it.effect(
         yield* fs.readFileString(path.join(cwd, "feature.txt")),
         "pull request change\n",
       );
-      assert.deepStrictEqual(fetched, [source, source, "git@forgejo.test:reviewer/project.git"]);
+      assert.deepStrictEqual(fetched, [
+        source,
+        source,
+        source,
+        "git@forgejo.test:reviewer/project.git",
+      ]);
     }).pipe(
       Effect.scoped,
       Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),

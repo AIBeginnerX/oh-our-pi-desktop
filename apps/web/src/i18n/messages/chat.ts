@@ -104,6 +104,20 @@ export const CHAT_MESSAGES: MessageCatalog = {
     "zh-CN": "{count} 个失败",
     es: "{count} con error",
   },
+  "The connection was lost before the server confirmed this message, so it may already have been delivered. Check the thread before sending it again.":
+    {
+      ko: "서버가 이 메시지를 확인하기 전에 연결이 끊겨 이미 전달되었을 수 있습니다. 다시 보내기 전에 스레드를 확인하세요.",
+      ja: "サーバーがこのメッセージを確認する前に接続が切れたため、すでに届いている可能性があります。再送信する前にスレッドを確認してください。",
+      "zh-CN":
+        "服务器确认此消息之前连接已断开，消息可能已经送达。请先查看线程，再决定是否重新发送。",
+      es: "La conexión se perdió antes de que el servidor confirmara este mensaje, así que puede que ya se haya entregado. Revisa el hilo antes de volver a enviarlo.",
+    },
+  "The connection was lost before the server confirmed it. Send now will not run it twice.": {
+    ko: "서버가 확인하기 전에 연결이 끊겼습니다. 지금 보내기를 눌러도 두 번 실행되지 않습니다.",
+    ja: "サーバーが確認する前に接続が切れました。「今すぐ送信」を押しても二重に実行されることはありません。",
+    "zh-CN": "服务器确认之前连接已断开。使用“立即发送”不会重复执行。",
+    es: "La conexión se perdió antes de que el servidor lo confirmara. Enviar ahora no lo ejecutará dos veces.",
+  },
   "Rewinding conversation…": {
     ko: "대화 되감는 중…",
     ja: "会話を巻き戻し中…",

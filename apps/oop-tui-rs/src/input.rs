@@ -266,6 +266,20 @@ impl Input {
         }
     }
 
+    /// Puts `text` and an empty line in front of the message, as a paste. What is typed keeps its
+    /// chips and its cursor; a message from the history gives way to what was typed before it.
+    pub fn prepend(&mut self, text: &str) {
+        while self.history_forward() {}
+        let typed = self.stash_draft();
+        self.paste(text);
+        if let Some(typed) = typed.filter(|t| !full_text(&t.atoms).trim().is_empty()) {
+            self.newline();
+            self.newline();
+            self.cursor += typed.cursor;
+            self.atoms.extend(typed.atoms);
+        }
+    }
+
     pub fn backspace(&mut self) {
         if self.delete_selection() {
             return;
@@ -638,6 +652,25 @@ mod tests {
             .map(|n| format!("line {n}"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn prepending_keeps_the_chips_and_what_was_typed_before_a_history_walk() {
+        let mut input = Input::default();
+        let long = "line\n".repeat(20);
+        input.set("sent before");
+        input.take(true);
+        input.set("ab");
+        input.paste(&long);
+        input.history_back();
+        input.prepend("queued");
+        assert_eq!(input.text(), format!("queued\n\nab{long}"));
+        input.backspace();
+        assert_eq!(input.text(), "queued\n\nab", "the paste is still one chip");
+
+        input.set("  ");
+        input.prepend("queued");
+        assert_eq!(input.text(), "queued");
     }
 
     #[test]

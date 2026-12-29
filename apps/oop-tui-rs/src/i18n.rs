@@ -95,6 +95,7 @@ fn lookup(key: &str, ko: bool) -> &'static str {
         "list.empty" => pick("no threads yet", "스레드 없음"),
         "composer.title" => pick(" Message ", " 메시지 "),
         "composer.queued" => pick("queued", "대기열"),
+        "composer.queueHeld" => pick("queued, paused: Enter goes on", "대기열 멈춤: Enter로 계속"),
         "conv.pick" => pick(
             "Pick a thread on the left (Tab, then Enter), or add this folder as a project.",
             "왼쪽에서 스레드를 고르거나(Tab 후 Enter) 이 폴더를 프로젝트로 추가하세요.",
@@ -124,20 +125,24 @@ fn lookup(key: &str, ko: bool) -> &'static str {
             "Enter 전송 · Shift-Enter 줄바꿈 · Tab 목록 · Ctrl-B/G 옆 창 · PgUp/PgDn 스크롤 · /model /mode /effort · Ctrl-C 종료",
         ),
         "hint.working" => pick(
-            "Esc stop the turn · Enter queue the message · PgUp/PgDn scroll · Ctrl-B/G side panes · Ctrl-C quit",
-            "Esc 작업 중단 · Enter 메시지 대기열 · PgUp/PgDn 스크롤 · Ctrl-B/G 옆 창 · Ctrl-C 종료",
+            "Esc/Ctrl-C stop the turn · Enter queue the message · PgUp/PgDn scroll · Ctrl-B/G side panes",
+            "Esc/Ctrl-C 작업 중단 · Enter 메시지 대기열 · PgUp/PgDn 스크롤 · Ctrl-B/G 옆 창",
         ),
         "hint.list" => pick(
             "↑/↓ move · Enter open · n new thread · Tab message · Ctrl-B hide list · q quit",
             "↑/↓ 이동 · Enter 열기 · n 새 스레드 · Tab 메시지 · Ctrl-B 목록 닫기 · q 종료",
         ),
         "hint.approval" => pick(
-            "↑/↓ choose · Enter confirm · 1-4 quick pick",
-            "↑/↓ 선택 · Enter 확인 · 1-4 바로 선택",
+            "↑/↓ choose · Enter confirm · 1-4 quick pick · Esc back",
+            "↑/↓ 선택 · Enter 확인 · 1-4 바로 선택 · Esc 돌아가기",
         ),
         "hint.question" => pick(
-            "↑/↓ choose · Space toggle · Enter confirm · type to answer in your own words",
-            "↑/↓ 선택 · Space 토글 · Enter 확인 · 직접 입력도 가능",
+            "↑/↓ choose · Space toggle · Enter confirm · Esc back · type to answer in your own words",
+            "↑/↓ 선택 · Space 토글 · Enter 확인 · Esc 돌아가기 · 직접 입력도 가능",
+        ),
+        "hint.requestWaits" => pick(
+            "Ctrl-Y answer the agent · Enter queue the message · Esc stop the turn",
+            "Ctrl-Y 에이전트에 답하기 · Enter 메시지 대기열 · Esc 작업 중단",
         ),
         "hint.picker" => pick(
             "↑/↓ move · Enter pick · Esc cancel",
@@ -223,8 +228,16 @@ fn lookup(key: &str, ko: bool) -> &'static str {
         ),
         "notice.effortWords" => pick("Efforts", "추론 강도 값"),
         "notice.queued" => pick(
-            "Queued; it is sent when the turn ends.",
-            "대기열에 넣었습니다. 작업이 끝나면 전송됩니다.",
+            "Queued; it is sent when the turn ends. ↑ on an empty box takes the newest one back.",
+            "대기열에 넣었습니다. 작업이 끝나면 전송됩니다. 빈 입력창에서 ↑를 누르면 마지막 메시지를 다시 꺼냅니다.",
+        ),
+        "notice.queueNeedsFiles" => pick(
+            "The queue waits: send the attached files again, or remove them with /attach.",
+            "대기열이 기다립니다. 첨부 파일을 다시 보내거나 /attach로 제거하세요.",
+        ),
+        "notice.queueHeld" => pick(
+            "Queued, but the queue is paused. Press Enter on an empty box to let it go on.",
+            "대기열에 넣었지만 대기열이 멈춰 있습니다. 빈 입력창에서 Enter를 누르면 이어집니다.",
         ),
         "notice.planOn" => pick(
             "Plan mode: the agent plans before it acts.",

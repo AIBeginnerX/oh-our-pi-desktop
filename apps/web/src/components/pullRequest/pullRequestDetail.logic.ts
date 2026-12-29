@@ -34,6 +34,18 @@ import { inferReviewCommentFenceLanguage, type ReviewCommentContext } from "~/re
 import { reviewCommentContextId } from "~/lib/composerContextRecords";
 import { removeInlineContextReference } from "~/lib/composerContextReferences";
 
+/**
+ * A checkout that was already there and had been worked in keeps whatever it holds, so the thread
+ * opens on older code than the pull request carries. Said once, in place of the success, because
+ * everything else about opening the thread did happen.
+ */
+export const STALE_CHECKOUT_TOAST = {
+  type: "warning",
+  title: "Checked out, but not on the latest commits",
+  description:
+    "The checkout could not be moved onto the pull request's latest commits, so the code there is older than the pull request. Uncommitted work or local commits keep it where it is.",
+} as const;
+
 export const PULL_REQUEST_MERGE_METHOD_LABELS: Record<PullRequestMergeMethod, string> = {
   merge: "Merge",
   squash: "Squash and merge",

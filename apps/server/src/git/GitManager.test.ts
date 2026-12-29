@@ -54,6 +54,8 @@ const encodeCliJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeForgejoPullRequest = Schema.decodeEffect(ForgejoPullRequestSchema);
 
 interface FakeGhScenario {
+  /** Finish `pr checkout` the way gh does, by fast-forwarding to the fetched head. */
+  checkoutFastForwards?: boolean;
   prListSequence?: string[];
   prListByHeadSelector?: Record<string, string>;
   prListSequenceByHeadSelector?: Record<string, string[]>;
@@ -449,6 +451,9 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         try: () => {
           const headBranch = scenario.pullRequest?.headRefName;
           if (headBranch) {
+            if (scenario.checkoutFastForwards) {
+              runGitSyncForFakeGh(input.cwd, ["fetch", "origin"]);
+            }
             const existingBranch = NodeChildProcess.spawnSync(
               "git",
               ["show-ref", "--verify", "--quiet", `refs/heads/${headBranch}`],
@@ -460,7 +465,15 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             if (existingBranch.status === 0) {
               runGitSyncForFakeGh(input.cwd, ["checkout", headBranch]);
             } else {
-              runGitSyncForFakeGh(input.cwd, ["checkout", "-b", headBranch]);
+              runGitSyncForFakeGh(input.cwd, [
+                "checkout",
+                "-b",
+                headBranch,
+                ...(scenario.checkoutFastForwards ? [`origin/${headBranch}`] : []),
+              ]);
+            }
+            if (scenario.checkoutFastForwards) {
+              runGitSyncForFakeGh(input.cwd, ["merge", "--ff-only", `origin/${headBranch}`]);
             }
           }
           return fakeGhOutput("");
@@ -4415,7 +4428,46 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.worktreePath).toBeNull();
       const branch = (yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim();
       expect(branch).toBe("feature/pr-local");
-      expect(ghCalls).toContain("pr checkout 64 --force");
+      // Never forced: `gh pr checkout --force` resets the branch over local work.
+      expect(ghCalls).toContain("pr checkout 64");
+    }),
+  );
+
+  it.effect("says local work may be in the way when a local pull request checkout is refused", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/pr-local-dirty"]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "pull request\n");
+      yield* runGit(repoDir, ["commit", "-am", "Local PR branch"]);
+      yield* runGit(repoDir, ["checkout", "main"]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "uncommitted edit\n");
+
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 67,
+            title: "Local dirty PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/67",
+            baseRefName: "main",
+            headRefName: "feature/pr-local-dirty",
+            state: "open",
+          },
+        },
+      });
+
+      const error = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "67",
+        mode: "local",
+      }).pipe(Effect.flip);
+
+      expect(error.message).toContain("GitHub CLI command failed.");
+      expect(error.message).toContain("commit or stash them");
+      expect(error.message).not.toContain("rename");
+      expect(NodeFS.readFileSync(NodePath.join(repoDir, "README.md"), "utf8")).toBe(
+        "uncommitted edit\n",
+      );
     }),
   );
 
@@ -4568,6 +4620,366 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         "--show-current",
       ])).stdout.trim();
       expect(worktreeBranch).toBe("feature/pr-worktree");
+    }),
+  );
+
+  const setUpExistingPullRequestBranch = Effect.fn("setUpExistingPullRequestBranch")(
+    function* (input: { number: number; headBranch: string; withHeadRepository: boolean }) {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", input.headBranch]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "pr.txt"), "first\n");
+      yield* runGit(repoDir, ["add", "pr.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "PR head"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", input.headBranch]);
+      yield* runGit(repoDir, ["push", "origin", `HEAD:refs/pull/${input.number}/head`]);
+
+      // Moves the pull request from another clone, so this one only learns of it by fetching.
+      const authorDir = yield* makeTempDir("t3code-git-author-");
+      yield* runGit(authorDir, ["clone", "--branch", input.headBranch, remoteDir, "."]);
+      yield* runGit(authorDir, ["config", "user.email", "author@example.com"]);
+      yield* runGit(authorDir, ["config", "user.name", "Author"]);
+      const pushPullRequestHead = Effect.fn("pushPullRequestHead")(function* (
+        commitArgs: readonly string[],
+      ) {
+        NodeFS.writeFileSync(NodePath.join(authorDir, "pr.txt"), "second\n");
+        yield* runGit(authorDir, ["commit", "-a", ...commitArgs]);
+        yield* runGit(authorDir, [
+          "push",
+          "--force",
+          "origin",
+          `HEAD:${input.headBranch}`,
+          `HEAD:refs/pull/${input.number}/head`,
+        ]);
+        return (yield* runGit(authorDir, ["rev-parse", "HEAD"])).stdout.trim();
+      });
+
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: input.number,
+            title: "Existing branch PR",
+            url: `https://github.com/pingdotgg/codething-mvp/pull/${input.number}`,
+            baseRefName: "main",
+            headRefName: input.headBranch,
+            state: "open",
+            ...(input.withHeadRepository
+              ? {
+                  isCrossRepository: false,
+                  headRepositoryNameWithOwner: "pingdotgg/codething-mvp",
+                  headRepositoryOwnerLogin: "pingdotgg",
+                }
+              : {}),
+          },
+          repositoryCloneUrls: {
+            "pingdotgg/codething-mvp": { url: remoteDir, sshUrl: remoteDir },
+          },
+          checkoutFastForwards: true,
+        },
+      });
+      return { repoDir, remoteDir, manager, pushPullRequestHead };
+    },
+  );
+
+  for (const withHeadRepository of [true, false]) {
+    const source = withHeadRepository ? "head branch" : "pull request ref";
+
+    it.effect(`keeps unpushed commits on an existing branch when fetching the ${source}`, () =>
+      Effect.gen(function* () {
+        const headBranch = "feature/pr-unpushed";
+        const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+          number: 78,
+          headBranch,
+          withHeadRepository,
+        });
+        NodeFS.writeFileSync(NodePath.join(repoDir, "unpushed.txt"), "local work\n");
+        yield* runGit(repoDir, ["add", "unpushed.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Unpushed work"]);
+        const unpushedHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(repoDir, ["checkout", "main"]);
+        yield* pushPullRequestHead(["-m", "Newer PR head"]);
+
+        const result = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "78",
+          mode: "worktree",
+        });
+
+        expect((yield* runGit(repoDir, ["rev-parse", headBranch])).stdout.trim()).toBe(
+          unpushedHead,
+        );
+        expect(NodeFS.existsSync(NodePath.join(result.worktreePath!, "unpushed.txt"))).toBe(true);
+        expect(result.isOnPullRequestHead).toBe(false);
+      }),
+    );
+
+    it.effect(`fast-forwards an existing branch when fetching the ${source}`, () =>
+      Effect.gen(function* () {
+        const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+          number: 79,
+          headBranch: "feature/pr-behind",
+          withHeadRepository,
+        });
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const newHead = yield* pushPullRequestHead(["-m", "Newer PR head"]);
+
+        const result = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "79",
+          mode: "worktree",
+        });
+
+        expect((yield* runGit(result.worktreePath!, ["rev-parse", "HEAD"])).stdout.trim()).toBe(
+          newHead,
+        );
+        expect(result.isOnPullRequestHead).toBe(true);
+      }),
+    );
+
+    it.effect(`follows a rewritten ${source} when the existing branch has no local commits`, () =>
+      Effect.gen(function* () {
+        const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+          number: 80,
+          headBranch: "feature/pr-rewritten",
+          withHeadRepository,
+        });
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const rewrittenHead = yield* pushPullRequestHead(["--amend", "-m", "Rewritten PR head"]);
+        // The background status fetch usually sees the new head before anyone opens the thread.
+        yield* runGit(repoDir, ["fetch", "origin"]);
+
+        const result = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "80",
+          mode: "worktree",
+        });
+
+        expect((yield* runGit(result.worktreePath!, ["rev-parse", "HEAD"])).stdout.trim()).toBe(
+          rewrittenHead,
+        );
+        expect(result.isOnPullRequestHead).toBe(true);
+      }),
+    );
+  }
+
+  it.effect("follows a rewritten head in a reused worktree after a status fetch saw it", () =>
+    Effect.gen(function* () {
+      const headBranch = "feature/pr-reused-rewritten";
+      const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+        number: 81,
+        headBranch,
+        withHeadRepository: false,
+      });
+      yield* runGit(repoDir, ["checkout", "main"]);
+      const worktreePath = NodePath.join(yield* makeTempDir("t3code-git-worktree-"), "reused");
+      yield* runGit(repoDir, ["worktree", "add", worktreePath, headBranch]);
+      const rewrittenHead = yield* pushPullRequestHead(["--amend", "-m", "Rewritten PR head"]);
+      yield* runGit(repoDir, ["fetch", "origin"]);
+
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "81",
+        mode: "worktree",
+      });
+
+      expect(result.isOnPullRequestHead).toBe(true);
+      expect((yield* runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(
+        rewrittenHead,
+      );
+    }),
+  );
+
+  it.effect("leaves an existing branch alone when nothing records what the remote held", () =>
+    Effect.gen(function* () {
+      const headBranch = "feature/pr-no-reflog";
+      const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+        number: 82,
+        headBranch,
+        withHeadRepository: false,
+      });
+      const localHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* runGit(repoDir, ["checkout", "main"]);
+      yield* runGit(repoDir, ["config", "core.logAllRefUpdates", "false"]);
+      NodeFS.rmSync(NodePath.join(repoDir, ".git/logs/refs/remotes"), { recursive: true });
+      yield* pushPullRequestHead(["--amend", "-m", "Rewritten PR head"]);
+      yield* runGit(repoDir, ["fetch", "origin"]);
+
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "82",
+        mode: "worktree",
+      });
+
+      expect(result.isOnPullRequestHead).toBe(false);
+      expect((yield* runGit(repoDir, ["rev-parse", headBranch])).stdout.trim()).toBe(localHead);
+    }),
+  );
+
+  it.effect("notices an existing branch in a repository with hundreds of branches", () =>
+    Effect.gen(function* () {
+      const headBranch = "feature/pr-many-branches";
+      const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+        number: 83,
+        headBranch,
+        withHeadRepository: false,
+      });
+      yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Unpushed work"]);
+      const unpushedHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* runGit(repoDir, ["checkout", "main"]);
+      const newestHead = (yield* runGit(repoDir, [
+        "-c",
+        "user.name=Later",
+        "commit-tree",
+        "-m",
+        "newer",
+        "main^{tree}",
+      ])).stdout.trim();
+      NodeFS.mkdirSync(NodePath.join(repoDir, ".git/refs/heads/a"));
+      for (let index = 0; index < 150; index++) {
+        NodeFS.writeFileSync(
+          NodePath.join(repoDir, `.git/refs/heads/a/${index}`),
+          `${newestHead}\n`,
+        );
+      }
+      yield* pushPullRequestHead(["-m", "Newer PR head"]);
+
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "83",
+        mode: "worktree",
+      });
+
+      expect(result.isOnPullRequestHead).toBe(false);
+      expect((yield* runGit(repoDir, ["rev-parse", headBranch])).stdout.trim()).toBe(unpushedHead);
+    }),
+  );
+
+  for (const withHeadRepository of [true, false]) {
+    it.effect(
+      `opens a rewritten pull request locally ${withHeadRepository ? "from its named repository" : "without repository metadata"} when nothing local would be lost`,
+      () =>
+        Effect.gen(function* () {
+          const { repoDir, remoteDir, manager, pushPullRequestHead } =
+            yield* setUpExistingPullRequestBranch({
+              number: 84,
+              headBranch: "feature/pr-local-rewritten",
+              withHeadRepository,
+            });
+          yield* configureVisibleRemoteUrlWithLocalRewrite(
+            repoDir,
+            "origin",
+            "https://github.com/pingdotgg/codething-mvp.git",
+            remoteDir,
+          );
+          yield* runGit(repoDir, ["checkout", "main"]);
+          NodeFS.writeFileSync(NodePath.join(repoDir, "scratch.txt"), "untracked\n");
+          const rewrittenHead = yield* pushPullRequestHead(["--amend", "-m", "Rewritten PR head"]);
+
+          const result = yield* preparePullRequestThread(manager, {
+            cwd: repoDir,
+            reference: "84",
+            mode: "local",
+          });
+
+          expect(result.isOnPullRequestHead).toBe(true);
+          expect((yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim()).toBe(rewrittenHead);
+          expect(NodeFS.existsSync(NodePath.join(repoDir, "scratch.txt"))).toBe(true);
+        }),
+    );
+  }
+
+  for (const localWork of ["commit", "edit"] as const) {
+    it.effect(`keeps a local ${localWork} when a rewritten pull request is opened locally`, () =>
+      Effect.gen(function* () {
+        const headBranch = "feature/pr-local-kept";
+        const { repoDir, manager, pushPullRequestHead } = yield* setUpExistingPullRequestBranch({
+          number: 85,
+          headBranch,
+          withHeadRepository: false,
+        });
+        NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "local work\n");
+        if (localWork === "commit") {
+          yield* runGit(repoDir, ["commit", "-am", "Unpushed work"]);
+          yield* runGit(repoDir, ["checkout", "main"]);
+        }
+        const branchHead = (yield* runGit(repoDir, ["rev-parse", headBranch])).stdout.trim();
+        const rewrittenHead = yield* pushPullRequestHead(["--amend", "-m", "Rewritten PR head"]);
+        const prepare = preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "85",
+          mode: "local",
+        });
+
+        const error = yield* prepare.pipe(Effect.flip);
+
+        expect(error.message).toContain(`This folder is on \`${headBranch}\``);
+        expect((yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim()).toBe(branchHead);
+        expect(NodeFS.readFileSync(NodePath.join(repoDir, "README.md"), "utf8")).toBe(
+          "local work\n",
+        );
+
+        // The way out that the message names has to work.
+        if (localWork === "commit") {
+          expect(error.message).toContain("git branch -m");
+          yield* runGit(repoDir, ["branch", "-m", "my-work"]);
+        } else {
+          expect(error.message).toContain("Stash");
+          yield* runGit(repoDir, ["stash"]);
+        }
+        yield* prepare;
+        expect((yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim()).toBe(rewrittenHead);
+      }),
+    );
+  }
+
+  it.effect("never moves an unrelated branch when the local checkout fails", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      const mainHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      // A fork's pull request from its own `main`, ahead of the user's `main`.
+      yield* runGit(repoDir, ["checkout", "--detach"]);
+      yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Fork work"]);
+      yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/88/head"]);
+      yield* runGit(repoDir, ["checkout", "main"]);
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 88,
+            title: "Fork main PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/88",
+            baseRefName: "main",
+            headRefName: "main",
+            state: "open",
+            isCrossRepository: true,
+            headRepositoryNameWithOwner: "octocat/codething-mvp",
+            headRepositoryOwnerLogin: "octocat",
+          },
+          failWith: new GitHubCli.GitHubCliAuthenticationError({
+            command: "gh",
+            cwd: repoDir,
+            cause: new Error("not logged in"),
+          }),
+          failAfterCalls: 1,
+        },
+      });
+
+      const error = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "88",
+        mode: "local",
+      }).pipe(Effect.flip);
+
+      expect(error.message).toBe(
+        "Source control provider github failed in checkoutChangeRequest: GitHub CLI is not authenticated. Run `gh auth login` and retry.",
+      );
+      expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(mainHead);
     }),
   );
 

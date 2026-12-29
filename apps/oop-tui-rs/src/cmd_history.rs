@@ -204,21 +204,9 @@ pub fn on_thread(app: &mut App) {
         body.push(s("Files: left as they were.", "파일: 그대로 두었습니다.").to_string());
         // What waited in the queue may rest on the turn that is gone: it goes back to the composer
         // too, behind the question that was asked before it, to be read before anything is sent.
-        let queued: Vec<String> = app.queue.drain(..).collect();
-        let mut typed = app.input.take(false);
-        if !queued.is_empty() {
-            let mut parts = queued.clone();
-            if !typed.is_empty() {
-                parts.push(typed);
-            }
-            typed = parts.join("\n\n");
-        }
+        let queued = app.return_queue();
         if let Some(prompt) = plan.prompt {
-            typed = if typed.trim().is_empty() {
-                prompt
-            } else {
-                format!("{prompt}\n\n{typed}")
-            };
+            app.input.prepend(&prompt);
             body.push(
                 s(
                     "Your question is back in the input box. Edit it and send it again.",
@@ -227,14 +215,13 @@ pub fn on_thread(app: &mut App) {
                 .to_string(),
             );
         }
-        app.input.paste(&typed);
-        if !queued.is_empty() {
+        if queued > 0 {
             body.push(fill(
                 s(
                     "{queued} queued message(s) are back in the input box too.",
                     "대기 중이던 메시지 {queued}건도 입력창으로 돌아왔습니다.",
                 ),
-                &[("queued", queued.len().to_string())],
+                &[("queued", queued.to_string())],
             ));
         }
     }

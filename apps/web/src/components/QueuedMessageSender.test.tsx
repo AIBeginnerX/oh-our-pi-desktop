@@ -1,4 +1,5 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { act, createElement } from "react";
@@ -161,6 +162,31 @@ describe("QueuedMessageSender", () => {
     expect(commandsRun()).toEqual(["start", "start"]);
   });
 
+  it("moves on after Send now on a message whose lost send already ran", async () => {
+    // The socket dropped before the answer.
+    io.run.mockResolvedValueOnce({ _tag: "Failure", cause: Cause.interrupt() });
+    const first = enqueue({ prompt: "first" });
+    enqueue({ prompt: "second" });
+    io.thread = thread("ready");
+    await render();
+    const { messageId } = io.run.mock.calls[0]?.[2].input.message;
+
+    // Its turn has finished by the time the user acts; a repeat changes nothing on the server.
+    io.thread = {
+      ...thread("ready", { userMessageIds: [messageId] }),
+      latestTurn: { turnId: "turn-1", requestedAt: "1", startedAt: "2", completedAt: "3" },
+    };
+    await render();
+    await act(() => sendQueuedMessage(threadRef, first.id));
+    await render();
+
+    expect(io.run.mock.calls.map((call) => call[2].input.message.text)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(queue()).toBeUndefined();
+  });
+
   it("moves on to the next message after a failed one is cancelled", async () => {
     io.run.mockResolvedValueOnce({ _tag: "Failure", cause: Cause.fail(new Error("offline")) });
     const first = enqueue({ prompt: "first" });
@@ -216,7 +242,12 @@ describe("sendQueuedMessage", () => {
   });
 
   it("holds a message at the head when the turn start fails", async () => {
-    io.run.mockResolvedValue({ _tag: "Failure", cause: Cause.fail(new Error("offline")) });
+    io.run.mockResolvedValue({
+      _tag: "Failure",
+      cause: Cause.fail(
+        new EnvironmentRpcUnavailableError({ environmentId: "env-a", message: "offline" }),
+      ),
+    });
     enqueue({ prompt: "first" });
     const second = enqueue({ prompt: "second" });
 

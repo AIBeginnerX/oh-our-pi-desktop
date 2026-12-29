@@ -2359,12 +2359,127 @@ export const make = Effect.gen(function* () {
       });
       const pullRequest = toResolvedPullRequest(pullRequestSummary);
 
-      if (input.mode === "local") {
-        yield* (yield* sourceControlProvider(input.cwd)).checkoutChangeRequest({
+      const moveOntoPullRequestHead = Effect.fn("moveOntoPullRequestHead")(function* (
+        checkoutPath: string,
+        options?: { readonly allowUntrackedFiles?: boolean },
+      ) {
+        return yield* gitCore
+          // The pull request's own ref, because it is the only thing that certainly names its
+          // head. The branch's upstream does not: configuring it is best-effort, so a branch cut
+          // from `origin/main` whose head branch has since been deleted still resolves — and
+          // following it would move the checkout onto main and call that the pull request.
+          .fetchPullRequestHeadCommit({ cwd: checkoutPath, prNumber: pullRequest.number })
+          .pipe(
+            // A host that publishes no `refs/pull/<n>/head` leaves the remote-tracking branch,
+            // taken only where it is the head branch's own rather than whatever the checkout
+            // happened to be cut from.
+            Effect.catch(() =>
+              Effect.gen(function* () {
+                const details = yield* gitCore.statusDetails(checkoutPath);
+                if (
+                  details.upstreamRef === null ||
+                  !details.upstreamRef.endsWith(`/${pullRequest.headBranch}`)
+                ) {
+                  return yield* new GitManagerError({
+                    operation: "preparePullRequestThread",
+                    cwd: checkoutPath,
+                    detail: "The pull request head could not be resolved for this checkout.",
+                  });
+                }
+                return yield* gitCore.resolveCommit({
+                  cwd: checkoutPath,
+                  revision: details.upstreamRef,
+                });
+              }),
+            ),
+            Effect.flatMap((target) =>
+              gitCore.refreshCheckedOutBranch({
+                cwd: checkoutPath,
+                targetCommit: target.commitSha,
+                ...options,
+              }),
+            ),
+            Effect.catch((error) =>
+              Effect.logWarning("GitManager.preparePullRequestThread checkout refresh failed", {
+                checkoutPath,
+                pullRequestNumber: pullRequest.number,
+                cause: error,
+              }).pipe(Effect.as({ moved: false, onTarget: false })),
+            ),
+          );
+      });
+
+      const readCurrentBranch = gitCore
+        .execute({
+          operation: "GitManager.preparePullRequestThread.currentBranch",
           cwd: input.cwd,
-          reference: normalizedReference,
-          force: true,
+          args: ["branch", "--show-current"],
+        })
+        .pipe(
+          Effect.map((result) => result.stdout.trim()),
+          Effect.orElseSucceed(() => ""),
+        );
+
+      // A branch can share the head's name and still be the user's own, such as their `main` next
+      // to a fork's pull request from `main`. Its upstream says whose branch it is.
+      const tracksPullRequestHead = Effect.fn("tracksPullRequestHead")(function* (branch: string) {
+        const remoteName = yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.remote`);
+        const merge = yield* gitCore.readConfigValue(input.cwd, `branch.${branch}.merge`);
+        if (remoteName === null || merge !== `refs/heads/${pullRequest.headBranch}`) return false;
+        const headRepository = resolveHeadRepositoryNameWithOwner({
+          ...pullRequest,
+          ...toPullRequestHeadRemoteInfo(pullRequestSummary),
         });
+        if (headRepository === null) {
+          return (
+            pullRequestSummary.isCrossRepository !== true &&
+            remoteName === (yield* gitCore.resolvePrimaryRemoteName(input.cwd))
+          );
+        }
+        const remote = yield* resolveRemoteRepositoryContext(input.cwd, remoteName);
+        return remote.repositoryNameWithOwner?.toLowerCase() === headRepository.toLowerCase();
+      });
+
+      // The provider refuses a branch that cannot fast-forward, by then usually with the branch
+      // already checked out. A rewritten pull request is still safe to follow when the branch
+      // holds nothing of its own; anything else stays, and the message says how to get past it.
+      const recoverRefusedLocalCheckout = Effect.fn("recoverRefusedLocalCheckout")(function* (
+        error: SourceControlProviderError,
+        branchBefore: string,
+      ) {
+        const branch = yield* readCurrentBranch;
+        const isPullRequestBranch =
+          branch.length > 0 &&
+          (yield* tracksPullRequestHead(branch).pipe(Effect.orElseSucceed(() => false)));
+        if (
+          isPullRequestBranch &&
+          (yield* moveOntoPullRequestHead(input.cwd, { allowUntrackedFiles: true })).onTarget
+        ) {
+          return;
+        }
+        const hasLocalChanges = yield* gitCore.statusDetailsLocal(input.cwd).pipe(
+          Effect.map((details) => details.hasWorkingTreeChanges),
+          Effect.orElseSucceed(() => false),
+        );
+        const advice =
+          isPullRequestBranch || (branch.length > 0 && branch !== branchBefore)
+            ? ` This folder is on \`${branch}\`, which was left as it is. Stash any uncommitted changes and try again. If the branch has commits of its own, keep them under another name first: \`git branch -m <new-name>\`.`
+            : hasLocalChanges
+              ? " If uncommitted changes are in the way, commit or stash them and try again, or open the pull request in a worktree."
+              : "";
+        return yield* new SourceControlProviderError({
+          ...error,
+          detail: `${error.detail}${advice}`,
+        });
+      });
+
+      if (input.mode === "local") {
+        const branchBefore = yield* readCurrentBranch;
+        // Never forced: a forced checkout resets an existing branch over unpushed commits and
+        // uncommitted edits in the user's own folder.
+        yield* (yield* sourceControlProvider(input.cwd))
+          .checkoutChangeRequest({ cwd: input.cwd, reference: normalizedReference })
+          .pipe(Effect.catch((error) => recoverRefusedLocalCheckout(error, branchBefore)));
         const details = yield* gitCore.statusDetails(input.cwd);
         yield* configurePullRequestHeadUpstream(
           input.cwd,
@@ -2425,65 +2540,9 @@ export const make = Effect.gen(function* () {
           };
         }
 
-        // Read before ensureExistingWorktreeUpstream: it force-updates the remote-tracking ref,
-        // and once that has jumped to a rewritten head there is no way left to tell a checkout
-        // that holds nothing of its own from one carrying local commits.
-        const upstreamCommitBeforeFetch = yield* gitCore
-          .resolveCommit({ cwd: worktreePath, revision: "@{upstream}" })
-          .pipe(
-            Effect.map((resolved) => resolved.commitSha),
-            Effect.orElseSucceed(() => null),
-          );
-
         yield* ensureExistingWorktreeUpstream(worktreePath);
 
-        const refreshed = yield* gitCore
-          // The pull request's own ref, because it is the only thing that certainly names its
-          // head. The branch's upstream does not: configuring it is best-effort, so a branch cut
-          // from `origin/main` whose head branch has since been deleted still resolves — and
-          // following it would move the checkout onto main and call that the pull request.
-          .fetchPullRequestHeadCommit({ cwd: worktreePath, prNumber: pullRequest.number })
-          .pipe(
-            // A host that publishes no `refs/pull/<n>/head` leaves the remote-tracking branch,
-            // taken only where it is the head branch's own rather than whatever the checkout
-            // happened to be cut from.
-            Effect.catch(() =>
-              Effect.gen(function* () {
-                const details = yield* gitCore.statusDetails(worktreePath);
-                if (
-                  details.upstreamRef === null ||
-                  !details.upstreamRef.endsWith(`/${pullRequest.headBranch}`)
-                ) {
-                  return yield* new GitManagerError({
-                    operation: "preparePullRequestThread",
-                    cwd: worktreePath,
-                    detail: "The pull request head could not be resolved for this checkout.",
-                  });
-                }
-                return yield* gitCore.resolveCommit({
-                  cwd: worktreePath,
-                  revision: details.upstreamRef,
-                });
-              }),
-            ),
-            Effect.flatMap((target) =>
-              gitCore.refreshCheckedOutBranch({
-                cwd: worktreePath,
-                targetCommit: target.commitSha,
-                resetWhenHeadCommit: upstreamCommitBeforeFetch,
-              }),
-            ),
-            Effect.catch((error) =>
-              Effect.logWarning(
-                "GitManager.preparePullRequestThread reused worktree refresh failed",
-                {
-                  worktreePath,
-                  localBranch: localPullRequestBranch,
-                  cause: error,
-                },
-              ).pipe(Effect.as({ moved: false, onTarget: false })),
-            ),
-          );
+        const refreshed = yield* moveOntoPullRequestHead(worktreePath);
 
         // Only when the checkout actually moved: another thread may be running in this worktree,
         // and re-running the setup script under it buys nothing when the code did not change.
@@ -2500,7 +2559,12 @@ export const make = Effect.gen(function* () {
       });
 
       const findLocalHeadBranch = Effect.fn("findLocalHeadBranch")(function* (cwd: string) {
-        const result = yield* gitCore.listRefs({ cwd, refresh: true });
+        const result = yield* gitCore.listRefs({
+          cwd,
+          refresh: true,
+          // The default page would miss branches in a repository with many of them.
+          limit: Number.MAX_SAFE_INTEGER,
+        });
         const localBranch = result.refs.find(
           (branch) => !branch.isRemote && branch.name === localPullRequestBranch,
         );
@@ -2590,13 +2654,17 @@ export const make = Effect.gen(function* () {
         },
       );
       yield* ensureExistingWorktreeUpstream(worktree.worktree.path);
+      // A branch that was already here keeps its own commits, so it may not be on the head yet.
+      const isOnPullRequestHead =
+        existingBranchBeforeFetch === null ||
+        (yield* moveOntoPullRequestHead(worktree.worktree.path)).onTarget;
       yield* maybeRunSetupScript(worktree.worktree.path);
 
       return {
         pullRequest,
         branch: worktree.worktree.refName,
         worktreePath: worktree.worktree.path,
-        isOnPullRequestHead: true,
+        isOnPullRequestHead,
       };
     }).pipe(Effect.ensuring(invalidateStatus(input.cwd)));
   });

@@ -1075,9 +1075,14 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
       const contentDelta = yield* Deferred.make<void>();
-      const runtimeEventsFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
-        event.type === "content.delta" ? Deferred.succeed(contentDelta, undefined) : Effect.void,
-      ).pipe(Effect.forkChild);
+      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.tap((event) =>
+          event.type === "content.delta" ? Deferred.succeed(contentDelta, undefined) : Effect.void,
+        ),
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
 
       yield* adapter.startSession({
         threadId,
@@ -1100,6 +1105,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
         yield* Effect.yieldNow;
       }
       yield* Fiber.interrupt(sendTurnFiber);
+      yield* adapter.interruptTurn(threadId);
       for (let yieldAttempt = 0; yieldAttempt < 4; yieldAttempt += 1) {
         yield* Effect.yieldNow;
       }
@@ -1108,8 +1114,12 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       assert.equal(snapshot.turns.length, 1);
       assert.equal(snapshot.turns[0]?.items.length, 1);
 
-      yield* Fiber.interrupt(runtimeEventsFiber);
       yield* adapter.stopSession(threadId);
+      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
+      assert.lengthOf(
+        runtimeEvents.filter((event) => event.type === "turn.completed"),
+        1,
+      );
     }),
   );
 
@@ -1320,6 +1330,136 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
 
       yield* Fiber.interrupt(runtimeEventsFiber);
       yield* adapter.stopSession(threadId);
+    }).pipe(TestClock.withLive),
+  );
+
+  // Stop reaches the adapter in the command reactor's order: it interrupts the
+  // sends first and calls interruptTurn once they are gone.
+  const startStoppableSession = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    env: Record<string, string>,
+    options?: Parameters<typeof makeGrokAdapter>[1],
+  ) {
+    const tempDir = yield* Effect.promise(() =>
+      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grok-acp-stop-")),
+    );
+    const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
+    const wrapperPath = yield* Effect.promise(() =>
+      makeMockGrokWrapper({ T3_ACP_REQUEST_LOG_PATH: requestLogPath, ...env }),
+    );
+    const adapter = yield* makeTestAdapter(wrapperPath, options);
+    const events = yield* adapter.streamEvents.pipe(
+      Stream.takeUntil((event) => event.type === "session.exited"),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* adapter.startSession({ threadId, cwd: process.cwd(), runtimeMode: "full-access" });
+
+    return {
+      adapter,
+      /** Every turn end the session reported, read once it has been stopped. */
+      turnEnds: Fiber.join(events).pipe(
+        Effect.map((all) =>
+          Array.from(all).flatMap((event) =>
+            event.type === "turn.completed" ? [[event.turnId, event.payload.state]] : [],
+          ),
+        ),
+      ),
+      session: adapter
+        .listSessions()
+        .pipe(Effect.map((sessions) => sessions.find((entry) => entry.threadId === threadId))),
+      /** Waits until the agent has received this many prompts. */
+      promptsReceived: (count: number) =>
+        Effect.gen(function* () {
+          const received = (requests: ReadonlyArray<Record<string, unknown>>) =>
+            requests.filter((entry) => entry.method === "session/prompt").length;
+          while (received(yield* Effect.promise(() => readJsonLines(requestLogPath))) < count) {
+            yield* Effect.sleep("10 millis");
+          }
+        }).pipe(Effect.timeout("10 seconds")),
+    };
+  });
+
+  it.effect("cancels the turn once when Stop interrupts the send before interruptTurn", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("grok-stop-interrupted-send");
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1" },
+      );
+
+      const send = yield* adapter
+        .sendTurn({ threadId, input: "hang forever", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+      const stoppedTurnId = (yield* session)?.activeTurnId;
+      assert.isDefined(stoppedTurnId);
+
+      yield* Fiber.interrupt(send);
+      yield* adapter.interruptTurn(threadId);
+      const stopped = yield* session;
+      assert.equal(stopped?.status, "ready");
+      assert.isUndefined(stopped?.activeTurnId);
+
+      // The follow-up opens its own turn, and the stopped one never settles again.
+      const followUp = yield* adapter.sendTurn({ threadId, input: "continue", attachments: [] });
+      yield* adapter.stopSession(threadId);
+      assert.deepEqual(yield* turnEnds, [
+        [stoppedTurnId, "cancelled"],
+        [followUp.turnId, "completed"],
+      ]);
+    }).pipe(TestClock.withLive),
+  );
+
+  it.effect("cancels a steered turn once when Stop interrupts both of its sends", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("grok-stop-steered-sends");
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_PROMPT_FOREVER: "1" },
+      );
+
+      const first = yield* adapter
+        .sendTurn({ threadId, input: "hang forever", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+      const stoppedTurnId = (yield* session)?.activeTurnId;
+      const steer = yield* adapter
+        .sendTurn({ threadId, input: "do this too", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(2);
+
+      yield* Fiber.interruptAll([steer, first]);
+      yield* adapter.interruptTurn(threadId);
+      assert.isUndefined((yield* session)?.activeTurnId);
+
+      yield* adapter.stopSession(threadId);
+      assert.deepEqual(yield* turnEnds, [[stoppedTurnId, "cancelled"]]);
+    }).pipe(TestClock.withLive),
+  );
+
+  it.effect("keeps the running turn for runStopAll when shutdown interrupts the send", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("grok-interrupt-during-shutdown");
+      let shuttingDown = false;
+      const { adapter, turnEnds, session, promptsReceived } = yield* startStoppableSession(
+        threadId,
+        { T3_ACP_HANG_PROMPT_FOREVER: "1" },
+        { isShuttingDown: () => shuttingDown },
+      );
+      const send = yield* adapter
+        .sendTurn({ threadId, input: "keep working", attachments: [] })
+        .pipe(Effect.forkChild);
+      yield* promptsReceived(1);
+
+      shuttingDown = true;
+      yield* Fiber.interrupt(send);
+
+      const running = yield* session;
+      assert.equal(running?.status, "running");
+      assert.isDefined(running?.activeTurnId);
+      yield* adapter.stopAll();
+      assert.deepEqual(yield* turnEnds, []);
     }).pipe(TestClock.withLive),
   );
 

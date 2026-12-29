@@ -114,11 +114,12 @@ word that is not a command name, or a message that starts with `-`, goes after `
 Press Enter while a turn runs and the message waits above the composer; it is sent after the turn
 ends, one message per turn, in the order you typed them. On an empty composer, Up takes the newest
 waiting message back so you can edit it (Enter queues it again) or clear it. Esc and Ctrl-C stop the
-turn and put every waiting message back in the composer.
+turn and put every waiting message back in the composer. Ctrl-C quits `oop` when no turn is running,
+or when you press it again before the turn has stopped.
 
 Waiting messages stay with their thread and are kept only while `oop` is open. A thread that ends
-in an error, or one you left and came back to, stops its queue: press Enter on an empty composer to
-let it go on.
+in an error, a message that could not be sent, or leaving the thread and coming back stops the
+queue: press Enter on an empty composer to let it go on.
 
 ## Assistant inbox
 

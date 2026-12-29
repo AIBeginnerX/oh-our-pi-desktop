@@ -16,12 +16,50 @@ pub struct File {
 pub struct State {
     pending: HashMap<String, Vec<File>>,
     failed_uploads: HashSet<String>,
+    /// Files of the message at the front of a queue that was given back after its send failed:
+    /// they go with that message, not with whatever is sent from the box meanwhile.
+    queued: HashMap<String, Vec<File>>,
     busy: bool,
+    /// The last upload begun. This state starts anew on another computer, so the end of an upload
+    /// that is not this one belongs to a computer that was left.
+    upload: String,
     pub ready: Vec<Value>,
 }
 
 pub(crate) fn blocks_queue(app: &App) -> bool {
-    app.attachments.busy || app.attachments.failed_uploads.contains(&key(app))
+    app.attachments.busy || upload_failed(app)
+}
+
+/// Files in the box could not be uploaded. The queue waits for them to be sent again or removed,
+/// so that they do not go out with a waiting message.
+pub(crate) fn upload_failed(app: &App) -> bool {
+    app.attachments.failed_uploads.contains(&key(app))
+}
+
+/// Keeps `files` with the message just given back to the front of `thread`'s queue.
+pub(crate) fn keep_with_queue(app: &mut App, thread: &str, files: Vec<File>) {
+    if !files.is_empty() {
+        let key = format!("thread:{thread}");
+        app.attachments.queued.insert(key, files);
+    }
+}
+
+/// The front message of the queue on screen is sent or goes back to the box, and its files too.
+pub(crate) fn release_from_queue(app: &mut App) {
+    let k = key(app);
+    if let Some(files) = app.attachments.queued.remove(&k) {
+        app.attachments
+            .pending
+            .entry(k)
+            .or_default()
+            .splice(0..0, files);
+    }
+}
+
+/// The front message of the queue on screen had arrived with its files after all.
+pub(crate) fn drop_from_queue(app: &mut App) {
+    let k = key(app);
+    app.attachments.queued.remove(&k);
 }
 
 fn key(app: &App) -> String {
@@ -194,7 +232,10 @@ pub fn picked(app: &mut App, _: &Pick, index: usize) {
         }
     }
 }
-pub fn before_send(app: &mut App, text: &str) -> bool {
+/// Starts the upload of the files in the box, which sends `text` once it is done; false when there
+/// is nothing to upload first. `queued` is the thread whose queue the message came from: it goes
+/// back there when it is not sent.
+pub fn before_send(app: &mut App, text: &str, queued: Option<String>) -> bool {
     if !app.attachments.ready.is_empty() {
         return false;
     }
@@ -228,13 +269,18 @@ pub fn before_send(app: &mut App, text: &str) -> bool {
         .as_ref()
         .map(|r| crate::gateway::environment_prefix(&r.environment_id))
         .unwrap_or_default();
+    let id = crate::text::new_id();
     app.attachments.busy = true;
+    app.attachments.upload = id.clone();
     app.notice = Some(s("Uploading attachments…", "첨부 업로드 중…").into());
     let tx = app.sender();
     let text = text.to_string();
     tokio::spawn(async move {
         let result = upload(&rpc, &origin, &bearer, &prefix, files).await;
         let _ = tx.send(Msg::Ext(Box::new(move |app| {
+            if app.attachments.upload != id {
+                return;
+            }
             app.attachments.busy = false;
             match result {
                 Ok(ready)
@@ -251,13 +297,37 @@ pub fn before_send(app: &mut App, text: &str) -> bool {
                     app.attachments.ready = ready;
                     if app.send(&text) {
                         app.awaiting = Some(app.tick);
-                        app.attachments.pending.remove(&k);
+                        let files = app.attachments.pending.remove(&k).unwrap_or_default();
                         app.attachments.failed_uploads.remove(&k);
+                        if let Some(thread) = queued {
+                            app.track_queued(thread, text.clone(), files);
+                        }
                         if app.input.text().trim() == text {
                             app.input.take(true);
                         }
+                    } else if let Some(thread) = queued {
+                        let files = app.attachments.pending.remove(&k).unwrap_or_default();
+                        app.give_back(thread, text, files);
                     }
                     app.attachments.ready.clear();
+                }
+                failed if queued.is_some() => {
+                    let files = app.attachments.pending.remove(&k).unwrap_or_default();
+                    app.give_back(queued.unwrap_or_default(), text, files);
+                    app.notice = Some(match failed {
+                        Ok(_) => s(
+                            "A waiting message was not sent because its thread was left. It is back in that thread's queue.",
+                            "스레드를 떠나서 대기 메시지를 보내지 않았습니다. 그 스레드의 대기열에 되돌려 놓았습니다.",
+                        )
+                        .into(),
+                        Err(reason) => format!(
+                            "{} {reason}",
+                            s(
+                                "Attachment upload failed; the message is back in the queue with its files:",
+                                "첨부 업로드 실패·메시지와 파일을 대기열에 되돌렸습니다:"
+                            )
+                        ),
+                    });
                 }
                 Ok(_) => {
                     app.notice = Some(
@@ -490,7 +560,7 @@ mod tests {
             // An event can arrive before the upload callback's turn starts running.
             app.handle(session(8, "ready"));
             assert!(!app.attachments.busy, "a failed upload was started again");
-            if second.is_none() {
+            if second.is_none() && success {
                 assert!(app.queue.is_empty());
             }
             assert_eq!(
@@ -543,7 +613,7 @@ mod tests {
             assert_eq!(payload["message"]["attachments"][0]["id"], "upload-1");
         } else {
             if let Some(text) = second {
-                assert_eq!(app.queue.front().map(String::as_str), Some(text));
+                assert_eq!(app.queue, ["hello", text]);
                 assert_eq!(app.input.text(), "newer draft");
                 assert!(app.input.history_back());
                 assert!(app.input.history_back());
@@ -551,10 +621,17 @@ mod tests {
                 assert!(app.input.history_forward());
                 assert!(app.input.history_forward());
                 assert_eq!(app.input.text(), "newer draft");
+            } else if queued {
+                assert_eq!(app.queue, ["hello"]);
+                assert!(app.input.is_empty());
+                // Taken back to the box, the message has its file again.
+                assert!(app.take_back_queued());
+                assert_eq!(app.input.text(), "hello");
+                assert!(line(&app).is_some());
             } else {
                 assert_eq!(app.input.text(), "hello");
+                assert!(line(&app).is_some());
             }
-            assert!(line(&app).is_some());
             assert!(
                 !seen
                     .lock()
@@ -592,5 +669,197 @@ mod tests {
     #[tokio::test]
     async fn attach_failure_keeps_draft_and_sends_nothing() {
         transfer(false, false, None).await;
+    }
+
+    /// Thread t1 with "first" and "second" waiting, log.txt attached, and the turn over, so the
+    /// upload for "first" is under way. The upload server answers with `statuses` in turn, and the
+    /// first `refusals` turn starts are refused.
+    async fn uploading(
+        statuses: &'static [u16],
+        refusals: usize,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>, PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0; 4096];
+                while !seen.ends_with(b"\r\n\r\nabc") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let refused = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(move |tag, _| match tag {
+            "attachments.createUploadUrl" => Some(Ok(json!({"attachmentId":"upload-1","relativeUrl":"/api/attachments/upload/signed","expiresAt":1767226200000u64}))),
+            "orchestration.dispatchCommand" => {
+                let n = refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(if n < refusals { Err("refused".into()) } else { Ok(json!({})) })
+            }
+            _ => None,
+        })
+        .await;
+        let (mut app, rx) = connected(port, json!({"id":"t1","messages":[]}), false).await;
+        let root = std::env::temp_dir().join(crate::text::new_id());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("log.txt"), "abc").unwrap();
+        app.origin = Some(origin);
+        app.focus = crate::app::Focus::Composer;
+        session(&mut app, 6, "running");
+        for text in ["first", "second"] {
+            app.input.set(text);
+            app.submit();
+        }
+        run(&mut app, &root.join("log.txt").to_string_lossy());
+        assert!(line(&app).is_some());
+        session(&mut app, 7, "ready");
+        assert!(app.attachments.busy);
+        (app, rx, root)
+    }
+
+    fn session(app: &mut App, sequence: u64, status: &str) {
+        app.handle(Msg::Thread {
+            id: app.thread_id().unwrap(),
+            item: json!({"kind": "event", "event": {
+                "sequence": sequence, "type": "thread.session-set",
+                "occurredAt": "2026-01-01T00:00:00.000Z",
+                "payload": {"session": {"status": status, "updatedAt": "x"}},
+            }}),
+        });
+    }
+
+    async fn until(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
+        done: impl Fn(&App) -> bool,
+    ) {
+        while !done(app) {
+            crate::cmd_history::testkit::next(app, rx).await;
+        }
+    }
+
+    /// Every message sent: its text and how many files went with it.
+    fn sent(app: &App) -> Vec<(&str, usize)> {
+        app.log
+            .iter()
+            .filter(|c| c["type"] == "thread.turn.start")
+            .map(|c| {
+                (
+                    c["message"]["text"].as_str().unwrap(),
+                    c["message"]["attachments"].as_array().unwrap().len(),
+                )
+            })
+            .collect()
+    }
+
+    /// Enter on the empty box sends "first" with its file, and "second" goes after it without.
+    async fn goes_on_in_order(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
+        before: &[(&str, usize)],
+    ) {
+        assert_eq!(app.queue, ["first", "second"]);
+        assert!(app.queue_held);
+        assert_eq!(sent(app), before);
+        app.submit();
+        until(app, rx, |app| sent(app).len() > before.len()).await;
+        assert!(line(app).is_none());
+        session(app, 20, "running");
+        session(app, 21, "ready");
+        assert_eq!(sent(app), [before, &[("first", 1), ("second", 0)]].concat());
+    }
+
+    #[tokio::test]
+    async fn leaving_during_the_upload_keeps_the_message_and_its_file_in_the_threads_queue() {
+        let (mut app, mut rx, root) = uploading(&[200, 200], 0).await;
+        app.start_draft("p1");
+        until(&mut app, &mut rx, |app| !app.attachments.busy).await;
+        assert!(app.queue.is_empty() && app.input.is_empty());
+        app.open_thread("t1");
+        goes_on_in_order(&mut app, &mut rx, &[]).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_while_away_does_not_block_the_queue_on_return() {
+        let (mut app, mut rx, root) = uploading(&[500, 200], 0).await;
+        app.start_draft("p1");
+        until(&mut app, &mut rx, |app| !app.attachments.busy).await;
+        app.open_thread("t1");
+        goes_on_in_order(&mut app, &mut rx, &[]).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_with_a_file_goes_back_with_the_file() {
+        let (mut app, mut rx, root) = uploading(&[200, 200], 1).await;
+        until(&mut app, &mut rx, |app| {
+            app.notice.as_deref().is_some_and(|n| n.contains("refused"))
+        })
+        .await;
+        goes_on_in_order(&mut app, &mut rx, &[("first", 1)]).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_typed_while_the_queue_is_stopped_does_not_take_the_waiting_ones_file() {
+        let (mut app, mut rx, root) = uploading(&[500, 200], 0).await;
+        until(&mut app, &mut rx, |app| !app.attachments.busy).await;
+        app.input.set("third");
+        app.submit();
+        assert_eq!(sent(&app), [("third", 0)]);
+        session(&mut app, 10, "running");
+        session(&mut app, 11, "ready");
+        goes_on_in_order(&mut app, &mut rx, &[("third", 0)]).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_from_the_computer_that_was_left_ends_without_touching_the_next_ones() {
+        let (mut app, mut rx, root) = uploading(&[500], 0).await;
+        let late = rx.recv().await.unwrap();
+
+        // Another computer, whose own waiting message has an upload under way.
+        let (port, _) = serve(|_, _| None).await;
+        app.handle(Msg::Connected {
+            rpc: crate::wire::Rpc::connect(&format!("ws://127.0.0.1:{port}/ws"))
+                .await
+                .unwrap(),
+            config: json!({}),
+            server: "other".into(),
+            origin: "http://127.0.0.1:1".into(),
+            bearer: "b".into(),
+            label: String::new(),
+            remote: Some(crate::link::Remote {
+                environment_id: "e".into(),
+                label: "other".into(),
+            }),
+        });
+        app.open_thread("t2");
+        app.handle(Msg::Thread {
+            id: "t2".into(),
+            item: json!({"kind": "snapshot", "snapshot": {"snapshotSequence": 5, "thread": {"id": "t2", "messages": []}}}),
+        });
+        session(&mut app, 6, "running");
+        for text in ["theirs", "next"] {
+            app.input.set(text);
+            app.submit();
+        }
+        run(&mut app, &root.join("log.txt").to_string_lossy());
+        session(&mut app, 7, "ready");
+        assert!(app.attachments.busy);
+        let notice = app.notice.clone();
+
+        app.handle(late);
+        assert_eq!(app.queue, ["next"]);
+        assert!(app.attachments.busy, "their upload is still under way");
+        assert!(line(&app).is_some() && !app.queue_held);
+        assert_eq!(app.notice, notice);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

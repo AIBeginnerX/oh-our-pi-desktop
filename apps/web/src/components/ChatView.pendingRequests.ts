@@ -25,7 +25,11 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { serializeLegacyContextMessage } from "@t3tools/shared/composerContextLegacySend";
 import { buildMessageContext } from "../lib/composerContextRecords";
 import { useQueuedMessageStore } from "../queuedMessageStore";
-import { readPostPreparationMemoryDispatchHold, sendQueuedMessage } from "./chat/sendQueuedMessage";
+import {
+  readPostPreparationMemoryDispatchHold,
+  reconcileFailedTurnStart,
+  sendQueuedMessage,
+} from "./chat/sendQueuedMessage";
 import { environmentServerConfigsAtom } from "../state/server";
 import { getUploadedAttachments } from "../lib/attachmentUploadQueue";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -536,7 +540,15 @@ export function useChatViewPendingRequests({
               createdAt: messageCreatedAt,
             },
           });
-          failure = startResult._tag === "Failure" ? startResult : null;
+          if (startResult._tag === "Failure") {
+            const error = reconcileFailedTurnStart(
+              scopeThreadRef(environmentId, threadIdForSend),
+              messageIdForSend,
+              squashAtomCommandFailure(startResult),
+              false,
+            );
+            if (error !== null) failure = AsyncResult.failure(Cause.fail(error));
+          }
         }
       }
 

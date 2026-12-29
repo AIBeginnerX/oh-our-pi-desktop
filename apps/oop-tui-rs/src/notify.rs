@@ -33,6 +33,11 @@ impl Notifier {
         self.stop_requested = Some(thread_id.to_string());
     }
 
+    /// The thread's turn was asked to stop and has not ended yet.
+    pub fn stopping(&self, thread_id: &str) -> bool {
+        self.stop_requested.as_deref() == Some(thread_id)
+    }
+
     /// True when the bell should ring for this update.
     pub fn observe(&mut self, update: &Update) -> bool {
         let first = self.thread.as_deref() != Some(update.thread_id);

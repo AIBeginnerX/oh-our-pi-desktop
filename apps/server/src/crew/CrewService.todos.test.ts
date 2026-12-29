@@ -35,6 +35,7 @@ import { CheckpointDiffQuery } from "../checkpointing/CheckpointDiffQuery.ts";
 import * as ServerConfig from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ORPHANED_PROVIDER_SESSION_ERROR } from "../orphanedProviderSession.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as CrewRuntimeStateLive from "../persistence/Layers/CrewRuntimeState.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -1820,6 +1821,120 @@ describe("crew: candidate isolation", () => {
       assert.include(report!.result ?? "", "CANDIDATE: changes were NOT applied");
       assert.strictEqual((yield* world.savedTask("task-c")).candidate, true);
       yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+});
+
+describe("crew: an isolated task whose member a restart cut off", () => {
+  /** Restores a task whose member's session was settled with this error, and waits for its end. */
+  const recover = (input: { readonly lastError: string; readonly changed: boolean }) =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workerId = ThreadId.make("isolated-after-restart");
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-crew-restart-" });
+      const worktreePath = path.join(dir, "wt");
+      const base = (yield* world.run(["rev-parse", "HEAD"])).stdout.trim();
+      yield* world.run(["worktree", "add", "--detach", worktreePath, base]);
+      if (input.changed) yield* world.write(worktreePath, "unfinished.txt", "half done\n");
+      const record: typeof CrewTaskRecoveryState.Type = {
+        version: 1,
+        taskId: "task-i",
+        leadThreadId: LEAD,
+        leadTurnId: TurnId.make("lead-turn"),
+        role: "worker",
+        subject: "isolated",
+        worktree: { repoRoot: world.repo, path: worktreePath, base, cwd: worktreePath },
+        attempts: [{ model: "m", threadId: workerId, messageId: MessageId.make("worker-request") }],
+        report: null,
+        collected: false,
+        ended: false,
+        auditState: "none",
+      };
+      yield* world.store.saveTask({
+        task_id: record.taskId,
+        lead_thread_id: LEAD,
+        record_json: yield* encodeTask(record),
+        updated_at: NOW,
+      });
+      const turn = {
+        turnId: TurnId.make("worker-turn"),
+        state: "error" as const,
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: NOW,
+        assistantMessageId: null,
+      };
+      yield* Ref.update(world.shells, (all) =>
+        new Map(all).set(workerId, {
+          ...world.lead,
+          id: workerId,
+          latestTurn: turn,
+          session: {
+            threadId: workerId,
+            status: "interrupted",
+            providerName: null,
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: input.lastError,
+            updatedAt: NOW,
+          },
+        }),
+      );
+      yield* Ref.set(world.workerTurns, [
+        {
+          ...turn,
+          threadId: workerId,
+          pendingMessageId: MessageId.make("worker-request"),
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+        },
+      ]);
+      const service = yield* world.start;
+      yield* world.awaitActivity("task.completed", "task-i");
+      const [report] = yield* service.crew.wait({ threadId: LEAD, taskIds: ["task-i"] });
+      yield* service.close;
+      return {
+        report: report!,
+        worktreePath,
+        worktreeLeft: yield* fs.exists(worktreePath),
+        patch: yield* fs
+          .readFileString(`${worktreePath}.patch`)
+          .pipe(Effect.orElseSucceed(() => null)),
+        applied: yield* fs.exists(path.join(world.repo, "unfinished.txt")),
+      };
+    });
+
+  it.effect("keeps its unfinished changes and tells the lead where they are", () =>
+    Effect.gen(function* () {
+      const result = yield* recover({ lastError: ORPHANED_PROVIDER_SESSION_ERROR, changed: true });
+      assert.isTrue(result.worktreeLeft);
+      assert.include(result.patch ?? "", "unfinished.txt");
+      assert.isFalse(result.applied);
+      assert.include(result.report.result ?? "", `Worktree: ${result.worktreePath}`);
+      assert.include(result.report.result ?? "", `Patch: ${result.worktreePath}.patch`);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+
+  it.effect("removes the worktree when the member had changed nothing", () =>
+    Effect.gen(function* () {
+      const result = yield* recover({ lastError: ORPHANED_PROVIDER_SESSION_ERROR, changed: false });
+      assert.isFalse(result.worktreeLeft);
+      assert.notInclude(result.report.result ?? "", "Worktree:");
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+
+  it.effect("still drops the changes of a member that failed on its own", () =>
+    Effect.gen(function* () {
+      const result = yield* recover({ lastError: "The model refused the request.", changed: true });
+      assert.strictEqual(result.report.status, "failed");
+      assert.isFalse(result.worktreeLeft);
+      assert.isNull(result.patch);
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   );
 });

@@ -1144,6 +1144,14 @@ export const make = Effect.gen(function* () {
           remoteBranch,
         });
         yield* Effect.scoped(git.switchRef({ cwd: input.cwd, refName: localBranch }));
+        if (localBranchExists) {
+          // Brings an older branch up to the pull request; Git refuses when it has diverged.
+          yield* git.execute({
+            operation: "BitbucketApi.checkoutPullRequest.fastForward",
+            cwd: input.cwd,
+            args: ["merge", "--ff-only", `refs/remotes/${remoteName}/${remoteBranch}`],
+          });
+        }
       }).pipe(
         Effect.mapError((cause) =>
           isBitbucketApiError(cause)

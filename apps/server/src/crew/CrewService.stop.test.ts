@@ -36,6 +36,7 @@ import { CheckpointDiffQuery } from "../checkpointing/CheckpointDiffQuery.ts";
 import { layerTest as serverConfigLayerTest } from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ORPHANED_PROVIDER_SESSION_ERROR } from "../orphanedProviderSession.ts";
 import * as CrewRuntimeStateLive from "../persistence/Layers/CrewRuntimeState.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
@@ -558,6 +559,7 @@ const makeWorld = (
 
     return {
       store,
+      shells,
       events,
       providers,
       refreshed,
@@ -1059,6 +1061,75 @@ describe("a mission's crew task after a restart", () => {
       });
       yield* world.sessionReady(LEAD);
       assert.isFalse((yield* world.issued).some((command) => command.type === "thread.turn.start"));
+      yield* service.close;
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  );
+
+  it.effect("says so for a member whose session did not survive it", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      const memberId = ThreadId.make("mission-member");
+      const turn = {
+        turnId: TurnId.make("mission-member-turn"),
+        state: "interrupted" as const,
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: NOW,
+        assistantMessageId: null,
+      };
+      const saved: typeof CrewTaskRecoveryState.Type = {
+        version: 1,
+        taskId: "mission-task-1",
+        leadThreadId: LEAD,
+        leadTurnId: null,
+        role: "worker",
+        subject: "Mission work",
+        owner: "mission",
+        attempts: [{ model: "m", threadId: memberId, messageId: MessageId.make("member-request") }],
+        report: null,
+        collected: false,
+        ended: false,
+        auditState: "none",
+      };
+      yield* world.store.saveTask({
+        task_id: saved.taskId,
+        lead_thread_id: LEAD,
+        record_json: yield* encodeTask(saved),
+        updated_at: NOW,
+      });
+      yield* Ref.update(world.shells, (all) =>
+        new Map(all).set(memberId, {
+          ...leadShell(memberId),
+          latestTurn: turn,
+          session: {
+            threadId: memberId,
+            status: "interrupted",
+            providerName: null,
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: ORPHANED_PROVIDER_SESSION_ERROR,
+            updatedAt: NOW,
+          },
+        }),
+      );
+      yield* Ref.set(world.workerTurns, [
+        {
+          ...turn,
+          threadId: memberId,
+          pendingMessageId: MessageId.make("member-request"),
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+        },
+      ]);
+      const service = yield* world.start;
+      assert.deepInclude(yield* service.crew.missionTaskOutcome("mission-task-1"), {
+        kind: "ended",
+        restarted: true,
+      });
       yield* service.close;
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   );

@@ -100,6 +100,8 @@ export default defineConfig({
       "evals/memory/tasks/**",
       // Results record this file's sha256, so its bytes stay as measured.
       "evals/memory/placebo.json",
+      // Written by evals.ts. The nightly loop commits them unformatted, which failed its CI.
+      "evals/results/**",
       // Written by apps/oop-tui-rs/scripts/export-fixtures.mjs, whose --check compares bytes.
       "apps/oop-tui-rs/fixtures/**",
     ],

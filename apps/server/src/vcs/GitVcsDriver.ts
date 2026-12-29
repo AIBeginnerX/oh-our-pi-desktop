@@ -225,11 +225,8 @@ export interface GitResolveCommitResult {
 export interface GitRefreshCheckedOutBranchInput {
   cwd: string;
   targetCommit: string;
-  /**
-   * Commit the checkout is allowed to be hard-reset away from: the upstream commit read before
-   * the fetch. HEAD sitting there means the checkout holds no work of its own.
-   */
-  resetWhenHeadCommit?: string | null | undefined;
+  /** Move even when untracked files are present; Git still refuses to overwrite one. */
+  allowUntrackedFiles?: boolean;
 }
 
 export interface GitRefreshCheckedOutBranchResult {

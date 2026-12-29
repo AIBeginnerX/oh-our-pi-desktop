@@ -1,8 +1,8 @@
 //! Keyboard and pointer input, picker navigation, scrolling, and clipboard actions.
 
 use super::{
-    App, CopyJob, Focus, KeyCode, KeyEvent, KeyModifiers, Modal, MouseEventKind, QuestionState,
-    Row, Side, WHEEL_LINES, json,
+    App, CopyJob, Focus, KeyCode, KeyEvent, KeyModifiers, Modal, MouseEventKind, PANEL_GRACE,
+    QuestionState, Row, Side, WHEEL_LINES, json,
 };
 use crate::clipboard;
 use crate::commands::{self, Ctx};
@@ -243,8 +243,14 @@ impl App {
             return;
         }
         match self.focus {
-            Focus::Composer if self.approval().is_some() => self.on_approval_key(key),
-            Focus::Composer if self.pending_input().is_some() => self.on_question_key(key),
+            Focus::Composer if self.request_panel().is_some() => {
+                self.wait_out_typing(key);
+                if self.approval().is_some() {
+                    self.on_approval_key(key);
+                } else {
+                    self.on_question_key(key);
+                }
+            }
             Focus::Composer => self.on_composer_key(key),
             Focus::List => self.on_list_key(key),
         }
@@ -260,7 +266,7 @@ impl App {
             Some(_) => return,
             None => {}
         }
-        if self.pending_input().is_some() && self.focus == Focus::Composer {
+        if self.pending_input().is_some() && self.request_panel().is_some() {
             self.question
                 .text
                 .push_str(&text.replace(['\n', '\r'], " "));
@@ -283,6 +289,7 @@ impl App {
             KeyCode::Enter if alt => self.input.newline(),
             KeyCode::Enter => self.submit(),
             KeyCode::Char('j') if ctrl => self.input.newline(),
+            KeyCode::Char('y') if ctrl => self.answering = self.waiting_request(),
             KeyCode::Tab
                 if key.modifiers.is_empty() && crate::composer::accept_suggestion(self) => {}
             KeyCode::Tab if self.list_shown() => self.focus = Focus::List,
@@ -313,7 +320,7 @@ impl App {
                 self.input.mv(Move::End, false);
             }
             KeyCode::Up => {
-                if !self.input.mv(Move::Up, false) {
+                if !self.take_back_queued() && !self.input.mv(Move::Up, false) {
                     self.input.history_back();
                 }
             }
@@ -389,6 +396,28 @@ impl App {
 
     // --- approvals and questions ------------------------------------------------------------
 
+    /// Typing that goes on as a panel comes up starts its grace again. Once the panel has settled
+    /// a key is meant for it, and nothing starts the grace anew.
+    fn wait_out_typing(&mut self, key: KeyEvent) {
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace
+        ) && let Some((_, since)) = &mut self.panel_up
+            && since.elapsed() < PANEL_GRACE
+        {
+            *since = tokio::time::Instant::now();
+        }
+    }
+
+    /// The panel was asked for, or has been up long enough for a key to be meant for it.
+    fn panel_settled(&self, request_id: &str) -> bool {
+        self.answering.as_deref() == Some(request_id)
+            || self
+                .panel_up
+                .as_ref()
+                .is_some_and(|(id, since)| id == request_id && since.elapsed() >= PANEL_GRACE)
+    }
+
     fn on_approval_key(&mut self, key: KeyEvent) {
         let Some(pending) = self.approval() else {
             return;
@@ -410,6 +439,7 @@ impl App {
                 (index <= last).then_some(index)
             }
             KeyCode::Enter => Some(self.approval_cursor),
+            KeyCode::Esc if self.answering.take().is_some() => None,
             KeyCode::Tab | KeyCode::Esc => {
                 self.focus = Focus::List;
                 None
@@ -427,6 +457,10 @@ impl App {
         let (Some(index), Some(thread_id)) = (pick, self.thread_id()) else {
             return;
         };
+        if !self.panel_settled(&pending.request_id) {
+            return;
+        }
+        self.answering = None;
         self.answered.insert(pending.request_id.clone());
         self.approval_cursor = 0;
         let command = commands::approval_respond(
@@ -454,10 +488,12 @@ impl App {
         if self.question.picked.len() != own {
             self.question.picked = vec![false; own];
         }
+        let settled = self.panel_settled(&pending.request_id);
         let state = &mut self.question;
         match key.code {
             KeyCode::Up => state.cursor = state.cursor.saturating_sub(1),
             KeyCode::Down => state.cursor = (state.cursor + 1).min(own),
+            KeyCode::Esc if self.answering.take().is_some() => {}
             KeyCode::Tab | KeyCode::Esc => self.focus = Focus::List,
             KeyCode::PageUp => self.scroll_up(self.page.get().max(1)),
             KeyCode::PageDown => self.scroll_down(self.page.get().max(1)),
@@ -471,7 +507,7 @@ impl App {
             KeyCode::Backspace => {
                 state.text.pop();
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if settled => {
                 let label = |i: usize| question.options[i].0.clone();
                 let typed = state.text.trim().to_string();
                 let answer = if question.multi_select {
@@ -503,6 +539,7 @@ impl App {
                     let Some(thread_id) = self.thread_id() else {
                         return;
                     };
+                    self.answering = None;
                     self.answered.insert(pending.request_id.clone());
                     let command = commands::user_input_respond(
                         &Ctx::fresh(),

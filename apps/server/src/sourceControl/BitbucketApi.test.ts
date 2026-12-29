@@ -13,6 +13,7 @@ import {
   HttpClientRequest,
   HttpClientResponse,
 } from "effect/unstable/http";
+import { ChildProcessSpawner } from "effect/unstable/process";
 
 import { GitCommandError } from "@t3tools/contracts";
 import * as BitbucketApi from "./BitbucketApi.ts";
@@ -766,6 +767,45 @@ it.effect("checks out same-repository pull requests with the existing Bitbucket 
       cwd: "/repo",
       refName: "feature/source-control",
     });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("fast-forwards an existing local branch instead of replacing it", () => {
+  const execute = vi.fn<GitVcsDriver.GitVcsDriver["Service"]["execute"]>(() =>
+    Effect.succeed({
+      exitCode: ChildProcessSpawner.ExitCode(0),
+      stdout: "",
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    }),
+  );
+  const { git, layer } = makeLayer({
+    response: () =>
+      Response.json({
+        ...bitbucketPullRequest,
+        source: {
+          branch: { name: "feature/source-control" },
+          repository: {
+            full_name: "pingdotgg/t3code",
+            workspace: { slug: "pingdotgg" },
+          },
+        },
+      }),
+    git: { listLocalBranchNames: () => Effect.succeed(["feature/source-control"]), execute },
+  });
+
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    yield* bitbucket.checkoutPullRequest({ cwd: "/repo", reference: "42" });
+
+    assert.strictEqual(git.fetchRemoteBranch.mock.calls.length, 0);
+    assert.strictEqual(git.switchRef.mock.calls.length, 1);
+    assert.deepStrictEqual(execute.mock.calls[0]?.[0].args, [
+      "merge",
+      "--ff-only",
+      "refs/remotes/origin/feature/source-control",
+    ]);
   }).pipe(Effect.provide(layer));
 });
 

@@ -36,9 +36,9 @@ import {
   parseBranchAb,
   gitCommandContext,
   parseWorktreeBranchPaths,
-  parseNumstatEntries,
   parseReviewNumstat,
-  parsePorcelainPath,
+  parsePorcelainPaths,
+  relativeToPrefix,
   filterBranchesForListQuery,
   paginateBranches,
   splitNullSeparatedGitStdoutPaths,
@@ -1010,7 +1010,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const statusResult = yield* executeGitWithStableDiagnostics(
       "GitVcsDriver.statusDetails.status",
       cwd,
-      ["status", "--porcelain=2", "--branch"],
+      ["status", "--porcelain=2", "--branch", "-z"],
       {
         allowNonZeroExit: true,
       },
@@ -1033,7 +1033,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...gitCommandContext({
           operation: "GitVcsDriver.statusDetails.status",
           cwd,
-          args: ["status", "--porcelain=2", "--branch"],
+          args: ["status", "--porcelain=2", "--branch", "-z"],
         }),
         detail: "Git status failed.",
         exitCode: statusResult.exitCode,
@@ -1046,63 +1046,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catchTags({ GitCommandError: () => Effect.succeed(null) }),
     );
     const statusCacheKey = repositoryPaths?.gitCommonDir;
-    const [numstatStdout, defaultBranch, hasPrimaryRemote] = yield* Effect.all(
+    const statusStdout = statusResult.stdout;
+    const [changes, defaultBranch, hasPrimaryRemote] = yield* Effect.all(
       [
-        executeGitWithStableDiagnostics(
-          "GitVcsDriver.statusDetails.numstat",
-          cwd,
-          ["diff", "HEAD", "--numstat", "--"],
-          { allowNonZeroExit: true },
-        ).pipe(
-          Effect.flatMap((result) => {
-            if (result.exitCode === 0) return Effect.succeed(result.stdout);
-            if (isUnbornHeadStderr(result.stderr)) {
-              return Effect.map(
-                Effect.all([
-                  runGitStdout("GitVcsDriver.statusDetails.numstat.unborn", cwd, [
-                    "diff",
-                    "--numstat",
-                  ]),
-                  runGitStdout("GitVcsDriver.statusDetails.numstat.unborn.staged", cwd, [
-                    "diff",
-                    "--cached",
-                    "--numstat",
-                  ]),
-                ]),
-                ([unstagedStdout, stagedStdout]) => {
-                  const staged = parseNumstatEntries(stagedStdout);
-                  const unstaged = parseNumstatEntries(unstagedStdout);
-                  const map = new Map<string, { insertions: number; deletions: number }>();
-                  for (const entry of [...staged, ...unstaged]) {
-                    const existing = map.get(entry.path) ?? {
-                      insertions: 0,
-                      deletions: 0,
-                    };
-                    existing.insertions += entry.insertions;
-                    existing.deletions += entry.deletions;
-                    map.set(entry.path, existing);
-                  }
-                  return Array.from(map.entries())
-                    .map(([p, s]) => `${s.insertions}\t${s.deletions}\t${p}`)
-                    .join("\n");
-                },
-              );
-            }
-            return Effect.fail(
-              new GitCommandError({
-                ...gitCommandContext({
-                  operation: "GitVcsDriver.statusDetails.numstat",
-                  cwd,
-                  args: ["diff", "HEAD", "--numstat", "--"],
-                }),
-                detail: "git diff HEAD --numstat failed.",
-                exitCode: result.exitCode,
-                stdoutLength: result.stdout.length,
-                stderrLength: result.stderr.length,
-              }),
-            );
-          }),
-        ),
+        readChangedFiles(cwd, statusStdout),
         statusCacheKey
           ? Cache.get(defaultBranchCache, statusCacheKey).pipe(Effect.orElseSucceed(() => null))
           : resolveDefaultBranchName(cwd, "origin").pipe(Effect.orElseSucceed(() => null)),
@@ -1112,17 +1059,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       { concurrency: "unbounded" },
     );
-    const statusStdout = statusResult.stdout;
 
     let refName: string | null = null;
     let upstreamRef: string | null = null;
     let aheadCount = 0;
     let behindCount = 0;
     let aheadOfDefaultCount = 0;
-    let hasWorkingTreeChanges = false;
-    const changedFilesWithoutNumstat = new Set<string>();
 
-    for (const line of statusStdout.split(/\r?\n/g)) {
+    for (const line of statusStdout.split("\0")) {
       if (line.startsWith("# branch.head ")) {
         const value = line.slice("# branch.head ".length).trim();
         refName = value.startsWith("(") ? null : value;
@@ -1138,12 +1082,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const parsed = parseBranchAb(value);
         aheadCount = parsed.ahead;
         behindCount = parsed.behind;
-        continue;
-      }
-      if (line.trim().length > 0 && !line.startsWith("#")) {
-        hasWorkingTreeChanges = true;
-        const pathValue = parsePorcelainPath(line);
-        if (pathValue) changedFilesWithoutNumstat.add(pathValue);
       }
     }
 
@@ -1168,40 +1106,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : yield* computeAheadCountAgainstBase(cwd, refName).pipe(Effect.orElseSucceed(() => 0));
     }
 
-    const numstatEntries = parseNumstatEntries(numstatStdout);
-    const fileStatMap = new Map<string, { insertions: number; deletions: number }>();
-    for (const entry of numstatEntries) {
-      fileStatMap.set(entry.path, { insertions: entry.insertions, deletions: entry.deletions });
-    }
-
-    let insertions = 0;
-    let deletions = 0;
-    const files = Array.from(fileStatMap.entries())
-      .map(([filePath, stat]) => {
-        insertions += stat.insertions;
-        deletions += stat.deletions;
-        return { path: filePath, insertions: stat.insertions, deletions: stat.deletions };
-      })
-      .toSorted((a, b) => a.path.localeCompare(b.path));
-
-    for (const filePath of changedFilesWithoutNumstat) {
-      if (fileStatMap.has(filePath)) continue;
-      files.push({ path: filePath, insertions: 0, deletions: 0 });
-    }
-    files.sort((a, b) => a.path.localeCompare(b.path));
-
     return {
       isRepo: true,
       hasOriginRemote: hasPrimaryRemote,
       isDefaultBranch,
       branch: refName,
       upstreamRef,
-      hasWorkingTreeChanges,
-      workingTree: {
-        files,
-        insertions,
-        deletions,
-      },
+      hasWorkingTreeChanges: changes.hasWorkingTreeChanges,
+      workingTree: changes.workingTree,
       hasUpstream: upstreamRef !== null,
       aheadCount,
       behindCount,
@@ -1259,14 +1171,116 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       })),
     );
 
+  // Staging a selection starts with `git reset`, which drops the merge parent (or the picked
+  // commit) and would record the result as an ordinary commit.
+  const refuseSelectionDuringMerge = Effect.fn("refuseSelectionDuringMerge")(function* (
+    cwd: string,
+  ) {
+    for (const [stateRef, label] of [
+      ["MERGE_HEAD", "merge"],
+      ["CHERRY_PICK_HEAD", "cherry-pick"],
+      ["REVERT_HEAD", "revert"],
+    ] as const) {
+      const args = ["rev-parse", "--verify", "--quiet", stateRef];
+      const result = yield* executeGit("GitVcsDriver.prepareCommitContext.mergeState", cwd, args, {
+        allowNonZeroExit: true,
+      });
+      if (result.exitCode === 0) {
+        // A rebase stops with the same refs, but committing does not finish it.
+        const rebaseDirs = yield* runGitStdout(
+          "GitVcsDriver.prepareCommitContext.rebaseState",
+          cwd,
+          ["rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"],
+        );
+        let isRebase = false;
+        for (const dir of rebaseDirs.trim().split(/\r?\n/)) {
+          isRebase ||= yield* fileSystem
+            .exists(path.resolve(cwd, dir))
+            .pipe(Effect.orElseSucceed(() => false));
+        }
+        return yield* new GitCommandError({
+          ...gitCommandContext({ operation: "GitVcsDriver.prepareCommitContext", cwd, args }),
+          detail: `A ${isRebase ? "rebase" : label} is in progress, so selected files cannot be committed on their own. ${
+            isRebase
+              ? "Commit all files and then run `git rebase --continue`, or run `git rebase --abort`."
+              : "Commit all files to finish it, or abort it first."
+          }`,
+        });
+      }
+    }
+  });
+
+  // `git add` marks a conflict as resolved, whether or not it was.
+  const refuseLeftoverConflictMarkers = Effect.fn("refuseLeftoverConflictMarkers")(function* (
+    cwd: string,
+    filePaths: readonly string[],
+  ) {
+    const unmerged = splitNullSeparatedGitStdoutPaths(
+      yield* executeGit("GitVcsDriver.prepareCommitContext.unmerged", cwd, [
+        "--literal-pathspecs",
+        "diff",
+        "--name-only",
+        "--diff-filter=U",
+        "-z",
+        "--",
+        ...filePaths,
+      ]),
+    );
+    if (unmerged.length === 0) return;
+    // Not `git diff --check`: it also reports a Markdown heading underlined with seven `=`.
+    const args = [
+      "grep",
+      "-lzE",
+      "^(<{7}|>{7})( |$)",
+      "--",
+      ...unmerged.map((filePath) => `:(top,literal)${filePath}`),
+    ];
+    const unresolved = splitNullSeparatedGitStdoutPaths(
+      yield* executeGit("GitVcsDriver.prepareCommitContext.conflictMarkers", cwd, args, {
+        allowNonZeroExit: true,
+      }),
+    );
+    if (unresolved.length > 0) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.prepareCommitContext", cwd, args }),
+        detail: `Resolve the conflict markers left in ${unresolved.slice(0, 3).join(", ")}${unresolved.length > 3 ? ` and ${unresolved.length - 3} more` : ""} before committing.`,
+      });
+    }
+  });
+
   const prepareCommitContext: GitVcsDriver.GitVcsDriver["Service"]["prepareCommitContext"] =
     Effect.fn("prepareCommitContext")(function* (cwd, filePaths) {
+      if (filePaths && filePaths.length > 0) yield* refuseSelectionDuringMerge(cwd);
+      yield* refuseLeftoverConflictMarkers(cwd, filePaths ?? []);
+
       if (filePaths && filePaths.length > 0) {
+        // Read before the reset, which turns a staged rename into a deletion and a new file.
+        const { renamedFrom } = yield* readChangedFiles(
+          cwd,
+          yield* runGitStdout("GitVcsDriver.prepareCommitContext.status", cwd, [
+            "status",
+            "--porcelain=2",
+            "-z",
+          ]),
+        );
+        const previousPaths = filePaths.flatMap((filePath) => renamedFrom.get(filePath) ?? []);
         yield* runGit("GitVcsDriver.prepareCommitContext.reset", cwd, ["reset"]).pipe(
           Effect.catchTags({
             GitCommandError: () => Effect.void,
           }),
         );
+        if (previousPaths.length > 0) {
+          // Only the removal: an ignored file may have taken the old name since.
+          yield* runGit("GitVcsDriver.prepareCommitContext.removeRenamed", cwd, [
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--quiet",
+            "--ignore-unmatch",
+            "--",
+            ...previousPaths,
+          ]);
+        }
         yield* runGit("GitVcsDriver.prepareCommitContext.addSelected", cwd, [
           "--literal-pathspecs",
           "add",
@@ -1302,6 +1316,120 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         stagedPatch,
       };
     });
+
+  // The changed files as clients list them. A selected commit reads them here too, so that what it
+  // takes along with a file always follows from what the list showed.
+  const readChangedFiles = Effect.fn("readChangedFiles")(function* (
+    cwd: string,
+    statusStdout: string,
+  ) {
+    const [numstatEntries, prefix] = yield* Effect.all(
+      [
+        executeGitWithStableDiagnostics(
+          "GitVcsDriver.statusDetails.numstat",
+          cwd,
+          ["diff", "HEAD", "--numstat", "-z", "--"],
+          { allowNonZeroExit: true },
+        ).pipe(
+          Effect.flatMap((result) => {
+            if (result.exitCode === 0) return Effect.succeed(parseReviewNumstat(result.stdout));
+            if (isUnbornHeadStderr(result.stderr)) {
+              return Effect.map(
+                Effect.all([
+                  runGitStdout("GitVcsDriver.statusDetails.numstat.unborn", cwd, [
+                    "diff",
+                    "--numstat",
+                    "-z",
+                  ]),
+                  runGitStdout("GitVcsDriver.statusDetails.numstat.unborn.staged", cwd, [
+                    "diff",
+                    "--cached",
+                    "--numstat",
+                    "-z",
+                  ]),
+                ]),
+                (outputs) => outputs.flatMap(parseReviewNumstat),
+              );
+            }
+            return Effect.fail(
+              new GitCommandError({
+                ...gitCommandContext({
+                  operation: "GitVcsDriver.statusDetails.numstat",
+                  cwd,
+                  args: ["diff", "HEAD", "--numstat", "-z", "--"],
+                }),
+                detail: "git diff HEAD --numstat failed.",
+                exitCode: result.exitCode,
+                stdoutLength: result.stdout.length,
+                stderrLength: result.stderr.length,
+              }),
+            );
+          }),
+        ),
+        runGitStdout("GitVcsDriver.statusDetails.prefix", cwd, ["rev-parse", "--show-prefix"]).pipe(
+          Effect.map((stdout) => stdout.replace(/\r?\n$/, "")),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const status = parsePorcelainPaths(statusStdout);
+    const changedFiles = new Set(status.paths);
+
+    const fileStatMap = new Map<string, { insertions: number; deletions: number }>();
+    for (const entry of numstatEntries) {
+      // An unborn HEAD reports staged and unstaged counts for the same file separately.
+      const existing = fileStatMap.get(entry.path);
+      fileStatMap.set(entry.path, {
+        insertions: (existing?.insertions ?? 0) + entry.additions,
+        deletions: (existing?.deletions ?? 0) + entry.deletions,
+      });
+    }
+
+    let insertions = 0;
+    let deletions = 0;
+    const files = Array.from(fileStatMap.entries())
+      .map(([filePath, stat]) => {
+        insertions += stat.insertions;
+        deletions += stat.deletions;
+        return { path: filePath, insertions: stat.insertions, deletions: stat.deletions };
+      })
+      .toSorted((a, b) => a.path.localeCompare(b.path));
+
+    for (const filePath of changedFiles) {
+      if (fileStatMap.has(filePath)) continue;
+      files.push({ path: filePath, insertions: 0, deletions: 0 });
+    }
+    files.sort((a, b) => a.path.localeCompare(b.path));
+
+    // A rename is one entry only while its old path is not listed as well.
+    const renamedFrom = new Map<string, string>();
+    const listedFolders = status.paths.filter((filePath) => filePath.endsWith("/"));
+    for (const [filePath, previousPath] of status.renamedFrom) {
+      if (changedFiles.has(previousPath) || fileStatMap.has(previousPath)) continue;
+      const previousFromCwd = relativeToPrefix(prefix, previousPath);
+      // An untracked folder is listed without its files, so look whether the old path is in it.
+      if (
+        listedFolders.some((folder) => previousPath.startsWith(folder)) &&
+        (yield* fileSystem
+          .exists(path.resolve(cwd, previousFromCwd))
+          .pipe(Effect.orElseSucceed(() => true)))
+      ) {
+        continue;
+      }
+      renamedFrom.set(relativeToPrefix(prefix, filePath), previousFromCwd);
+    }
+
+    return {
+      hasWorkingTreeChanges: changedFiles.size > 0,
+      workingTree: {
+        // Git lists paths from the repository root, which may be above the project folder.
+        files: files.map((file) => ({ ...file, path: relativeToPrefix(prefix, file.path) })),
+        insertions,
+        deletions,
+      },
+      renamedFrom,
+    };
+  });
 
   const commit: GitVcsDriver.GitVcsDriver["Service"]["commit"] = Effect.fn("commit")(function* (
     cwd,
@@ -2562,25 +2690,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
-  const fetchPullRequestBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchPullRequestBranch"] =
-    Effect.fn("fetchPullRequestBranch")(function* (input) {
-      const remoteName = yield* resolvePrimaryRemoteName(input.cwd);
-      yield* executeGit(
-        "GitVcsDriver.fetchPullRequestBranch",
-        input.cwd,
-        [
-          "fetch",
-          "--quiet",
-          "--no-tags",
-          remoteName,
-          `+refs/pull/${input.prNumber}/head:refs/heads/${input.branch}`,
-        ],
-        {
-          fallbackErrorDetail: "git fetch pull request branch failed",
-        },
-      );
-    });
-
   const resolveCommit: GitVcsDriver.GitVcsDriver["Service"]["resolveCommit"] = Effect.fn(
     "resolveCommit",
   )(function* (input) {
@@ -2596,18 +2705,54 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fetchPullRequestHeadCommit: GitVcsDriver.GitVcsDriver["Service"]["fetchPullRequestHeadCommit"] =
     Effect.fn("fetchPullRequestHeadCommit")(function* (input) {
       const remoteName = yield* resolvePrimaryRemoteName(input.cwd);
-      // No refspec destination: the pull head lands in FETCH_HEAD (per worktree) instead of a
-      // branch, which is the only way to read it while that branch is checked out somewhere.
+      // A ref of its own: a branch cannot be written while it is checked out somewhere, and the
+      // background status fetch may replace FETCH_HEAD before it is read.
+      const ref = `refs/t3code/pull/${input.prNumber}`;
       yield* executeGit(
         "GitVcsDriver.fetchPullRequestHeadCommit",
         input.cwd,
-        ["fetch", "--quiet", "--no-tags", remoteName, `refs/pull/${input.prNumber}/head`],
+        ["fetch", "--quiet", "--no-tags", remoteName, `+refs/pull/${input.prNumber}/head:${ref}`],
         {
           fallbackErrorDetail: "git fetch pull request head failed",
         },
       );
 
-      return yield* resolveCommit({ cwd: input.cwd, revision: "FETCH_HEAD" });
+      return yield* resolveCommit({ cwd: input.cwd, revision: ref });
+    });
+
+  // A branch that already exists may hold commits nothing else does, so it only ever moves forward.
+  const createOrFastForwardBranch = Effect.fn("createOrFastForwardBranch")(function* (
+    cwd: string,
+    branch: string,
+    target: string,
+  ) {
+    if (!(yield* branchExists(cwd, branch))) {
+      return yield* runGit("GitVcsDriver.createOrFastForwardBranch.create", cwd, [
+        "branch",
+        branch,
+        target,
+      ]);
+    }
+    const isAncestor = yield* executeGit(
+      "GitVcsDriver.createOrFastForwardBranch.isAncestor",
+      cwd,
+      ["merge-base", "--is-ancestor", `refs/heads/${branch}`, target],
+      { allowNonZeroExit: true },
+    ).pipe(Effect.map((result) => result.exitCode === 0));
+    if (isAncestor) {
+      yield* runGit("GitVcsDriver.createOrFastForwardBranch.move", cwd, [
+        "branch",
+        "--force",
+        branch,
+        target,
+      ]);
+    }
+  });
+
+  const fetchPullRequestBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchPullRequestBranch"] =
+    Effect.fn("fetchPullRequestBranch")(function* (input) {
+      const { commitSha } = yield* fetchPullRequestHeadCommit(input);
+      yield* createOrFastForwardBranch(input.cwd, input.branch, commitSha);
     });
 
   const refreshCheckedOutBranch: GitVcsDriver.GitVcsDriver["Service"]["refreshCheckedOutBranch"] =
@@ -2620,7 +2765,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const worktreeChanges = yield* runGitStdout(
         "GitVcsDriver.refreshCheckedOutBranch.status",
         input.cwd,
-        ["status", "--porcelain"],
+        ["status", "--porcelain", ...(input.allowUntrackedFiles ? ["--untracked-files=no"] : [])],
       );
       if (worktreeChanges.trim().length > 0) {
         return { headCommit, moved: false, onTarget: false };
@@ -2633,13 +2778,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         { allowNonZeroExit: true },
       ).pipe(Effect.map((result) => result.exitCode === 0));
       // A rewritten head (rebase, squash, amend) does not descend from the checkout, so it can
-      // only be taken by resetting. That is lossless exactly when the tree is clean and HEAD
-      // never left the commit the upstream held before the fetch.
-      if (!isAncestor && headCommit !== input.resetWhenHeadCommit) {
-        return { headCommit, moved: false, onTarget: false };
-      }
-
+      // only be taken by resetting. That is lossless exactly when the tree is clean and HEAD is a
+      // commit the remote has held. The upstream may have moved on long before this, so its
+      // reflog is what tells; without one the checkout stays where it is. So it does when the
+      // upstream is a local branch, whose reflog also names commits that were never pushed.
       if (!isAncestor) {
+        const upstream = yield* executeGit(
+          "GitVcsDriver.refreshCheckedOutBranch.upstream",
+          input.cwd,
+          ["rev-parse", "--symbolic-full-name", "@{upstream}"],
+          { allowNonZeroExit: true },
+        ).pipe(Effect.map((result) => result.stdout.trim()));
+        if (!upstream.startsWith("refs/remotes/")) {
+          return { headCommit, moved: false, onTarget: false };
+        }
+        const forkPoint = yield* executeGit(
+          "GitVcsDriver.refreshCheckedOutBranch.forkPoint",
+          input.cwd,
+          ["merge-base", "--fork-point", upstream, headCommit],
+          { allowNonZeroExit: true },
+        );
+        if (forkPoint.stdout.trim() !== headCommit) {
+          return { headCommit, moved: false, onTarget: false };
+        }
+
         // The commit being reset away is about to be reachable from nothing. It is only ever a
         // commit the remote already held, but "the remote held it" stops being a way back once
         // the head it belonged to has been rewritten, so a ref keeps it findable.
@@ -2771,14 +2933,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
     ]);
 
-    const localBranchAlreadyExists = yield* branchExists(input.cwd, input.localBranch);
-    const targetRef = `${input.remoteName}/${input.remoteBranch}`;
-    yield* runGit(
-      "GitVcsDriver.fetchRemoteBranch.materialize",
+    yield* createOrFastForwardBranch(
       input.cwd,
-      localBranchAlreadyExists
-        ? ["branch", "--force", input.localBranch, targetRef]
-        : ["branch", input.localBranch, targetRef],
+      input.localBranch,
+      `${input.remoteName}/${input.remoteBranch}`,
     );
   });
 

@@ -13,6 +13,7 @@ import { parsePullRequestReference } from "~/pullRequestReference";
 import { getSourceControlPresentation } from "~/sourceControlPresentation";
 import { useEnvironmentQuery } from "~/state/query";
 import { vcsEnvironment } from "~/state/vcs";
+import { STALE_CHECKOUT_TOAST } from "./pullRequest/pullRequestDetail.logic";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -25,6 +26,7 @@ import {
 } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { Spinner } from "./ui/spinner";
+import { toastManager } from "./ui/toast";
 
 interface PullRequestThreadDialogProps {
   open: boolean;
@@ -156,6 +158,9 @@ export function PullRequestThreadDialog({
         worktreePath: result.value.worktreePath,
       });
       onOpenChange(false);
+      if (!result.value.isOnPullRequestHead) {
+        toastManager.add(STALE_CHECKOUT_TOAST);
+      }
     },
     [
       cwd,

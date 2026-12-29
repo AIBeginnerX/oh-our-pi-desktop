@@ -3192,8 +3192,8 @@ export const make = Effect.gen(function* () {
         return yield* fail("The task's original brief is no longer available.");
       // In the shared workspace the earlier attempt's changes are still there, so its finished
       // items stay finished and only the open ones start again from pending. A fresh worktree
-      // does not have those changes (a failed task's was dropped, a candidate's is never
-      // applied, and the record does not say whether a merge landed), so every item restarts.
+      // does not have those changes (a failed task's were dropped or kept apart, a candidate's are
+      // never applied, and the record does not say whether a merge landed), so every item restarts.
       const finished = (todo: TodoItem) =>
         record.worktree === undefined && (todo.status === "verified" || todo.status === "claimed");
       const todos = record.todos?.map((todo) => (finished(todo) ? todo : resetTodos([todo])[0]!));
@@ -3722,8 +3722,10 @@ export const make = Effect.gen(function* () {
             record.stopped !== undefined && observedOutcome.status !== "completed"
               ? { status: "interrupted" as const, result: record.stopped }
               : observedOutcome;
-          // An isolated member's finished work is merged back; a failed attempt is dropped.
-          if (outcome.status === "failed") yield* dropIsolated(record);
+          // An isolated member's finished work is merged back; a failed attempt is dropped, unless
+          // it was the restart that ended it: those unfinished changes are kept for the lead.
+          const dropped = outcome.status === "failed" && record.attempts.at(-1)?.kind !== "restart";
+          if (dropped) yield* dropIsolated(record);
           // A member that finished its turn (whatever status it reported) gets its checks re-run.
           if (
             outcome.status === "completed" ||
@@ -3736,10 +3738,12 @@ export const make = Effect.gen(function* () {
             outcome.status,
             record.todos === undefined ? undefined : todoCounts(record.todos),
           );
-          const kept =
-            outcome.status === "failed"
-              ? null
-              : yield* mergeIsolated(record, outcome.status === "interrupted");
+          const kept = dropped
+            ? null
+            : yield* mergeIsolated(
+                record,
+                outcome.status === "interrupted" || outcome.status === "failed",
+              );
           const recoveredStatus =
             leftOut(record, kept) && finished === "completed" ? "partial" : finished;
           // The thread's test runs were not watched across the restart, but its snapshot still
