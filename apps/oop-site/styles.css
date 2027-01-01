@@ -2051,7 +2051,10 @@ td {
   }
 }
 
-/* ---- New in 0.0.155 (#next showcase) ------------------------------------- */
+/* ---- New in 0.0.175 (#next showcase) -------------------------------------
+   .next-pill, .next-badge and #next's cards are used by the 0.0.175 showcase; the
+   .chart-grid / .next-pair / .palette-strip rules below are kept from the 0.0.155
+   charts showcase. ------------------------------------------------------------- */
 #next {
   /* Report series colours, --c1 mirrors the app's report-1 (its primary colour). */
   --c1: var(--accent);
